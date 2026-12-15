@@ -1,6 +1,6 @@
 export const en = {
   // General
-  app_name: "Sultan Factory",
+  app_name: "Goals, Execution & Monitoring",
   app_subtitle: "Factory Performance Tracking System",
   save: "Save",
   cancel: "Cancel",

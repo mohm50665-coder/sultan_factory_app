@@ -1,6 +1,6 @@
 export const ar = {
   // General
-  app_name: "مصنع السلطان",
+  app_name: "الأهداف وإجراءات التنفيذ والمراقبة",
   app_subtitle: "نظام متابعة أداء المصنع",
   save: "حفظ",
   cancel: "إلغاء",

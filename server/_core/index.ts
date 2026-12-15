@@ -41,7 +41,8 @@ async function startServer() {
   registerStorageProxy(app);
   registerOAuthRoutes(app);
 
-  app.post("/api/scheduled/custodyDelays", custodyDelayHandler);
+  app.post("/api/scheduled/custodyDelays", (_req, res) => { res.status(410).json({ error: "Legacy operations archived" }); });
+  app.use("/api/upload", (_req, res) => { res.status(410).json({ error: "Use authenticated private operations attachments" }); });
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, timestamp: Date.now() });
@@ -103,6 +104,16 @@ async function startServer() {
       console.error("Upload error:", err);
       res.status(500).json({ error: err.message || "Upload failed" });
     }
+  });
+
+  app.use("/api/trpc", (req, res, next) => {
+    const active = new Set(["auth", "admin", "system", "operations", "operationsFiles", "operationsInsight"]);
+    const endpoints = req.path.replace(/^\//, "").split(",");
+    if (endpoints.some(endpoint => !active.has(endpoint.split(".")[0]))) {
+      res.status(410).json({ error: { message: "العمليات السابقة مؤرشفة. استخدم الوحدات الجديدة للأهداف وإجراءات التنفيذ والمراقبة." } });
+      return;
+    }
+    next();
   });
 
   app.use(

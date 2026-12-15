@@ -1,0 +1,486 @@
+import React, { useRef, useState } from "react";
+import { Text, View } from "react-native";
+import { useAuth } from "../../lib/auth-context";
+import { PRODUCT_TYPES, pairsText } from "../../shared/operations-model";
+import type { OpRecord } from "../../shared/operations-model";
+import {
+  Attachments,
+  Button,
+  Card,
+  Empty,
+  Field,
+  Quantity,
+  Row,
+  Select,
+  Signature,
+} from "../operations-ui";
+import {
+  directorStaff,
+  dueDate,
+  Header,
+  inputDate,
+  integer,
+  PanelProps,
+  RecordPrint,
+  requireSignature,
+  requireText,
+  styles,
+  time,
+  useAction,
+  workerOptions,
+} from "./common";
+import { YarnPanel } from "./yarn";
+
+const customerFields = [
+  ["name", "اسم العميل"],
+  ["phone", "الجوال"],
+  ["commercialName", "الاسم التجاري"],
+  ["registration", "السجل التجاري"],
+  ["taxNumber", "الرقم الضريبي"],
+  ["email", "البريد الإلكتروني"],
+  ["responsible", "المسؤول عن الطلب"],
+] as const;
+const blank = () => ({
+  name: "",
+  size: "",
+  color: "",
+  pairs: 0,
+  type: PRODUCT_TYPES[0],
+  source: "warehouse",
+  customer: Object.fromEntries(customerFields.map(([field]) => [field, ""])),
+  dueAt: "",
+  durationHours: "",
+  signature: "",
+  attachments: [] as any[],
+  assigneeId: "",
+  planId: "",
+});
+function OrderForm({
+  snapshot,
+  run,
+  busy,
+  record,
+  close,
+}: PanelProps & { record?: OpRecord; close?: () => void }) {
+  const [form, setForm] = useState(() =>
+    record
+      ? {
+          ...blank(),
+          ...record.data,
+          customer: { ...blank().customer, ...record.data.customer },
+          dueAt: inputDate(record.data.dueAt),
+          durationHours: String(record.data.durationHours ?? ""),
+          assigneeId: String(record.assigneeId ?? ""),
+          planId: String(record.data.planId ?? ""),
+          signature: "",
+        }
+      : blank(),
+  );
+  const editBase = useRef(record);
+  const { user } = useAuth();
+  const goals = snapshot.records.filter((goal) => {
+    if (
+      goal.kind !== "goal" ||
+      !["production", "custom"].includes(goal.data.goalType) ||
+      !user ||
+      (user.role !== "admin" &&
+        goal.ownerId !== user.id &&
+        goal.assigneeId !== user.id)
+    )
+      return false;
+    if (goal.data.goalType === "custom" && form.type !== "تصنيع خاص")
+      return false;
+    return (
+      ["name", "size", "color", "type"].every((field) => {
+        const value = String(form[field as keyof typeof form] ?? "").trim();
+        const expected = String(goal.data[field] ?? "").trim();
+        return !value || !expected || value === expected;
+      }) &&
+      (!form.assigneeId ||
+        !(goal.data.assigneeId ?? goal.assigneeId) ||
+        Number(form.assigneeId) ===
+          Number(goal.data.assigneeId ?? goal.assigneeId))
+    );
+  });
+  const action = useAction(async (command) => {
+    const result = await run(command);
+    if (!result)
+      throw new Error("تعذر تأكيد العملية؛ بقي النموذج والتوقيع دون مسح");
+    return result;
+  }, busy);
+  const update = (field: string, value: any) =>
+    setForm((previous) => ({ ...previous, [field]: value }));
+  const validate = () => {
+    requireText(form.name, "اسم المنتج");
+    requireText(form.size, "المقاس");
+    requireText(form.color, "اللون");
+    if (!integer(form.pairs) || form.pairs <= 0)
+      throw new Error("عدد الأزواج يجب أن يكون عددًا صحيحًا موجبًا");
+    if (
+      !Number.isFinite(Number(form.durationHours)) ||
+      Number(form.durationHours) <= 0
+    )
+      throw new Error("مدة التنفيذ بالساعات مطلوبة وأكبر من صفر");
+    if (form.source === "custom" || form.type === "تصنيع خاص")
+      requireText(form.customer.name, "اسم صاحب الطلب الخاص");
+    requireSignature(form.signature);
+    const hasCustomer = Object.values(form.customer).some((value) =>
+      String(value ?? "").trim(),
+    );
+    if (hasCustomer || form.source !== "warehouse") {
+      requireText(form.customer.name, "اسم العميل");
+      requireText(form.customer.phone, "جوال العميل");
+    }
+    if (form.source === "custom") {
+      customerFields
+        .filter(([field]) => !["name", "phone"].includes(field))
+        .forEach(([field, label]) => requireText(form.customer[field], label));
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.customer.email))
+        throw new Error("أدخل بريدًا إلكترونيًا صالحًا للعميل");
+    }
+    if (form.planId && !goals.some((goal) => goal.id === form.planId))
+      throw new Error(
+        "الهدف المختار غير متاح أو لا يطابق المنتج والنوع والمسؤول؛ اختر هدفًا مطابقًا أو ألغ الربط",
+      );
+    return {
+      ...form,
+      planId: form.planId || null,
+      customer: hasCustomer ? form.customer : undefined,
+      name: form.name.trim(),
+      dueAt: dueDate(form.dueAt),
+      durationHours: Number(form.durationHours),
+      ...(form.assigneeId
+        ? { assigneeId: Number(form.assigneeId) }
+        : { assigneeId: undefined }),
+    };
+  };
+  const save = () =>
+    action.perform(async () => {
+      const saved = await action.issue(
+        "order.save",
+        validate(),
+        editBase.current,
+      );
+      if (saved?.record) editBase.current = saved.record;
+      if (!record) setForm(blank());
+      close?.();
+    });
+  const send = () =>
+    action.perform(async () => {
+      const data = validate();
+      const saved = await action.issue("order.save", data, editBase.current);
+      const fresh: OpRecord | undefined = saved?.record;
+      if (!fresh?.id || !fresh.version)
+        throw new Error(
+          "حُفظ التعديل؛ أرسل من بطاقة السجل المحدث لأن استجابة الحفظ لم تتضمن الإصدار الجديد",
+        );
+      editBase.current = fresh;
+      await action.issue(
+        "order.send",
+        {
+          signature: data.signature,
+          ...(form.assigneeId ? { assigneeId: Number(form.assigneeId) } : {}),
+        },
+        fresh,
+      );
+      close?.();
+    });
+  return (
+    <View style={styles.panel}>
+      {action.notices}
+      <Row>
+        <Field
+          label="اسم المنتج"
+          value={form.name}
+          onChange={(value) => update("name", value)}
+        />
+        <Field
+          label="المقاس"
+          value={form.size}
+          onChange={(value) => update("size", value)}
+        />
+        <Field
+          label="اللون"
+          value={form.color}
+          onChange={(value) => update("color", value)}
+        />
+      </Row>
+      <Row>
+        <Quantity
+          label="الكمية بالأزواج"
+          value={form.pairs}
+          onChange={(value) => update("pairs", value)}
+        />
+        <Select
+          label="نوع المنتج"
+          value={form.type}
+          onChange={(value) => update("type", value)}
+          options={PRODUCT_TYPES.map((value) => ({ label: value, value }))}
+        />
+        <Select
+          label="مصدر الطلب"
+          value={form.source}
+          onChange={(value) => update("source", value)}
+          options={[
+            { label: "المستودع", value: "warehouse" },
+            { label: "المندوب", value: "representative" },
+            { label: "تصنيع خاص / عميل", value: "custom" },
+          ]}
+        />
+      </Row>
+      <Text style={styles.muted}>
+        {pairsText(form.pairs)} · الأسعار والفواتير ليست جزءًا من أمر الإنتاج.
+      </Text>
+      <Row>
+        <Field
+          label="موعد التسليم — بتوقيت الرياض"
+          type="datetime-local"
+          value={form.dueAt}
+          onChange={(value) => update("dueAt", value)}
+        />
+        <Field
+          label="مدة التنفيذ بالساعات"
+          value={form.durationHours}
+          keyboardType="numeric"
+          onChange={(value) => update("durationHours", value)}
+        />
+      </Row>
+      <Text style={styles.title}>
+        صاحب الطلب{" "}
+        {form.source === "custom" || form.type === "تصنيع خاص"
+          ? "الخاص"
+          : "(عند توفره)"}
+      </Text>
+      <Row>
+        {customerFields.map(([field, label]) => (
+          <Field
+            key={field}
+            label={label}
+            value={form.customer[field] ?? ""}
+            keyboardType={
+              field === "phone"
+                ? "phone-pad"
+                : field === "email"
+                  ? "email-address"
+                  : "default"
+            }
+            onChange={(value) =>
+              update("customer", { ...form.customer, [field]: value })
+            }
+          />
+        ))}
+      </Row>
+      <Select
+        label="مدير الإنتاج المستلم"
+        value={form.assigneeId}
+        onChange={(value) => update("assigneeId", value)}
+        options={workerOptions(
+          directorStaff(snapshot),
+          "اختيار تلقائي حسب صلاحية الخادم",
+        )}
+      />
+      <Select
+        label="هدف الإنتاج المرتبط (اختياري)"
+        value={form.planId}
+        onChange={(value) => update("planId", value)}
+        options={[
+          { label: "بدون ربط هدف", value: "" },
+          ...goals.map((goal) => ({
+            label: `${goal.reference} · ${goal.data.name} · ${goal.data.startDate} إلى ${goal.data.endDate}`,
+            value: goal.id,
+          })),
+          ...(form.planId && !goals.some((goal) => goal.id === form.planId)
+            ? [
+                {
+                  label: "الهدف الحالي غير متاح أو غير مطابق — اختر مجددًا",
+                  value: form.planId,
+                },
+              ]
+            : []),
+        ]}
+      />
+      <Text style={styles.muted}>
+        تظهر أهداف الإنتاج والتصنيع الخاص المخوّل بها والمطابقة للبيانات
+        المدخلة؛ ينتقل الربط إلى دفعة الإنتاج دون تغيير الهدف.
+      </Text>
+      <Signature
+        value={form.signature}
+        onChange={(value) => update("signature", value)}
+      />
+      <Attachments
+        value={form.attachments}
+        onChange={(value) => update("attachments", value)}
+      />
+      <Row>
+        <Button
+          title={record ? "حفظ التعديل" : "حفظ أمر الإنتاج"}
+          onPress={() => void save()}
+          disabled={action.disabled}
+        />
+        {record ? (
+          <Button
+            title={
+              record.status === "draft"
+                ? "إرسال إلى مدير الإنتاج"
+                : "تعديل وإعادة إرسال"
+            }
+            onPress={() => void send()}
+            disabled={action.disabled}
+          />
+        ) : null}
+        {close ? (
+          <Button
+            title="إلغاء التعديل"
+            secondary
+            onPress={close}
+            disabled={action.disabled}
+          />
+        ) : null}
+      </Row>
+      {!record ? (
+        <Text style={styles.muted}>
+          احفظ أولًا، ثم أرسل من بطاقة السجل المحفوظ لضمان إرسال معرفه وإصداره
+          الفعليين.
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+function OrderCard(props: PanelProps & { record: OpRecord }) {
+  const { record, snapshot } = props;
+  const [editing, setEditing] = useState(false);
+  const [receiver, setReceiver] = useState(String(record.assigneeId ?? ""));
+  const [signature, setSignature] = useState("");
+  const action = useAction(async (command) => {
+    const result = await props.run(command);
+    if (!result) throw new Error("تعذر تأكيد الإرسال؛ احتُفظ بالتوقيع");
+    return result;
+  }, props.busy);
+  const send = () =>
+    action.perform(async () => {
+      requireSignature(signature);
+      await action.issue(
+        "order.send",
+        { signature, ...(receiver ? { assigneeId: Number(receiver) } : {}) },
+        record,
+      );
+      setSignature("");
+    });
+  return (
+    <Card title={record.reference}>
+      <Header record={record} snapshot={snapshot} />
+      {editing ? (
+        <OrderForm {...props} close={() => setEditing(false)} />
+      ) : (
+        <>
+          {action.notices}
+          <Text style={styles.text}>
+            {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
+            {record.data.type}
+          </Text>
+          <Text style={styles.text}>
+            {pairsText(Number(record.data.pairs ?? 0))} · التسليم:{" "}
+            {time(record.data.dueAt)} · المدة:{" "}
+            {record.data.durationHours ?? "—"} ساعة
+          </Text>
+          {record.data.customer?.name ? (
+            <Text style={styles.text}>
+              صاحب الطلب: {record.data.customer.name} ·{" "}
+              {record.data.customer.phone}
+            </Text>
+          ) : null}
+          <Select
+            label="مدير الإنتاج المستلم"
+            value={receiver}
+            onChange={setReceiver}
+            options={workerOptions(
+              directorStaff(snapshot),
+              "اختيار تلقائي حسب صلاحية الخادم",
+            )}
+          />
+          <Signature value={signature} onChange={setSignature} />
+          <Row>
+            <Button
+              title="تعديل الأمر"
+              secondary
+              onPress={() => setEditing(true)}
+              disabled={action.disabled}
+            />
+            <Button
+              title={
+                record.status === "draft"
+                  ? "إرسال إلى مدير الإنتاج"
+                  : "إعادة إرسال وإشعار المستلم"
+              }
+              onPress={() => void send()}
+              disabled={action.disabled}
+            />
+          </Row>
+        </>
+      )}
+      <RecordPrint record={record} snapshot={snapshot} disabled={props.busy} />
+    </Card>
+  );
+}
+export function OrdersPanel(props: PanelProps) {
+  const [newOpen, setNewOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [tab, setTab] = useState("orders");
+  const orders = props.snapshot.records
+    .filter((record) => record.kind === "production_order")
+    .filter((record) =>
+      `${record.reference} ${record.data.name} ${record.status}`.includes(
+        filter,
+      ),
+    )
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return (
+    <View style={styles.panel}>
+      <Row>
+        <Button
+          title="أوامر الإنتاج"
+          secondary={tab !== "orders"}
+          disabled={props.busy}
+          onPress={() => setTab("orders")}
+        />
+        <Button
+          title="عهد الخيوط — المستودع والإنتاج"
+          secondary={tab !== "yarn"}
+          disabled={props.busy}
+          onPress={() => setTab("yarn")}
+        />
+      </Row>
+      {tab === "yarn" ? (
+        <YarnPanel {...props} />
+      ) : (
+        <>
+          <Row>
+            <Button
+              title={newOpen ? "إخفاء نموذج الأمر" : "أمر إنتاج جديد"}
+              onPress={() => setNewOpen(!newOpen)}
+              disabled={props.busy}
+            />
+            <Field
+              label="بحث في أوامر الإنتاج"
+              value={filter}
+              onChange={setFilter}
+              placeholder="المرجع أو اسم المنتج"
+            />
+          </Row>
+          {newOpen ? (
+            <Card title="أمر إنتاج جديد">
+              <OrderForm {...props} />
+            </Card>
+          ) : null}
+          {!orders.length ? (
+            <Empty text="لا توجد أوامر إنتاج ضمن السجلات المخوّل بها." />
+          ) : (
+            orders.map((record) => (
+              <OrderCard key={record.id} {...props} record={record} />
+            ))
+          )}
+        </>
+      )}
+    </View>
+  );
+}

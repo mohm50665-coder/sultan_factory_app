@@ -78,15 +78,21 @@ import { representativeRouter } from "./representative-router.js";
 import { changeStockPairs, legacyDozenToPairs, recordCustodyStockReceipt, stockPairCount } from "./pair-inventory";
 import { custodyRouter } from "./custody-router";
 import { custodySamplesRouter } from "./custody-samples";
+import { operationsRouter } from "./operations-router";
+import { operationsFilesRouter, operationsInsightRouter } from "./operations-support-router";
+import { hashPassword, verifyPassword, isPasswordHash } from "./password-security";
+import { issueLocalSession, readLocalSessionUser, LOCAL_SESSION_TTL_SECONDS } from "./session-security";
 
 const COOKIE_NAME = "session_id";
 const ARCHIVED_USER_PREFIX = "__deleted_employee__";
 
 // قوائم الصلاحيات الرسمية: لا تُضاف أي صلاحية تلقائياً، وأي قيمة خارجها تُرفض من الخادم.
 const DASHBOARD_PERMISSION_IDS = new Set([
+  "planning", "orders", "stages", "returns", "reports", "kpis",
   "production", "employee_performance", "representative_performance", "product_tracking", "daily_summary", "products_catalog", "production_costs", "manufacturing", "sample_requests", "sales", "warehouse", "maintenance", "financial", "administrative", "tasks", "cost_comparison", "board_representative_old", "advanced_analytics", "export_reports", "board_monthly_report", "mail_center", "server_notifications", "government_tenders",
 ]);
 const EXTRA_TOOL_PERMISSION_IDS = new Set([
+  "operations_configured", "planning", "orders", "production", "stages", "sales", "returns", "reports", "kpis",
   "reports", "notifications_center", "export_data", "activity_log", "production_export", "waste_alerts", "reports_analytics", "section_reports", "users_management", "backup_restore", "machines_comparison", "share_reports",
   "product_tracking", "daily_summary", "products_catalog", "production_costs", "sample_requests", "cost_comparison", "board_representative_old", "advanced_analytics", "export_reports", "board_monthly_report", "mail_center", "government_tenders", "financial", "administrative",
 ]);
@@ -476,14 +482,7 @@ async function createInitialProductionHandover(db: any, entry: any, user: any) {
 
 // Helper to get authenticated user from cookie
 async function getUserFromCookie(cookieValue: string | undefined) {
-  if (!cookieValue) return null;
-  const db = await getDb();
-  if (!db) return null;
-  // cookieValue is the user id
-  const userId = parseInt(cookieValue);
-  if (isNaN(userId)) return null;
-  const result = await db.select().from(usersTable).where(eq(usersTable.id, userId)).limit(1);
-  return result.length > 0 && Boolean(result[0].isActive) ? result[0] : null;
+  return readLocalSessionUser(cookieValue);
 }
 
 function normalizeCatalogPart(value: unknown) {
@@ -719,6 +718,9 @@ async function notifyRepresentativeWorkflow(
 }
 
 export const appRouter = router({
+  operations: operationsRouter,
+  operationsFiles: operationsFilesRouter,
+  operationsInsight: operationsInsightRouter,
   system: systemRouter,
   representative: representativeRouter,
   custodyV2: custodyRouter,
@@ -727,12 +729,13 @@ export const appRouter = router({
   auth: router({
     me: publicProcedure.query(async ({ ctx }) => {
       const cookies = ctx.req.headers.cookie || "";
-      const cookieMatch = cookies.match(/session_id=([^;]+)/);
+      const cookieMatch = cookies.match(/(?:^|;\s*)session_id=([^;]+)/);
       const sessionIdFromCookie = cookieMatch ? cookieMatch[1] : undefined;
       // Support x-session-id header for mobile (Android blocks manual Cookie headers)
-      const sessionIdFromHeader = ctx.req.headers['x-session-id'] as string | undefined;
-      const sessionId = sessionIdFromCookie || sessionIdFromHeader;
-      const user = await getUserFromCookie(sessionId);
+      const header = ctx.req.headers['x-session-id'];
+      const sessionIdFromHeader = typeof header === "string" ? header : undefined;
+      const sessionId = sessionIdFromHeader || sessionIdFromCookie;
+      const user = ctx.user ?? await getUserFromCookie(sessionId);
       if (!user) return null;
       return {
         id: user.id,
@@ -792,7 +795,7 @@ export const appRouter = router({
             phone: normalizedPhone,
             position: input.position || null,
             department: assertOfficialDepartment(input.department),
-            password: input.password,
+            password: await hashPassword(input.password),
             loginMethod: "password",
             role: "user",
             isActive: 0,
@@ -800,7 +803,7 @@ export const appRouter = router({
             toolPermissions: null,
           });
         } catch (error) {
-          console.error("[Auth] Registration insert failed:", error);
+          console.error("[Auth] Registration insert failed; private details omitted");
           throw new TRPCError({
             code: "INTERNAL_SERVER_ERROR",
             message: "تعذر حفظ بيانات الموظف. يرجى التأكد من إعداد قاعدة البيانات والمحاولة مرة أخرى.",
@@ -833,7 +836,13 @@ export const appRouter = router({
           .from(usersTable)
           .where(sql`TRIM(${usersTable.username}) = ${normalizedUsername}`);
 
-        const user = result.find((candidate) => candidate.password === input.password);
+        let user: (typeof result)[number] | undefined;
+        for (const candidate of result) {
+          if (await verifyPassword(input.password, candidate.password)) {
+            if (!user || candidate.isActive) user = candidate;
+            if (candidate.isActive) break;
+          }
+        }
 
         if (!user) {
           throw new Error("اسم المستخدم أو كلمة المرور غير صحيحة");
@@ -843,14 +852,19 @@ export const appRouter = router({
           throw new Error("حسابك غير مفعّل. يرجى التواصل مع المدير لتفعيل حسابك.");
         }
 
-        await db.update(usersTable).set({ lastSignedIn: new Date() }).where(eq(usersTable.id, user.id));
+        const password = isPasswordHash(user.password) ? user.password : await hashPassword(input.password);
+        const updated = await db.update(usersTable).set({ password, lastSignedIn: new Date() })
+          .where(and(eq(usersTable.id, user.id), eq(usersTable.isActive, 1), sql`BINARY ${usersTable.password} = BINARY ${user.password}`));
+        if (!updated[0]?.affectedRows) throw new Error("تغيّرت بيانات الحساب أثناء الدخول؛ أعد المحاولة");
+        const sessionId = await issueLocalSession(user.id);
 
         // Set session cookie
         const cookieOptions = getSessionCookieOptions(ctx.req);
-        ctx.res.cookie(COOKIE_NAME, user.id.toString(), cookieOptions);
+        ctx.res.cookie(COOKIE_NAME, sessionId, { ...cookieOptions, maxAge: LOCAL_SESSION_TTL_SECONDS * 1000 });
 
         return {
           success: true,
+          sessionId,
           user: {
             id: user.id,
             name: user.name,
@@ -873,9 +887,12 @@ export const appRouter = router({
         const db = await getDb();
         if (!db) throw new Error("قاعدة البيانات غير متاحة");
         const users = await db.select().from(usersTable).where(sql`TRIM(${usersTable.username}) = ${input.username.trim()}`);
-        const user = users.find((candidate) => candidate.password === input.currentPassword);
+        let user: (typeof users)[number] | undefined;
+        for (const candidate of users) if (candidate.isActive && await verifyPassword(input.currentPassword, candidate.password)) { user = candidate; break; }
         if (!user) throw new Error("كلمة المرور الحالية غير صحيحة");
-        await db.update(usersTable).set({ password: input.newPassword }).where(eq(usersTable.id, user.id));
+        const updated = await db.update(usersTable).set({ password: await hashPassword(input.newPassword) })
+          .where(and(eq(usersTable.id, user.id), sql`BINARY ${usersTable.password} = BINARY ${user.password}`));
+        if (!updated[0]?.affectedRows) throw new Error("تغيّرت كلمة المرور أثناء العملية؛ أعد المحاولة");
         return { success: true };
       }),
 
@@ -888,26 +905,7 @@ export const appRouter = router({
         })
       )
       .mutation(async ({ input }) => {
-        const db = await getDb();
-        if (!db) throw new Error("قاعدة البيانات غير متاحة");
-
-        const result = await db
-          .select()
-          .from(usersTable)
-          .where(eq(usersTable.username, input.username))
-          .limit(1);
-
-        const user = result[0];
-        if (!user || user.phone !== input.phone) {
-          throw new Error("اسم المستخدم أو رقم الهاتف غير صحيح");
-        }
-
-        await db
-          .update(usersTable)
-          .set({ password: input.newPassword })
-          .where(eq(usersTable.id, user.id));
-
-        return { success: true };
+        throw new TRPCError({ code: "FORBIDDEN", message: "لا يمكن إعادة تعيين كلمة المرور برقم الهاتف فقط. يرجى التواصل مع مدير النظام." });
       }),
   }),
 
@@ -937,9 +935,10 @@ export const appRouter = router({
 
     toggleUserActive: adminProcedure
       .input(z.object({ userId: z.number() }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const db = await getDb();
         if (!db) throw new Error("قاعدة البيانات غير متاحة");
+        if (ctx.user.id === input.userId) throw new TRPCError({ code: "BAD_REQUEST", message: "لا يمكنك تعطيل حساب الأدمن المستخدم حاليًا" });
         const result = await db.select().from(usersTable).where(eq(usersTable.id, input.userId)).limit(1);
         if (result.length === 0) throw new Error("المستخدم غير موجود");
         const user = result[0];
@@ -960,9 +959,10 @@ export const appRouter = router({
 
     changeUserRole: adminProcedure
       .input(z.object({ userId: z.number(), role: z.enum(["user", "admin", "manager", "supervisor"]) }))
-      .mutation(async ({ input }) => {
+      .mutation(async ({ input, ctx }) => {
         const db = await getDb();
         if (!db) throw new Error("قاعدة البيانات غير متاحة");
+        if (ctx.user.id === input.userId && input.role !== "admin") throw new TRPCError({ code: "BAD_REQUEST", message: "لا يمكنك إزالة صلاحية الأدمن من حسابك الحالي" });
         await db.update(usersTable).set({ role: input.role }).where(eq(usersTable.id, input.userId));
         return { success: true };
       }),
@@ -1000,7 +1000,8 @@ export const appRouter = router({
     getPendingUsers: adminProcedure.query(async () => {
       const db = await getDb();
       if (!db) return [];
-      return db.select().from(usersTable).where(and(eq(usersTable.isActive, 0), sql`${usersTable.username} NOT LIKE ${`${ARCHIVED_USER_PREFIX}%`}`));
+      const result = await db.select({ id: usersTable.id, name: usersTable.name, username: usersTable.username, email: usersTable.email, phone: usersTable.phone, position: usersTable.position, department: usersTable.department, role: usersTable.role, isActive: usersTable.isActive, allowedSections: usersTable.allowedSections, toolPermissions: usersTable.toolPermissions, createdAt: usersTable.createdAt }).from(usersTable).where(and(eq(usersTable.isActive, 0), sql`${usersTable.username} NOT LIKE ${`${ARCHIVED_USER_PREFIX}%`}`));
+      return result.map(u => ({ ...u, allowedSections: normalizeAllowedSections(u.allowedSections), toolPermissions: normalizeToolPermissions(u.toolPermissions), createdAt: u.createdAt?.toISOString() }));
     }),
 
     deleteUser: adminProcedure
@@ -1033,7 +1034,7 @@ export const appRouter = router({
       .mutation(async ({ input }) => {
         const db = await getDb();
         if (!db) throw new Error("قاعدة البيانات غير متاحة");
-        await db.update(usersTable).set({ password: input.newPassword }).where(eq(usersTable.id, input.userId));
+        await db.update(usersTable).set({ password: await hashPassword(input.newPassword) }).where(eq(usersTable.id, input.userId));
         return { success: true };
       }),
 

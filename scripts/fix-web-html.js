@@ -35,7 +35,7 @@ if (!html.includes('google')) {
 if (html.includes('<title data-rh="true"></title>')) {
   html = html.replace(
     '<title data-rh="true"></title>',
-    '<title data-rh="true">مصنع السلطان</title>'
+    '<title data-rh="true">الأهداف وإجراءات التنفيذ والمراقبة</title>'
   );
 }
 

@@ -104,4 +104,13 @@ describe("Logout functionality", () => {
     expect(profile).toContain("window.confirm(confirmation)");
     expect(profile).toContain('router.replace("/login")');
   });
+
+  it("keeps sign-in and registration forms mounted instead of replacing them with the bootstrap guard", () => {
+    const loginSubmission = authContext.slice(authContext.indexOf("const login = async"), authContext.indexOf("const register = async"));
+    const registrationSubmission = authContext.slice(authContext.indexOf("const register = async"), authContext.indexOf("const signUp = register"));
+    expect(loginSubmission).not.toContain("setIsLoading(true)");
+    expect(registrationSubmission).not.toContain("setIsLoading(true)");
+    expect(loginSubmission).toContain("setError(message)");
+    expect(loginSubmission).toContain("throw err");
+  });
 });

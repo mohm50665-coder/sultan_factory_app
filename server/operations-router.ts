@@ -1,0 +1,105 @@
+import { TRPCError } from "@trpc/server";
+import { z } from "zod";
+import { protectedProcedure, router } from "./_core/trpc";
+import {
+  getOperationsSnapshot,
+  runOperationsCommand,
+} from "./operations-repository";
+import { OperationsError } from "../shared/operations-engine";
+import type { OpCommand } from "../shared/operations-model";
+
+export const operationsCommandSchema = z
+  .object({
+    key: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/),
+    action: z.enum([
+      "order.save",
+      "order.send",
+      "yarn.save",
+      "yarn.send",
+      "yarn.issue",
+      "yarn.receive",
+      "machine.save",
+      "shift.save",
+      "batch.start",
+      "batch.finish",
+      "batch.send",
+      "stage.receive",
+      "stage.deliver",
+      "label.create",
+      "label.print",
+      "stock.transfer",
+      "sales.save",
+      "sales.send",
+      "sales.approve",
+      "sales.reject",
+      "sales.deliver",
+      "sales.toProduction",
+      "collection.save",
+      "return.save",
+      "return.send",
+      "return.receive",
+      "return.reject",
+      "goal.save",
+      "goal.signManager",
+      "record.correct",
+    ]),
+    id: z
+      .string()
+      .regex(/^op-\d+-\d+$/)
+      .optional(),
+    version: z.number().int().positive().max(2_147_483_647).optional(),
+    data: z.record(z.string(), z.unknown()),
+  })
+  .strict()
+  .superRefine((command, ctx) => {
+    if (command.id && command.version === undefined)
+      ctx.addIssue({
+        code: "custom",
+        path: ["version"],
+        message: "إصدار السجل مطلوب",
+      });
+    if (!command.id && command.version !== undefined)
+      ctx.addIssue({
+        code: "custom",
+        path: ["version"],
+        message: "الإصدار يحتاج معرّف سجل",
+      });
+    let size = Infinity;
+    try {
+      size = JSON.stringify(command.data).length;
+    } catch {
+      /* reject cyclic/non-serializable input */
+    }
+    if (size > 3_000_000)
+      ctx.addIssue({
+        code: "custom",
+        path: ["data"],
+        message: "حجم البيانات كبير؛ ارفع المرفقات كملفات خاصة",
+      });
+  });
+async function guarded<T>(action: () => Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof OperationsError)
+      throw new TRPCError({ code: error.code, message: error.message });
+    if (error instanceof TRPCError) throw error;
+    // Do not leak SQL, credentials, connection strings or stack details to the client.
+    throw new TRPCError({
+      code: "INTERNAL_SERVER_ERROR",
+      message:
+        "تعذر إتمام العملية أو تحميل البيانات. لم تُعرض أرصدة افتراضية؛ حاول مجددًا أو راجع الإدارة.",
+    });
+  }
+}
+/** Parent owns the independently authorized summary and private opFiles procedures. */
+export const operationsRouter = router({
+  snapshot: protectedProcedure.query(({ ctx }) =>
+    guarded(() => getOperationsSnapshot(ctx.user)),
+  ),
+  command: protectedProcedure
+    .input(operationsCommandSchema)
+    .mutation(({ ctx, input }) =>
+      guarded(() => runOperationsCommand(input as OpCommand, ctx.user)),
+    ),
+});

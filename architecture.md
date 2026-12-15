@@ -1,0 +1,67 @@
+# معمارية النسخة الجديدة
+
+الإبقاء على Expo Router / React Native / TypeScript + Express/tRPC + MySQL/Drizzle الحالي. واجهة عربية تشغيلية بلون أخضر داكن #123D32، خلفية #F4F6F4، تمييز ذهبي هادئ #B8944D. بطاقات محتوى لا ارتفاعات زخرفية؛ عناوين قصيرة وأزرار 44px، مسافات 8/12/16، RTL. لا صور زخرفية جديدة.
+
+## التقسيم
+
+- shared/operations-model.ts: عقد البيانات المشترك (OpState, OpRecord, OpEvent, OpMovement, OpCommand, OpSnapshot).
+- shared/operations-engine.ts: محرك انتقالات نقي وموثّق وصلاحيات، اختبارات دون اتصال بالبيانات الحية.
+- server/operations-repository.ts: جداول مستقلة للنطاق الجديد op_*، معاملة وقفل نطاق لمنع التزامن المزدوج، مستندات JSON ذات نوع وإصدار وأحداث وحركات مستقلّة. لا تغيير أو حذف لأي جدول قديم.
+- server/operations-router.ts: operations.snapshot / operations.command / operations.summary، جميعها محمية. Snapshot يعيد السجلات المخوّل بها فقط ومجموعة الموظفين النشطين بدون أسرار. command يتحقق من الإدخال والصلاحية والإصدار والمفتاح.
+- lib/operations-client.tsx: useOperations hook، تحديث Snapshot بعد الأمر، خطأ ظاهر وعدم إظهار فشل تحميل كصفر.
+- components/operations-ui.tsx: Page, Card, Field, Button, Select, Quantity, Attachments, Signature، لغة عربية وأحجام متجاوبة، طباعة آمنة.
+- components/operations-production.tsx: OrdersPanel, ProductionPanel, StagesPanel.
+- components/operations-commercial.tsx: PlanningPanel, SalesPanel, ReturnsPanel.
+- shared/operations-reports.ts + components/operations-reports.tsx: التقارير والمؤشرات والطباعة.
+- app/(tabs)/index.tsx: لوحة الوحدات الثمانية فقط.
+- app/operations/[module].tsx: شاشة الوحدة حسب الصلاحية. حجب المسارات القديمة من الواجهة الجديدة؛ إدارة الحسابات والتسجيل/الخروج محفوظة.
+
+## عقد frontend/backend
+
+جميع commands تحمل key فريدًا وإصدار version عند تعديل id. snapshot يعيد state + staff + permissions + serverTime. بيانات المستندات:
+
+production_order: name,size,color,pairs,type,source (warehouse/representative/custom), customer {name,phone,commercialName,registration,taxNumber,email,responsible}, dueAt,durationHours,signature,attachments,planId?,salesOrderId?. actions order.save / order.send.
+
+yarn_request: lines [{name,number,color,grams,issuedGrams}],signature,attachments,productionOrderId?, receivedAt?. actions yarn.save / yarn.send / yarn.issue (lines with issuedGrams, mode full/partial, signature) / yarn.receive. purchase_request ينشأ للنواقص آليًا.
+
+machine/shift: name. actions machine.save / shift.save (admin/production manager).
+
+batch: machineId,shiftId,orderId,planId?,yarnRequestId?,name,size,color,type,image?,components [{name,grams}],firstPairs,secondPairs,needles,yarnUsedGrams,wasteGrams,receiverId,signature,attachments,startedAt,endedAt,barcode. actions batch.start / batch.finish / batch.send. batch.start يسجل زمن البداية تلقائيًا؛ batch.finish الزمن النهائي وبيانات الكميات؛ batch.send إلى الروسو.
+
+stage: batchId,stage (rosso/qalb/antislip/kawiya/inspection/packing/storage),barcode,name,size,color,type,image,firstPairs,secondPairs,receivedAt,deliveredFirstPairs,deliveredSecondPairs,damagedPairs,convertedPairs,remainingFirstPairs,remainingSecondPairs. actions stage.receive / stage.deliver {firstPairs,secondPairs,damagedFirstPairs,damagedSecondPairs,convertPairs,receiverId,signature}. التخزين: label.create {packPairs:12|6|3,price,grade:first|second}; stock.transfer {signature,labelsAttached:true}; label.print لا حركة مخزون. الملصقات تحمل barcode وقيمة packPairs.
+
+sales_order: customer {name,phone},lines [{name,size,color,barcode,grade,pairs,deliveredPairs}],signature,attachments,approvedAt,dueAt,reason. actions sales.save / sales.send / sales.approve / sales.reject {reason,signature} / sales.deliver {lines[{index,pairs}],mode:full|partial,invoiceNumber,invoiceDate,amount,signature}. invoice ينشأ مع الفاتورة. sales.toProduction {index,pairs,dueAt,type}.
+
+collection: customer {name,phone},amount,method (network/transfer/receipt),attachments,signature. action collection.save.
+
+return: customer {name,phone},name,size,color,barcode,grade,pairs,reason,saleId?,invoiceNumber,invoiceDate,amount,signature. actions return.save / return.send / return.receive {invoiceNumber,invoiceDate,amount,signature} / return.reject {reason,signature}.
+
+goal: goalType (production/sales/collection/custom),name,size,color,customer?,target,assigneeId,startDate,endDate,signature,managerSignature. action goal.save. المتحقق مشتق من records/movements الفعلية خلال الفترة وبالمسؤول والرابط.
+
+التوقيع: data URL صورة PNG/JPEG أو رسم؛ محرك الأحداث يحفظ snapshot للمستند مع الموقّع ووقت الخادم. المرفقات images/PDF تحفظ خاصة في نطاق مخوّل. الأسعار والمبالغ حقول لازمة فقط للفواتير، لا لأمر الإنتاج ولا طلب العميل الابتدائي.
+
+## الأرشيف والنسخ
+
+لا مسح للجداول القديمة؛ تبقى نسخة قراءة قابلة لاسترجاع النطاق السابق. النسخ المشفر خارج Git والتطبيق؛ ملف البيانات مع مخطط DDL وتحقّق SHA256 والاستعادة دون overwrite تلقائي. جميع اختبارات الكتابة على قاعدة معزولة فقط. النشر منفصل عن حفظ نسخة المشروع.
+
+## الربط والتصحيح الموثّق
+
+أمر إنتاج النواقص يحفظ salesOrderId وsalesLineIndex وهوية السطر المستهدف. ينتقل الرابط إلى الدفعة ثم حركة المخزون، مع بقاء barcode الدفعة دائمًا وbarcode طلب البيع ثابتًا. التخصيص عند الصرف من لوت فعلي مطابق أو من إنتاج النواقص المخصص لنفس السطر، لا من لوت غير مرتبط. حساب المتبقي يعتمد allocations وحركاته ولا يكتفي بتعديل الكمية على سطر الطلب.
+
+record.correct للأدمن فقط، على id/version الأصل وبـmode cancel أو replace وreason وsignature وreplacement عند الاستبدال. correction مستقل applied، يحمل targetId/originalId وoriginalSnapshot وcorrectedAt/correctedBy وstockMovementIds وfinancialEffects وreplacementId عند وجوده. لا تغيير صامت في الأصل المالي؛ stock compensation correction_in/correction_out مربوطة بـoriginalMovementId. جداول الحركة تستخدم movement_type VARCHAR(20)، وتقوم ensureOperationsSchema بترقية العمود القديم ذي السعة10 صراحة دون تعديل الجداول التاريخية أو بيانات الحسابات.
+
+الفاتورة تعكس تخصيصاتها الفعلية وتُراجع مرتجعاتها والمتبقي. المرتجع يعكس كميته من المخزون فقط إذا توفر الرصيد. التحصيل يعكس المبلغ. المحرك يدعم استبدالًا ذريًا لهذه الفروع وتعديل المستقبل الآمن لكمية/موعد أمر إنتاج أو المطلوب بنفس بنود العهد دون تغيير الهوية أو عكس المصروف/المنتج. التراجع العام عن دفعة أو مرحلة أو تخزين غير مدعوم ويُرفض صراحة. components/operations-correction.tsx تعرض إلغاء الأثر المالي للأدمن في المبيعات والمرتجعات مع مراجعة ثم تأكيد، لا توهم بوجود تراجع عام.
+
+تقارير المال تحتفظ بالأصل في تاريخ فاتورته/سنده وتضيف دلتا الأصل السالبة في correctedAt، وتحتسب البديل المستقل مرة واحدة على تاريخه. مصادر حركة المخزون تحل الحدث المطابق للوقت والمنفذ ومفتاح الأمر والإجراء، ولا تسترجع مستندًا أو توقيعًا حُجب بصلاحيات snapshot. أرصدة بداية/نهاية الفترة تشمل إشارات الحركات التعويضية الحقيقية.
+
+goal.save يثبت هوية المُعدّ ووقت/نسخة توقيعه. goal.signManager يُنفذ من حساب مدير ثانٍ مخوّل من نفس القسم أو الأدمن، وليس صاحب/مُعدّ الهدف نفسه، ويحفظ managerSignatureActorId/managerSignedAt/managerSignedVersion. التعديل يلغي اعتماد النسخة السابقة. components/operations-commercial/goal-signing.tsx تُركّب بمفتاح id:version حتى لا ينتقل الرسم إلى نسخة أحدث صامتًا. قراءة الهدف المعيّن عبر المؤشرات لا تمنح صلاحية كتابة التخطيط.
+
+## أدلة التحقق وحدودها
+
+الاختبارات المالية والمخزنية على TiDB معزولة، بما فيها ترقية العمود، مسارا الإنتاج إلى الملصقات والمخزون، إنتاج النواقص إلى اللوت الفعلي، التزامن وإعادة المحاولة، الإلغاء والاستبدال، رفض الرصيد السالب، ومقارنات الفترات. اختبار الدخول بالحسابات الـ25 تم على نسخ مشفرة معزولة. تجربة متصفح بحساب اختباري مستقل أثبتت الدخول والرئيسية ذات8وحدات والتنقل إلى الأمر وبقاء3درزن+0زوج=36زوج والبحث في القائمة. لا تثبت تجربة الويب تشغيل الكاميرا أو المرفقات على جهاز فعلي ولا نسخة APK. خدمة AI أعادت412؛ الحسابات والتقارير لا تعتمد على نجاحها.
+
+التحقق النهائي بعد الدمج: 506 اختبارات ناجحة في88ملفًا على قاعدة معزولة (اختباران حيّان تاريخيان اختياريان متجاوزان)، ثم142اختبارًا مركزًا ناجحًا في8ملفات بعد إضافة توقيع المدير المستقل. فحص TypeScript والبناء الإنتاجي للويب والخادم ناجحان. scripts/operations-ui-smoke.py يُرفض خارج harness المعزول؛ اختبر فشل كلمة المرور مع بقاء الحقول والخطأ، ثم دخولًا حقيقيًا بحساب اختباري، وثماني وحدات، ومقاسات1366×768 و768×1024 و390×844 بلا تجاوز أفقي للرئيسية، و3درزن+0زوج=36زوج، وبحثًا واختيارًا من قائمة نوع المنتج، وصفر أخطاء JavaScript. مخرجات الصور تحت.webdev/validation ليست بيانات مصنع ولا إثبات تشغيل native.
+
+تهيئة الحركة الإضافية النهائية أكدت25حسابًا وصفر مستندات وأحداث وحركات فيv2، مع عدم إدخال أي سجلات اختبار إلى قاعدة المصنع. حفظ النسخة فيmain لا يساوي نشرها؛ publishing.auto_publish=false.
+
+تمت معالجة سببي فراغات الجوال برمجيًا: عرض بطاقة الرئيسية يحسب مساحة المحتوى الصافية بعد الهوامش والفواصل بدل نسبة48.5% التي لا تستوعب فاصل12px على390px. عرض التخطيط الآن عمودان للهاتف وثلاثة للتابلت وأربعة للكمبيوتر، وعنوان المتابعة فوق الأزرار في الهاتف. تمت إزالة flexBasis/flexGrow من Field/Select/Quantity في السياق الرأسي؛ يطبّق Row تمددها في الاتجاه الأفقي فقط. حقلا الدرزن والزوج compact في صف واحد. اختبار الواجهة يرفض اختلاف موضع أول بطاقتين رأسيًا، أو انفصال حقلي الكمية، أو ارتفاع حقل البحث المفرد فوق120px، أو تمرير أفقي غير لازم.

@@ -95,10 +95,10 @@ export default function LoginScreen() {
             {/* Logo Section */}
             <View style={styles.logoSection}>
               <View style={styles.logoCircle}>
-                <MaterialIcons name="factory" size={44} color="#0a7ea4" />
+                <MaterialIcons name="factory" size={44} color="#123D32" />
               </View>
               <Text style={styles.logoTitle}>{t("app_name")}</Text>
-              <Text style={styles.logoSubtitle}>{t("app_subtitle")}</Text>
+              <Text style={styles.logoSubtitle}>{isAr ? "مصنع السلطان للجوارب · الدخول بالحسابات الحالية" : "Sultan Factory · Sign in with your existing account"}</Text>
             </View>
 
             {/* Form Card */}
@@ -241,14 +241,16 @@ const styles = StyleSheet.create({
   mainContainer: {
     flex: 1,
     justifyContent: "center",
-    paddingHorizontal: 24,
-    paddingVertical: 40,
-    backgroundColor: "#0a7ea4",
-
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 64,
+    backgroundColor: "#123D32",
   },
   logoSection: {
     alignItems: "center",
-    marginBottom: 36,
+    marginBottom: 20,
+    width: "100%",
+    maxWidth: 540,
   },
   logoCircle: {
     width: 88,
@@ -265,19 +267,22 @@ const styles = StyleSheet.create({
     elevation: 6,
   },
   logoTitle: {
-    fontSize: 30,
+    fontSize: 25,
     fontWeight: "bold",
     color: "white",
     marginBottom: 6,
+    textAlign: "center",
   },
   logoSubtitle: {
     fontSize: 14,
     color: "rgba(255,255,255,0.8)",
   },
   formCard: {
+    width: "100%",
+    maxWidth: 480,
     backgroundColor: "white",
-    borderRadius: 20,
-    padding: 24,
+    borderRadius: 14,
+    padding: 20,
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.12,
@@ -332,12 +337,12 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   loginButton: {
-    backgroundColor: "#0a7ea4",
+    backgroundColor: "#123D32",
     borderRadius: 12,
     paddingVertical: 15,
     marginTop: 4,
     marginBottom: 12,
-    shadowColor: "#0a7ea4",
+    shadowColor: "#123D32",
     shadowOffset: { width: 0, height: 3 },
     shadowOpacity: 0.3,
     shadowRadius: 6,
@@ -354,7 +359,7 @@ const styles = StyleSheet.create({
     marginBottom: 16,
   },
   forgotPasswordText: {
-    color: "#0a7ea4",
+    color: "#123D32",
     fontWeight: "600",
     fontSize: 13,
     textAlign: "center",
@@ -384,7 +389,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
   },
   registerLink: {
-    color: "#0a7ea4",
+    color: "#123D32",
     fontWeight: "700",
     fontSize: 13,
   },

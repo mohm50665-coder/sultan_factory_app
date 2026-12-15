@@ -2,11 +2,11 @@ import { AXIOS_TIMEOUT_MS, COOKIE_NAME, ONE_YEAR_MS } from "../../shared/const.j
 import { ForbiddenError } from "../../shared/_core/errors.js";
 import axios, { type AxiosInstance } from "axios";
 import { parse as parseCookieHeader } from "cookie";
-import { eq } from "drizzle-orm";
 import type { Request } from "express";
 import { SignJWT, jwtVerify } from "jose";
-import { appSettings, type User } from "../../drizzle/schema";
+import type { User } from "../../drizzle/schema";
 import * as db from "../db";
+import { LOCAL_SESSION_COOKIE_NAME, readLocalSessionUser } from "../session-security";
 import { ENV } from "./env";
 import type {
   ExchangeTokenRequest,
@@ -138,6 +138,9 @@ class SDKServer {
 
   private getSessionSecret() {
     const secret = ENV.cookieSecret;
+    if (!secret || !secret.trim()) {
+      throw new Error("JWT_SECRET must be configured for authentication");
+    }
     return new TextEncoder().encode(secret);
   }
 
@@ -204,8 +207,8 @@ class SDKServer {
         appId,
         name,
       };
-    } catch (error) {
-      console.warn("[Auth] Session verification failed", String(error));
+    } catch {
+      console.warn("[Auth] Session verification failed");
       return null;
     }
   }
@@ -243,34 +246,16 @@ class SDKServer {
     const cookies = this.parseCookies(req.headers.cookie);
     const sessionCookie = token || cookies.get(COOKIE_NAME);
 
-    // Local employee login stores the database user id in the session cookie/header.
-    // Resolve it before attempting OAuth JWT verification so protected local-user
-    // operations (including admin deletion) receive the actual database user.
-    const localSessionId = req.headers["x-session-id"] || (!token && sessionCookie && /^\d+$/.test(sessionCookie) ? sessionCookie : undefined);
-    const localUserId = Array.isArray(localSessionId) ? localSessionId[0] : localSessionId;
-    if (typeof localUserId === "string" && /^\d+$/.test(localUserId)) {
-      const localUser = await db.getUserById(Number(localUserId));
-      if (localUser) {
-        if (!localUser.isActive) {
-          throw ForbiddenError("This employee account is disabled. Please sign in with an active account.");
-        }
-        // Local sessions are represented by the user id cookie. A server-side
-        // revocation marker is therefore required to invalidate old admin
-        // cookies after a global security action.
-        if (localUser.role === "admin") {
-          const database = await db.getDb();
-          const revocation = database
-            ? await database.select({ value: appSettings.value }).from(appSettings).where(eq(appSettings.key, "admin_sessions_revoked_at")).limit(1)
-            : [];
-          const revokedAt = revocation[0]?.value ? new Date(String(revocation[0].value)).getTime() : 0;
-          const signedInAt = localUser.lastSignedIn ? new Date(localUser.lastSignedIn).getTime() : 0;
-          if (revokedAt > 0 && (!signedInAt || signedInAt < revokedAt)) {
-            throw ForbiddenError("Admin session revoked. Please sign in again.");
-          }
-        }
-        return localUser;
-      }
-    }
+    // Local password login uses a signed, purpose-scoped credential. A profile
+    // id, numeric cookie or numeric header is never proof of authentication.
+    // Prefer the explicit mobile header to avoid a stale browser cookie choosing
+    // a different employee. OAuth bearer/app_session_id remains independent.
+    const localHeader = req.headers["x-session-id"];
+    const localToken = typeof localHeader === "string"
+      ? localHeader
+      : localHeader === undefined ? cookies.get(LOCAL_SESSION_COOKIE_NAME) : undefined;
+    const localUser = await readLocalSessionUser(localToken);
+    if (localUser) return localUser;
 
     const session = await this.verifySession(sessionCookie);
 
@@ -306,7 +291,7 @@ class SDKServer {
         });
         user = await db.getUserByOpenId(userInfo.openId);
       } catch (error) {
-        console.error("[Auth] Failed to sync user from OAuth:", error);
+        console.error("[Auth] Failed to sync user from OAuth");
         throw ForbiddenError("Failed to sync user info");
       }
     }

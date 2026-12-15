@@ -113,39 +113,53 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const bootstrapAsync = async () => {
+    const generationAtRequest = sessionGeneration.current;
     try {
-      const storedUser = await AsyncStorage.getItem(USER_STORAGE_KEY);
-      if (storedUser) {
-        const parsed = JSON.parse(storedUser);
-        setUser(parsed);
-        // Older application versions saved only the profile. Restore the
-        // missing session key before report screens start their API requests.
-        await persistLocalSessionForUser(parsed);
+      const sessionId = await getLocalSessionId();
+      if (generationAtRequest !== sessionGeneration.current) return;
+      if (!sessionId) {
+        // Old cached profiles/numeric ids cannot authenticate an employee.
+        await clearLocalSession();
+        return;
       }
-    } catch (e) {
-      console.error("Failed to restore user:", e);
+      const result = await apiCall("auth.me", undefined, "query");
+      if (generationAtRequest !== sessionGeneration.current) return;
+      if (result) {
+        await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result));
+        if (generationAtRequest === sessionGeneration.current) setUser(result);
+      } else {
+        await clearLocalSession();
+      }
+    } catch {
+      // Do not treat an unverifiable cached profile as a signed-in session.
+      console.warn("Unable to verify the saved employee session.");
     } finally {
-      setIsLoading(false);
+      if (generationAtRequest === sessionGeneration.current) setIsLoading(false);
     }
   };
 
   const login = async (username: string, password: string) => {
-    setIsLoading(true);
+    const generationAtRequest = ++sessionGeneration.current;
+    // Global loading guards only bootstrap. The form owns submission loading;
+    // unmounting it here would discard credentials and the server error.
     setError(null);
     try {
       const result = await apiCall("auth.login", { username, password });
-      if (result?.user) {
-        sessionGeneration.current += 1;
-        setUser(result.user);
-        await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result.user));
-        await persistLocalSessionForUser(result.user);
+      if (generationAtRequest !== sessionGeneration.current) return;
+      if (!result?.user || !result?.sessionId) {
+        throw new Error("تعذر إنشاء جلسة آمنة. يرجى تسجيل الدخول مجدداً.");
       }
+      const sessionId = await persistLocalSessionForUser(result.user, result.sessionId);
+      if (generationAtRequest !== sessionGeneration.current) return;
+      if (!sessionId) throw new Error("تعذر إنشاء جلسة آمنة. يرجى تسجيل الدخول مجدداً.");
+      await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result.user));
+      if (generationAtRequest === sessionGeneration.current) setUser(result.user);
     } catch (err) {
       const message = err instanceof Error ? err.message : "فشل تسجيل الدخول";
-      setError(message);
+      if (generationAtRequest === sessionGeneration.current) setError(message);
       throw err;
     } finally {
-      setIsLoading(false);
+      if (generationAtRequest === sessionGeneration.current) setIsLoading(false);
     }
   };
 
@@ -158,7 +172,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     department: string,
     password: string
   ) => {
-    setIsLoading(true);
+    // Keep the registration form mounted while its own submit state is pending.
     setError(null);
     try {
       await apiCall("auth.register", { name, username, email, phone, position, department, password });
@@ -187,7 +201,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       await apiCall("auth.logout", undefined);
     } catch (err) {
       // Logging out locally must still succeed when the server is unreachable.
-      console.warn("Server session could not be cleared during logout:", err);
+      console.warn("Server session could not be cleared during logout.");
     } finally {
       await clearLocalSession();
       setIsLoading(false);
@@ -206,18 +220,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const refreshUser = async () => {
     const generationAtRequest = sessionGeneration.current;
     try {
+      const sessionId = await getLocalSessionId();
+      if (generationAtRequest !== sessionGeneration.current) return;
+      if (!sessionId) {
+        setUser(null);
+        await clearLocalSession();
+        return;
+      }
       const result = await apiCall("auth.me", undefined, "query");
       if (result && generationAtRequest === sessionGeneration.current) {
-        setUser(result);
         await AsyncStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result));
+        if (generationAtRequest === sessionGeneration.current) setUser(result);
+      } else if (generationAtRequest === sessionGeneration.current) {
+        setUser(null);
+        await clearLocalSession();
       }
-    } catch (e) {
+    } catch {
       if (generationAtRequest !== sessionGeneration.current) return;
-      // Fallback to stored data
-      const storedUser = await AsyncStorage.getItem(USER_STORAGE_KEY);
-      if (storedUser) {
-        setUser(JSON.parse(storedUser));
-      }
+      // A transient network failure may retain the already verified current
+      // user, but must never restore an account from an untrusted profile.
     }
   };
 

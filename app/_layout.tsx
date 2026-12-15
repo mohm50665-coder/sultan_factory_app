@@ -16,6 +16,7 @@ import {
 import type { EdgeInsets, Metrics, Rect } from "react-native-safe-area-context";
 
 import { initManusRuntime, subscribeSafeAreaInsets } from "@/lib/_core/manus-runtime";
+import { operationsRedirect } from "@/shared/operations-navigation";
 
 const DEFAULT_WEB_INSETS: EdgeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 const DEFAULT_WEB_FRAME: Rect = { x: 0, y: 0, width: 0, height: 0 };
@@ -23,9 +24,6 @@ const DEFAULT_WEB_FRAME: Rect = { x: 0, y: 0, width: 0, height: 0 };
 export const unstable_settings = {
   anchor: "(tabs)",
 };
-
-// الشاشات التي لا تتطلب تسجيل دخول
-const AUTH_SCREENS = ["login", "register", "forgot-password", "sample-approval"];
 
 // Error Boundary to prevent white screen crash
 class ErrorBoundary extends React.Component<
@@ -72,24 +70,19 @@ function NavigationContent() {
   const { isSignedIn, isLoading, user } = useAuth();
   const segments = useSegments();
   const router = useRouter();
+  const destination = operationsRedirect(segments[0], isSignedIn, user?.role);
 
   useEffect(() => {
     if (isLoading) return;
+    if (destination) router.replace(destination);
+  }, [destination, isLoading, router]);
 
-    const currentSegment = segments[0] as string;
-    const isAuthScreen = AUTH_SCREENS.includes(currentSegment);
-    const isAdminAddingUser = currentSegment === "register" && user?.role === "admin";
-
-    if (isSignedIn && isAuthScreen && !isAdminAddingUser) {
-      router.replace("/(tabs)");
-    } else if (!isSignedIn && !isAuthScreen && currentSegment !== "oauth") {
-      router.replace("/login");
-    }
-  }, [isSignedIn, segments, isLoading, user?.role]);
+  if (isLoading || destination) return <View style={{ flex: 1, backgroundColor: "#F4F6F4", justifyContent: "center", alignItems: "center" }}><Text style={{ color: "#123D32" }}>جارٍ التحقق من الحساب…</Text></View>;
 
   return (
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Screen name="(tabs)" />
+      <Stack.Screen name="operations/[module]" />
       <Stack.Screen name="login" options={{ presentation: "fullScreenModal" }} />
       <Stack.Screen name="register" options={{ presentation: "fullScreenModal" }} />
       <Stack.Screen name="forgot-password" options={{ presentation: "fullScreenModal" }} />

@@ -20,7 +20,7 @@ const timestamp = bundleId.split(".").pop()?.replace(/^t/, "") ?? "";
 const schemeFromBundleId = `manus${timestamp}`;
 
 const env = {
-  appName: "مصنع السلطان",
+  appName: "الأهداف وإجراءات التنفيذ والمراقبة",
   appSlug: "sultan_factory_app",
   logoUrl: "https://d2xsxph8kpxj0f.cloudfront.net/310519663396423140/PAoTpRZYv26mjfaeASDQLQ/icon-5ZELJwzhNmnzHAeykK5T6w.png",
   scheme: schemeFromBundleId,
@@ -28,8 +28,9 @@ const env = {
   androidPackage: bundleId,
 };
 
-const config: ExpoConfig = {
+const config: ExpoConfig & { logoUrl: string } = {
   name: env.appName,
+  logoUrl: "./assets/images/icon.png",
   slug: env.appSlug,
   version: "1.1.2",
   orientation: "portrait",

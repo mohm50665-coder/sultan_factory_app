@@ -22,12 +22,12 @@ describe("استعادة جلسة التقارير", () => {
     vi.clearAllMocks();
   });
 
-  it("يعيد إنشاء معرف الجلسة من ملف المستخدم النشط المحفوظ", async () => {
+  it("لا يخترع جلسة دخول من ملف المستخدم النشط المحفوظ", async () => {
     const { getLocalSessionId, SESSION_STORAGE_KEY, USER_STORAGE_KEY } = await import("../lib/local-session");
     storage[USER_STORAGE_KEY] = JSON.stringify({ id: 27, isActive: 1, name: "موظف اختبار" });
 
-    await expect(getLocalSessionId()).resolves.toBe("27");
-    expect(storage[SESSION_STORAGE_KEY]).toBe("27");
+    await expect(getLocalSessionId()).resolves.toBeNull();
+    expect(storage[SESSION_STORAGE_KEY]).toBeUndefined();
   });
 
   it("لا يرسل معرف جلسة لحساب معطّل أو ملف مستخدم غير صالح", async () => {
@@ -41,10 +41,17 @@ describe("استعادة جلسة التقارير", () => {
 
   it("يحافظ على معرف الجلسة الصحيح الموجود ولا يستبدله", async () => {
     const { getLocalSessionId, SESSION_STORAGE_KEY, USER_STORAGE_KEY } = await import("../lib/local-session");
-    storage[SESSION_STORAGE_KEY] = "14";
+    storage[SESSION_STORAGE_KEY] = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxNCJ9.signedTokenShapeOnly";
     storage[USER_STORAGE_KEY] = JSON.stringify({ id: 27, isActive: 1 });
 
-    await expect(getLocalSessionId()).resolves.toBe("14");
-    expect(storage[SESSION_STORAGE_KEY]).toBe("14");
+    await expect(getLocalSessionId()).resolves.toBe("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxNCJ9.signedTokenShapeOnly");
+    expect(storage[SESSION_STORAGE_KEY]).toBe("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxNCJ9.signedTokenShapeOnly");
+  });
+
+  it("يمسح المعرف الرقمي السابق ويطلب دخولًا بكلمة المرور", async () => {
+    const { getLocalSessionId, SESSION_STORAGE_KEY } = await import("../lib/local-session");
+    storage[SESSION_STORAGE_KEY] = "14";
+    await expect(getLocalSessionId()).resolves.toBeNull();
+    expect(storage[SESSION_STORAGE_KEY]).toBeUndefined();
   });
 });

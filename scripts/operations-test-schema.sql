@@ -1,0 +1,26 @@
+-- Used ONLY by manus-webdev-test --schema. Contains no factory data.
+CREATE TABLE users (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  openId VARCHAR(64) NOT NULL UNIQUE,
+  name VARCHAR(255) NOT NULL,
+  username VARCHAR(100) NOT NULL UNIQUE,
+  email VARCHAR(320) NOT NULL,
+  phone VARCHAR(20),
+  position VARCHAR(255),
+  department VARCHAR(100),
+  password VARCHAR(255) NOT NULL,
+  loginMethod VARCHAR(64),
+  role ENUM('user','admin','manager','supervisor') NOT NULL DEFAULT 'user',
+  isActive INT NOT NULL DEFAULT 0,
+  allowedSections JSON,
+  toolPermissions JSON,
+  createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  lastSignedIn TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE appSettings (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  `key` VARCHAR(100) NOT NULL UNIQUE,
+  value TEXT NOT NULL,
+  updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);

@@ -1,0 +1,1794 @@
+import {
+  OpData,
+  OpCorrectionData,
+  OpEvent,
+  OpFinancialEffect,
+  OpMovement,
+  OpRecord,
+  OpState,
+  STAGE_NAMES,
+} from "./operations-model";
+
+export type ReportFilters = {
+  machineId?: string;
+  shiftId?: string;
+  machineStatus?: string;
+};
+export type ReportPeriod = "daily" | "weekly" | "monthly" | "custom";
+export interface ReportSource {
+  recordId: string;
+  reference: string;
+  kind: string;
+  date: string;
+  eventId?: string;
+  movementId?: string;
+  actorId?: number;
+  signature?: string;
+  version?: number;
+  action?: string;
+}
+export interface ReportRow {
+  id: string;
+  values: Record<string, string | number | null>;
+  sources: ReportSource[];
+}
+export interface ReportSection {
+  id: string;
+  title: string;
+  columns: string[];
+  rows: ReportRow[];
+  totals: Record<string, number | null>;
+}
+export interface MachineReportRow {
+  machineId: string;
+  machineName: string;
+  machineStatus: "worked" | "idle";
+  status: string;
+  name: string;
+  size: string;
+  color: string;
+  shiftId: string;
+  shiftName: string;
+  pairs: number;
+  firstPairs: number;
+  secondPairs: number;
+  dozens: number;
+  remainderPairs: number;
+  batchIds: string[];
+  sources: ReportSource[];
+}
+export interface ReportMetric {
+  id: string;
+  label: string;
+  value: number | null;
+  unit: string;
+  sectionId: string;
+  sources: ReportSource[];
+}
+export interface OperationsReport {
+  from: string;
+  to: string;
+  filters: ReportFilters;
+  filterLabels: { machine: string; shift: string; status: string };
+  sections: ReportSection[];
+  allMachines: MachineReportRow[];
+  metricCards: ReportMetric[];
+  metrics: {
+    productionPairs: number;
+    firstPairs: number;
+    secondPairs: number;
+    dozens: number;
+    remainderPairs: number;
+    workedMachines: number;
+    idleMachines: number;
+    yarnIssuedGrams: number;
+    yarnReceivedGrams: number;
+    yarnDeficitGrams: number;
+    wasteGrams: number;
+    yarnUsedGrams: number;
+    wastePercent: number | null;
+    openingStockPairs: number;
+    closingStockPairs: number;
+    stockInPairs: number;
+    soldPairs: number;
+    returnedPairs: number;
+    stockCorrectionInPairs: number;
+    stockCorrectionOutPairs: number;
+    invoiceAmount: number;
+    returnAmount: number;
+    netSalesAmount: number;
+    collectionAmount: number;
+    stageReceivedPairs: number;
+    stageDeliveredPairs: number;
+    damagedPairs: number;
+    convertedPairs: number;
+  };
+  signedDocuments: ReportSource[];
+  notes: string[];
+}
+export interface GoalProgress {
+  achieved: number;
+  target: number;
+  remaining: number;
+  percent: number | null;
+  from: string;
+  to: string;
+  unit: string;
+  sourceIds: string[];
+  sources: ReportSource[];
+  status: "notStarted" | "active" | "ended" | "invalid";
+  notes: string[];
+}
+
+const number = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const nonnegative = (value: unknown) => Math.max(0, number(value));
+const text = (value: unknown) => (value == null ? "" : String(value));
+/** Date-only values are business dates, timestamps are converted to Riyadh. Invalid dates never leak into a period. */
+export function operationsBusinessDate(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    const date = new Date(`${value}T00:00:00Z`);
+    return Number.isFinite(date.getTime()) &&
+      date.toISOString().slice(0, 10) === value
+      ? value
+      : null;
+  }
+  if (
+    !/^\d{4}-\d{2}-\d{2}T/.test(value) ||
+    !/(Z|[+-]\d{2}:?\d{2})$/i.test(value)
+  )
+    return null;
+  if (operationsBusinessDate(value.slice(0, 10)) === null) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Riyadh",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+const validDay = (value: string) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(value) && operationsBusinessDate(value) === value;
+const inPeriod = (date: string | null, from: string, to: string) =>
+  date !== null && date >= from && date <= to;
+const shiftDay = (day: string, count: number) => {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + count);
+  return d.toISOString().slice(0, 10);
+};
+/** Daily, rolling seven-day week, calendar month, or the exact custom dates. */
+export function operationsPeriod(
+  period: ReportPeriod,
+  now: Date = new Date(),
+  custom?: { from: string; to: string },
+) {
+  const today = operationsBusinessDate(now.toISOString())!;
+  if (period === "custom") return custom ?? { from: today, to: today };
+  if (period === "weekly") return { from: shiftDay(today, -6), to: today };
+  if (period === "monthly")
+    return { from: `${today.slice(0, 7)}-01`, to: today };
+  return { from: today, to: today };
+}
+const source = (
+  record: OpRecord,
+  date: string,
+  event?: OpEvent,
+  movement?: OpMovement,
+): ReportSource => ({
+  recordId: record.id,
+  reference: record.reference,
+  kind: record.kind,
+  date,
+  ...(event
+    ? {
+        eventId: event.id,
+        actorId: event.actorId,
+        signature: event.signature,
+        version: event.version,
+        action: event.action,
+      }
+    : { actorId: record.ownerId, version: record.version }),
+  ...(movement ? { movementId: movement.id, actorId: movement.actorId } : {}),
+});
+const sourcesUnique = (sources: ReportSource[]) =>
+  Array.from(
+    new Map(
+      sources.map((s) => [
+        `${s.recordId}:${s.eventId ?? ""}:${s.movementId ?? ""}:${s.date}`,
+        s,
+      ]),
+    ).values(),
+  );
+const sum = <T>(items: T[], get: (item: T) => number) =>
+  items.reduce((total, item) => total + get(item), 0);
+const row = (
+  id: string,
+  values: ReportRow["values"],
+  sources: ReportSource[] = [],
+): ReportRow => ({ id, values, sources: sourcesUnique(sources) });
+const receivedReturn = (r: OpRecord, state: OpState) =>
+  !["draft", "sent", "pending", "rejected", "cancelled", "canceled"].includes(
+    r.status,
+  ) &&
+  (["received", "accepted", "completed", "finalized"].includes(r.status) ||
+    state.events.some(
+      (e) => e.recordId === r.id && e.action === "return.receive",
+    ));
+const issuedInvoice = (r: OpRecord) =>
+  !["draft", "pending", "rejected", "cancelled", "canceled", "void"].includes(
+    r.status,
+  );
+const productMatches = (data: OpData, goal: OpData) =>
+  ["name", "size", "color"].every(
+    (key) => !text(goal[key]) || text(data[key]) === text(goal[key]),
+  );
+const batchProducts = (data: OpData): OpData[] =>
+  Array.isArray(data.products) && data.products.length ? data.products : [data];
+const batchQuantity = (data: OpData) =>
+  sum(
+    batchProducts(data),
+    (p) => nonnegative(p.firstPairs) + nonnegative(p.secondPairs),
+  );
+const recordEvents = (state: OpState, id: string, action?: string) =>
+  state.events
+    .filter((e) => e.recordId === id && (!action || e.action === action))
+    .sort((a, b) => a.at.localeCompare(b.at) || a.version - b.version);
+function correctionFacts(state: OpState) {
+  return state.records
+    .filter((r) => r.kind === "correction" && r.status === "applied")
+    .map((record) => {
+      const event = recordEvents(state, record.id, "record.correct").at(-1);
+      const data = (event?.snapshot ?? record.data) as OpCorrectionData;
+      return {
+        record,
+        event,
+        data,
+        date:
+          operationsBusinessDate(data.correctedAt) ??
+          operationsBusinessDate(event?.at ?? record.createdAt),
+        effects: (Array.isArray(data.financialEffects)
+          ? data.financialEffects
+          : []) as OpFinancialEffect[],
+      };
+    })
+    .sort((a, b) =>
+      (a.data.correctedAt ?? a.record.createdAt).localeCompare(
+        b.data.correctedAt ?? b.record.createdAt,
+      ),
+    );
+}
+/** A later void/supersession never erases the original operation's business-date history. */
+function historicalFinancialRecords(state: OpState) {
+  const corrections = correctionFacts(state);
+  return state.records.map((record) => {
+    const original = corrections.find((c) => c.data.originalId === record.id)
+      ?.data.originalSnapshot;
+    return ["invoice", "return", "collection"].includes(record.kind) &&
+      original?.id === record.id
+      ? original
+      : record;
+  });
+}
+function financialEvent(state: OpState, record: OpRecord, action: string) {
+  return (
+    recordEvents(state, record.id, action).at(-1) ??
+    (record.data.correctionId
+      ? recordEvents(state, record.id, "record.correct").at(-1)
+      : undefined)
+  );
+}
+const recordActionDate = (state: OpState, r: OpRecord, action: string) => {
+  const events = recordEvents(state, r.id, action);
+  return events.length
+    ? operationsBusinessDate(events[events.length - 1].at)
+    : null;
+};
+/** Only resolve an independently authorized document; stock visibility never grants document access. */
+function movementCreatingEvent(state: OpState, movement: OpMovement) {
+  const record = state.records.find((r) => r.id === movement.recordId);
+  if (!movement.recordId || !record) return undefined;
+  const action = {
+    in: "stock.transfer",
+    sale: "sales.deliver",
+    return: "return.receive",
+    correction_in: "record.correct",
+    correction_out: "record.correct",
+  }[movement.type];
+  const candidates = state.events.filter(
+    (e) =>
+      e.recordId === movement.recordId &&
+      (e.action === action ||
+        (record.data.correctionId &&
+          e.action === "record.correct" &&
+          e.snapshot.correctionId === record.data.correctionId)) &&
+      (!movement.correctionId || e.recordId === movement.correctionId) &&
+      e.actorId === movement.actorId &&
+      new Date(e.at).getTime() === new Date(movement.at).getTime(),
+  );
+  const commandKey = movement.key.replace(/#movement-\d+$/, "");
+  const keyed = candidates.filter(
+    (e) => e.key === commandKey || e.key.startsWith(`${commandKey}#`),
+  );
+  // Older snapshots may omit the command-key relationship. Never guess between multiple events.
+  return keyed.length === 1
+    ? keyed[0]
+    : commandKey === movement.key && candidates.length === 1
+      ? candidates[0]
+      : undefined;
+}
+function batchFact(state: OpState, record: OpRecord) {
+  const events = recordEvents(state, record.id, "batch.finish");
+  const event = events[events.length - 1];
+  const data = event ? { ...record.data, ...event.snapshot } : record.data;
+  const date =
+    operationsBusinessDate(data.endedAt) ??
+    (event ? operationsBusinessDate(event.at) : null);
+  return { record, event, data, date };
+}
+function invoiceResponsible(state: OpState, invoice: OpRecord): number {
+  const id =
+    invoice.data.salesOrderId ?? invoice.data.orderId ?? invoice.data.saleId;
+  const order = state.records.find(
+    (r) => r.id === id && r.kind === "sales_order",
+  );
+  return number(
+    invoice.data.responsibleId ??
+      invoice.data.salespersonId ??
+      invoice.data.representativeId ??
+      order?.data.responsibleId ??
+      order?.ownerId ??
+      invoice.ownerId,
+  );
+}
+function originalInvoice(state: OpState, returned: OpRecord) {
+  const id =
+    returned.data.originalInvoiceId ??
+    returned.data.invoiceId ??
+    returned.data.saleId;
+  return state.records.find(
+    (r) =>
+      r.kind === "invoice" &&
+      (r.id === id ||
+        (id &&
+          (r.data.salesOrderId ?? r.data.orderId ?? r.data.saleId) === id) ||
+        (returned.data.originalInvoiceNumber &&
+          r.data.invoiceNumber === returned.data.originalInvoiceNumber)),
+  );
+}
+function invoiceProductMatches(data: OpData, goal: OpData) {
+  if (!["name", "size", "color"].some((key) => text(goal[key]))) return true;
+  // Never allocate a mixed invoice amount to a product without priced line amounts.
+  return Array.isArray(data.lines) && data.lines.length
+    ? data.lines.every((line: OpData) => productMatches(line, goal))
+    : productMatches(data, goal);
+}
+export function calculateGoalProgress(
+  goal: OpRecord,
+  state: OpState,
+  now: Date = new Date(),
+): GoalProgress {
+  const data = goal.data;
+  const from = text(data.startDate);
+  const end = text(data.endDate);
+  const today = operationsBusinessDate(now.toISOString())!;
+  const target = nonnegative(data.target);
+  const to = validDay(end) && end < today ? end : today;
+  const type = text(data.goalType);
+  const unit = type === "production" || type === "custom" ? "زوج" : "ريال";
+  const base = { target, from, to, unit, notes: [] as string[] };
+  if (!validDay(from) || !validDay(end) || from > end)
+    return {
+      ...base,
+      achieved: 0,
+      remaining: target,
+      percent: null,
+      status: "invalid",
+      sources: [],
+      sourceIds: [],
+      notes: ["فترة الهدف غير صالحة."],
+    };
+  const assignee = data.assigneeId ?? goal.assigneeId;
+  const assigned = (id: number) => assignee == null || number(assignee) === id;
+  const sources: ReportSource[] = [];
+  const financialRecords = historicalFinancialRecords(state);
+  let achieved = 0;
+  if (type === "production" || type === "custom") {
+    for (const record of state.records.filter((r) => r.kind === "batch")) {
+      const fact = batchFact(state, record);
+      const order = state.records.find(
+        (r) => r.kind === "production_order" && r.id === fact.data.orderId,
+      );
+      if (
+        (fact.data.planId ?? order?.data.planId) !== goal.id ||
+        !inPeriod(fact.date, from, to) ||
+        !assigned(fact.event?.actorId ?? record.ownerId)
+      )
+        continue;
+      let qty = 0;
+      for (const p of batchProducts(fact.data))
+        if (
+          productMatches(p, data) &&
+          (!data.type || p.type === data.type) &&
+          (type !== "custom" || p.type === "تصنيع خاص")
+        )
+          qty += nonnegative(p.firstPairs) + nonnegative(p.secondPairs);
+      if (qty > 0) {
+        achieved += qty;
+        sources.push(source(record, fact.date!, fact.event));
+      }
+    }
+  } else if (type === "sales") {
+    for (const invoice of financialRecords.filter(
+      (r) => r.kind === "invoice" && issuedInvoice(r),
+    )) {
+      const date = operationsBusinessDate(invoice.data.invoiceDate);
+      if (
+        inPeriod(date, from, to) &&
+        assigned(invoiceResponsible(state, invoice)) &&
+        invoiceProductMatches(invoice.data, data)
+      ) {
+        achieved += nonnegative(invoice.data.amount);
+        sources.push(
+          source(
+            invoice,
+            date!,
+            financialEvent(state, invoice, "sales.deliver"),
+          ),
+        );
+      }
+    }
+    for (const returned of financialRecords.filter(
+      (r) => r.kind === "return" && receivedReturn(r, state),
+    )) {
+      const date = operationsBusinessDate(returned.data.invoiceDate);
+      const invoice = originalInvoice(state, returned);
+      const responsible = invoice
+        ? invoiceResponsible(state, invoice)
+        : number(returned.data.responsibleId ?? returned.ownerId);
+      if (
+        inPeriod(date, from, to) &&
+        assigned(responsible) &&
+        productMatches(returned.data, data)
+      ) {
+        achieved -= nonnegative(returned.data.amount);
+        sources.push(
+          source(
+            returned,
+            date!,
+            financialEvent(state, returned, "return.receive"),
+          ),
+        );
+      }
+    }
+    if (["name", "size", "color"].some((k) => text(data[k])))
+      base.notes.push(
+        "مبلغ الفاتورة المختلطة لا يوزع تخمينيًا على منتج؛ تُحسب الفواتير التي تخص المنتج كاملًا فقط.",
+      );
+  } else if (type === "collection") {
+    for (const record of financialRecords.filter(
+      (r) =>
+        r.kind === "collection" &&
+        !["draft", "rejected", "cancelled"].includes(r.status),
+    )) {
+      const event = financialEvent(state, record, "collection.save");
+      const date =
+        operationsBusinessDate(record.data.savedAt) ??
+        (event
+          ? operationsBusinessDate(event.at)
+          : operationsBusinessDate(record.createdAt));
+      if (
+        inPeriod(date, from, to) &&
+        assigned(number(record.data.responsibleId ?? record.ownerId))
+      ) {
+        achieved += nonnegative(record.data.amount);
+        sources.push(source(record, date!, event));
+      }
+    }
+  } else base.notes.push("نوع الهدف غير مدعوم؛ لم تُختلق قيمة متحققة.");
+  if (type === "sales" || type === "collection")
+    for (const correction of correctionFacts(state)) {
+      if (!inPeriod(correction.date, from, to)) continue;
+      for (const effect of correction.effects) {
+        if (
+          type === "collection"
+            ? effect.account !== "collections"
+            : !["sales", "returns"].includes(effect.account)
+        )
+          continue;
+        const original = correction.data.originalSnapshot;
+        const affected =
+          financialRecords.find((r) => r.id === effect.originalRecordId) ??
+          original;
+        if (!affected) continue;
+        const invoice =
+          affected.kind === "return"
+            ? originalInvoice(state, affected)
+            : affected;
+        const responsible =
+          type === "collection"
+            ? number(affected.data.responsibleId ?? affected.ownerId)
+            : invoice
+              ? invoiceResponsible(state, invoice)
+              : number(affected.data.responsibleId ?? affected.ownerId);
+        if (
+          !assigned(responsible) ||
+          (type === "sales" &&
+            !(effect.account === "sales"
+              ? invoiceProductMatches(affected.data, data)
+              : productMatches(affected.data, data)))
+        )
+          continue;
+        achieved +=
+          number(effect.amount) * (effect.account === "returns" ? -1 : 1);
+        sources.push(
+          source(correction.record, correction.date!, correction.event),
+        );
+      }
+    }
+  return {
+    ...base,
+    achieved,
+    remaining: Math.max(0, target - achieved),
+    percent: target > 0 ? (achieved * 100) / target : null,
+    sources: sourcesUnique(sources),
+    sourceIds: [...new Set(sources.map((s) => s.recordId))],
+    status: today < from ? "notStarted" : today > end ? "ended" : "active",
+  };
+}
+
+export function buildOperationsReport(
+  snapshot: OpState,
+  from: string,
+  to: string,
+  filters: ReportFilters = {},
+): OperationsReport {
+  if (!validDay(from) || !validDay(to) || from > to)
+    throw new RangeError(
+      "اختر فترة صحيحة: من وتاريخ إلى بصيغة YYYY-MM-DD، دون عكس التاريخين.",
+    );
+  const state = snapshot;
+  const byId = new Map(state.records.map((r) => [r.id, r]));
+  const machines = state.records.filter((r) => r.kind === "machine");
+  const shifts = state.records.filter((r) => r.kind === "shift");
+  const allFacts = state.records
+    .filter((r) => r.kind === "batch")
+    .map((r) => batchFact(state, r));
+  const periodFacts = allFacts.filter(
+    (f) =>
+      inPeriod(f.date, from, to) &&
+      (!filters.machineId || f.data.machineId === filters.machineId) &&
+      (!filters.shiftId || f.data.shiftId === filters.shiftId),
+  );
+  const machineWorked = (id: string) =>
+    periodFacts.some(
+      (f) => f.data.machineId === id && batchQuantity(f.data) > 0,
+    );
+  const statusFilter = filters.machineStatus;
+  const statusMatches = (worked: boolean) =>
+    !statusFilter ||
+    statusFilter === "all" ||
+    (worked
+      ? ["worked", "working", "عملت"]
+      : ["idle", "not_worked", "لم تعمل"]
+    ).includes(statusFilter);
+  const allowedMachines = machines.filter(
+    (m) =>
+      (!filters.machineId || m.id === filters.machineId) &&
+      statusMatches(machineWorked(m.id)),
+  );
+  const allowedIds = new Set(allowedMachines.map((m) => m.id));
+  const facts = periodFacts.filter(
+    (f) =>
+      (!filters.machineStatus && !filters.machineId) ||
+      allowedIds.has(text(f.data.machineId)),
+  );
+  const filtered = !!(
+    filters.machineId ||
+    filters.shiftId ||
+    (filters.machineStatus && filters.machineStatus !== "all")
+  );
+  const matchesRecord = (record: OpRecord | undefined): boolean => {
+    if (!filtered) return true;
+    if (!record) return false;
+    if (record.kind === "batch")
+      return (
+        (!filters.machineId || record.data.machineId === filters.machineId) &&
+        (!filters.shiftId || record.data.shiftId === filters.shiftId) &&
+        (!statusFilter ||
+          statusFilter === "all" ||
+          allowedIds.has(text(record.data.machineId)))
+      );
+    const batchId = record.data.batchId;
+    if (batchId) return matchesRecord(byId.get(batchId));
+    if (record.kind === "correction")
+      return matchesRecord(byId.get(record.data.originalId));
+    const linkedBatches = allFacts.filter(
+      (f) =>
+        f.data.orderId === record.id ||
+        f.data.yarnRequestId === record.id ||
+        (record.data.productionOrderId &&
+          f.data.orderId === record.data.productionOrderId),
+    );
+    return linkedBatches.some((f) => matchesRecord(f.record));
+  };
+  const allMachines: MachineReportRow[] = [];
+  for (const machine of allowedMachines) {
+    const machineFacts = facts.filter(
+      (f) => f.data.machineId === machine.id && batchQuantity(f.data) > 0,
+    );
+    const groups = new Map<string, MachineReportRow>();
+    for (const f of machineFacts)
+      for (const product of batchProducts(f.data)) {
+        const first = nonnegative(product.firstPairs),
+          second = nonnegative(product.secondPairs);
+        if (first + second === 0) continue;
+        const shiftId = text(f.data.shiftId);
+        const key = JSON.stringify([
+          product.name ?? "",
+          product.size ?? "",
+          product.color ?? "",
+          shiftId,
+        ]);
+        const current = groups.get(key) ?? {
+          machineId: machine.id,
+          machineName: text(machine.data.name || machine.reference),
+          machineStatus: "worked",
+          status: "عملت",
+          name: text(product.name),
+          size: text(product.size),
+          color: text(product.color),
+          shiftId,
+          shiftName: text(byId.get(shiftId)?.data.name),
+          pairs: 0,
+          firstPairs: 0,
+          secondPairs: 0,
+          dozens: 0,
+          remainderPairs: 0,
+          batchIds: [],
+          sources: [],
+        };
+        current.firstPairs += first;
+        current.secondPairs += second;
+        current.pairs += first + second;
+        current.dozens = Math.floor(current.pairs / 12);
+        current.remainderPairs = current.pairs % 12;
+        if (!current.batchIds.includes(f.record.id))
+          current.batchIds.push(f.record.id);
+        current.sources.push(source(f.record, f.date!, f.event));
+        groups.set(key, current);
+      }
+    if (!groups.size)
+      allMachines.push({
+        machineId: machine.id,
+        machineName: text(machine.data.name || machine.reference),
+        machineStatus: "idle",
+        status: "لم تعمل",
+        name: "",
+        size: "",
+        color: "",
+        shiftId: filters.shiftId ?? "",
+        shiftName: text(byId.get(filters.shiftId ?? "")?.data.name),
+        pairs: 0,
+        firstPairs: 0,
+        secondPairs: 0,
+        dozens: 0,
+        remainderPairs: 0,
+        batchIds: [],
+        sources: [source(machine, from)],
+      });
+    else allMachines.push(...groups.values());
+  }
+  const sections: ReportSection[] = [];
+  const notes = [
+    "الأرقام من السجلات المخوّل بها فقط. غياب المصدر يعني عدم وجود نشاط مسجل، وليس إثباتًا على توقف المصنع.",
+    "الورديّة والأسبوع: الأسبوع آخر سبعة أيام، والشهر من بدايته إلى اليوم؛ الفترة المخصصة شاملة ليومي البداية والنهاية.",
+    "المخزون الافتتاحي قبل يوم البداية والختامي حتى نهاية يوم النهاية من الحركات، لا من الرصيد الحالي.",
+    "عهد الخيوط والمراحل من أحداث الاستلام والصرف والتسليم وصورها؛ النواقص معروضة عند الحدث وليست جمعًا متكررًا للرصيد.",
+    "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
+  ];
+  if (filtered)
+    notes.push(
+      "المرشحات تطبق على المصادر المرتبطة بماكينة/وردية؛ المستندات التجارية غير المرتبطة لا تُنسب إلى ماكينة تخمينيًا.",
+    );
+  const section = (
+    id: string,
+    title: string,
+    columns: string[],
+    rows: ReportRow[],
+    totals: ReportSection["totals"] = {},
+  ) => {
+    const result = { id, title, columns, rows, totals };
+    sections.push(result);
+    return result;
+  };
+  const orders = state.records.filter(
+    (r) => r.kind === "production_order" && matchesRecord(r),
+  );
+  const orderRows: ReportRow[] = [];
+  for (const r of orders) {
+    const events = recordEvents(state, r.id).filter((e) =>
+      inPeriod(operationsBusinessDate(e.at), from, to),
+    );
+    if (events.length)
+      for (const e of events)
+        orderRows.push(
+          row(
+            e.id,
+            {
+              المرجع: r.reference,
+              التاريخ: operationsBusinessDate(e.at)!,
+              المنتج: text(e.snapshot.name),
+              المقاس: text(e.snapshot.size),
+              اللون: text(e.snapshot.color),
+              "المطلوب (زوج)": nonnegative(e.snapshot.pairs),
+              الإجراء: e.action,
+              المسؤول: e.actorName,
+              الإصدار: e.version,
+              التوقيع: e.signature ? "موثق" : "غير مسجل",
+            },
+            [source(r, operationsBusinessDate(e.at)!, e)],
+          ),
+        );
+    else if (
+      !recordEvents(state, r.id).length &&
+      inPeriod(operationsBusinessDate(r.createdAt), from, to)
+    )
+      orderRows.push(
+        row(
+          r.id,
+          {
+            المرجع: r.reference,
+            التاريخ: operationsBusinessDate(r.createdAt)!,
+            المنتج: text(r.data.name),
+            المقاس: text(r.data.size),
+            اللون: text(r.data.color),
+            "المطلوب (زوج)": nonnegative(r.data.pairs),
+            الإجراء: r.status,
+            المسؤول: r.ownerId,
+            الإصدار: r.version,
+            التوقيع: "لا حدث توقيع مسجل",
+          },
+          [source(r, operationsBusinessDate(r.createdAt)!)],
+        ),
+      );
+  }
+  section(
+    "orders",
+    "أوامر الإنتاج",
+    [
+      "المرجع",
+      "التاريخ",
+      "المنتج",
+      "المقاس",
+      "اللون",
+      "المطلوب (زوج)",
+      "الإجراء",
+      "المسؤول",
+      "الإصدار",
+      "التوقيع",
+    ],
+    orderRows,
+  );
+  let yarnIssuedGrams = 0,
+    yarnReceivedGrams = 0,
+    yarnDeficitGrams = 0;
+  const yarnRows: ReportRow[] = [];
+  const yarnSources: ReportSource[] = [];
+  for (const r of state.records.filter(
+    (r) => r.kind === "yarn_request" && matchesRecord(r),
+  )) {
+    const events = recordEvents(state, r.id);
+    const previous = new Map<number, number>();
+    const receivedByLine = new Map<number, number>();
+    let latestDeficit = 0;
+    let hasPeriod = false;
+    for (const e of events) {
+      const date = operationsBusinessDate(e.at);
+      const included = inPeriod(date, from, to);
+      const lines: OpData[] = Array.isArray(e.snapshot.lines)
+        ? e.snapshot.lines
+        : [];
+      if (date && date > to) continue;
+      if (["yarn.save", "yarn.send"].includes(e.action) && included) {
+        latestDeficit = sum(lines, (line) =>
+          Math.max(0, nonnegative(line.grams) - nonnegative(line.issuedGrams)),
+        );
+        hasPeriod = true;
+        lines.forEach((line, index) =>
+          yarnRows.push(
+            row(
+              `${e.id}:${index}`,
+              {
+                المرجع: r.reference,
+                التاريخ: date!,
+                الصنف: text(line.name),
+                الرقم: text(line.number),
+                اللون: text(line.color),
+                "المطلوب (جم)": nonnegative(line.grams),
+                "الصرف الفعلي (جم)": 0,
+                "الاستلام (جم)": 0,
+                "الناقص عند الحدث (جم)": Math.max(
+                  0,
+                  nonnegative(line.grams) - nonnegative(line.issuedGrams),
+                ),
+                الإجراء:
+                  e.action === "yarn.save" ? "حفظ طلب خيوط" : "إرسال طلب خيوط",
+                المسؤول: e.actorName,
+                التوقيع: e.signature ? "موثق" : "غير مسجل",
+              },
+              [source(r, date!, e)],
+            ),
+          ),
+        );
+      }
+      if (["yarn.issue", "yarn.receive"].includes(e.action)) {
+        let deficit = 0;
+        lines.forEach((line, index) => {
+          const issued = nonnegative(line.issuedGrams);
+          const delta = Math.max(0, issued - (previous.get(index) ?? 0));
+          const required = nonnegative(line.grams);
+          const missing = Math.max(0, required - issued);
+          deficit += missing;
+          if (included) {
+            const issue = e.action === "yarn.issue" ? delta : 0;
+            const receive =
+              e.action === "yarn.receive"
+                ? Math.max(0, issued - (receivedByLine.get(index) ?? 0))
+                : 0;
+            yarnIssuedGrams += issue;
+            yarnReceivedGrams += receive;
+            const s = source(r, date!, e);
+            yarnSources.push(s);
+            yarnRows.push(
+              row(
+                `${e.id}:${index}`,
+                {
+                  المرجع: r.reference,
+                  التاريخ: date!,
+                  الصنف: text(line.name),
+                  الرقم: text(line.number),
+                  اللون: text(line.color),
+                  "المطلوب (جم)": required,
+                  "الصرف الفعلي (جم)": issue,
+                  "الاستلام (جم)": receive,
+                  "الناقص عند الحدث (جم)": missing,
+                  الإجراء: e.action === "yarn.issue" ? "صرف" : "استلام",
+                  المسؤول: e.actorName,
+                  التوقيع: e.signature ? "موثق" : "غير مسجل",
+                },
+                [s],
+              ),
+            );
+          }
+          if (e.action === "yarn.issue") previous.set(index, issued);
+          if (e.action === "yarn.receive") receivedByLine.set(index, issued);
+        });
+        if (included) {
+          hasPeriod = true;
+          latestDeficit = deficit;
+        }
+      }
+    }
+    if (hasPeriod) yarnDeficitGrams += latestDeficit;
+  }
+  for (const r of state.records.filter(
+    (r) =>
+      r.kind === "purchase_request" &&
+      matchesRecord(r) &&
+      inPeriod(operationsBusinessDate(r.createdAt), from, to),
+  )) {
+    const creation = recordEvents(state, r.id)[0];
+    const d = creation?.snapshot ?? r.data;
+    const lines: OpData[] = Array.isArray(d.lines) ? d.lines : [d];
+    lines.forEach((line, index) =>
+      yarnRows.push(
+        row(
+          `${r.id}:${index}`,
+          {
+            المرجع: r.reference,
+            التاريخ: operationsBusinessDate(r.createdAt)!,
+            الإجراء: "طلب شراء للنواقص",
+            الصنف: text(line.name),
+            الرقم: text(line.number),
+            اللون: text(line.color),
+            "المطلوب (جم)":
+              line.missingGrams != null
+                ? nonnegative(line.missingGrams)
+                : Math.max(
+                    0,
+                    nonnegative(line.grams) - nonnegative(line.issuedGrams),
+                  ),
+            المسؤول: r.assigneeId ?? r.ownerId,
+          },
+          [source(r, operationsBusinessDate(r.createdAt)!, creation)],
+        ),
+      ),
+    );
+  }
+  section(
+    "yarn",
+    "عهد الخيوط والصرف والاستلام والنواقص",
+    [
+      "المرجع",
+      "التاريخ",
+      "الصنف",
+      "الرقم",
+      "اللون",
+      "المطلوب (جم)",
+      "الصرف الفعلي (جم)",
+      "الاستلام (جم)",
+      "الناقص عند الحدث (جم)",
+      "الإجراء",
+      "المسؤول",
+      "التوقيع",
+    ],
+    yarnRows,
+    {
+      "المصروف (جم)": yarnIssuedGrams,
+      "المستلم (جم)": yarnReceivedGrams,
+      "آخر نقص للعهد النشطة بالفترة (جم)": yarnDeficitGrams,
+    },
+  );
+  let firstPairs = 0,
+    secondPairs = 0,
+    wasteGrams = 0,
+    yarnUsedGrams = 0;
+  const productionSources: ReportSource[] = [];
+  const productionRows: ReportRow[] = [];
+  for (const f of facts) {
+    const s = source(f.record, f.date!, f.event);
+    productionSources.push(s);
+    wasteGrams += nonnegative(f.data.wasteGrams);
+    yarnUsedGrams += nonnegative(f.data.yarnUsedGrams);
+    batchProducts(f.data).forEach((p, index) => {
+      const first = nonnegative(p.firstPairs),
+        second = nonnegative(p.secondPairs);
+      firstPairs += first;
+      secondPairs += second;
+      productionRows.push(
+        row(
+          `${f.record.id}:${index}`,
+          {
+            المرجع: f.record.reference,
+            "تاريخ الإنهاء": f.date!,
+            الماكينة: text(
+              byId.get(f.data.machineId)?.data.name || f.data.machineId,
+            ),
+            الوردية: text(
+              byId.get(f.data.shiftId)?.data.name || f.data.shiftId,
+            ),
+            المنتج: text(p.name),
+            المقاس: text(p.size),
+            اللون: text(p.color),
+            "أول (زوج)": first,
+            "ثانٍ (زوج)": second,
+            "المجموع (زوج)": first + second,
+            الباركود: text(p.barcode ?? f.data.barcode),
+            "أمر الإنتاج": text(
+              byId.get(f.data.orderId)?.reference ?? f.data.orderId,
+            ),
+            التوقيع: s.signature ? "موثق" : "غير مسجل",
+          },
+          [s],
+        ),
+      );
+    });
+  }
+  const productionPairs = firstPairs + secondPairs;
+  const wastePercent =
+    yarnUsedGrams > 0 ? (wasteGrams / yarnUsedGrams) * 100 : null;
+  section(
+    "production",
+    "الإنتاج الفعلي",
+    [
+      "المرجع",
+      "تاريخ الإنهاء",
+      "الماكينة",
+      "الوردية",
+      "المنتج",
+      "المقاس",
+      "اللون",
+      "أول (زوج)",
+      "ثانٍ (زوج)",
+      "المجموع (زوج)",
+      "الباركود",
+      "أمر الإنتاج",
+      "التوقيع",
+    ],
+    productionRows,
+    {
+      "أول (زوج)": firstPairs,
+      "ثانٍ (زوج)": secondPairs,
+      "المجموع (زوج)": productionPairs,
+    },
+  );
+  let stageReceivedPairs = 0,
+    stageDeliveredPairs = 0,
+    damagedPairs = 0,
+    convertedPairs = 0;
+  const stageRows: ReportRow[] = [];
+  const stageSources: ReportSource[] = [];
+  for (const r of state.records.filter(
+    (r) => r.kind === "stage" && matchesRecord(r),
+  )) {
+    const previous: Record<string, number> = {};
+    let received = false;
+    for (const e of recordEvents(state, r.id)) {
+      if (!["stage.receive", "stage.deliver"].includes(e.action)) continue;
+      const d = e.snapshot;
+      const date = operationsBusinessDate(
+        e.action === "stage.receive"
+          ? (d.receivedAt ?? e.at)
+          : (d.deliveredAt ?? e.at),
+      );
+      const delta = (key: string) => {
+        const value = nonnegative(d[key]);
+        const result = Math.max(0, value - (previous[key] ?? 0));
+        previous[key] = value;
+        return result;
+      };
+      const incoming =
+        e.action === "stage.receive" && !received
+          ? nonnegative(d.firstPairs) + nonnegative(d.secondPairs)
+          : 0;
+      if (e.action === "stage.receive") received = true;
+      const delivered =
+        e.action === "stage.deliver"
+          ? delta("deliveredFirstPairs") + delta("deliveredSecondPairs")
+          : 0;
+      const damaged =
+        e.action === "stage.deliver"
+          ? d.damagedPairs != null
+            ? delta("damagedPairs")
+            : delta("damagedFirstPairs") + delta("damagedSecondPairs")
+          : 0;
+      const converted =
+        e.action === "stage.deliver" ? delta("convertedPairs") : 0;
+      if (!inPeriod(date, from, to)) continue;
+      stageReceivedPairs += incoming;
+      stageDeliveredPairs += delivered;
+      damagedPairs += damaged;
+      convertedPairs += converted;
+      const s = source(r, date!, e);
+      stageSources.push(s);
+      stageRows.push(
+        row(
+          e.id,
+          {
+            المرجع: r.reference,
+            "التاريخ الفعلي": date!,
+            المرحلة:
+              STAGE_NAMES[text(d.stage ?? r.data.stage)] ??
+              text(d.stage ?? r.data.stage),
+            المنتج: text(d.name ?? r.data.name),
+            الباركود: text(d.barcode ?? r.data.barcode),
+            الإجراء: e.action === "stage.receive" ? "استلام" : "تسليم",
+            "المستلم (زوج)": incoming,
+            "المسلم (زوج)": delivered,
+            "التالف (زوج)": damaged,
+            "المحول لثانٍ (زوج)": converted,
+            "المتبقي عند الحدث (زوج)":
+              nonnegative(d.remainingFirstPairs) +
+              nonnegative(d.remainingSecondPairs),
+            المسؤول: e.actorName,
+            التوقيع: e.signature ? "موثق" : "غير مسجل",
+          },
+          [s],
+        ),
+      );
+    }
+  }
+  section(
+    "stages",
+    "مراحل التصنيع والاستلام والتسليم",
+    [
+      "المرجع",
+      "التاريخ الفعلي",
+      "المرحلة",
+      "المنتج",
+      "الباركود",
+      "الإجراء",
+      "المستلم (زوج)",
+      "المسلم (زوج)",
+      "التالف (زوج)",
+      "المحول لثانٍ (زوج)",
+      "المتبقي عند الحدث (زوج)",
+      "المسؤول",
+      "التوقيع",
+    ],
+    stageRows,
+    {
+      "المستلم (زوج)": stageReceivedPairs,
+      "المسلم (زوج)": stageDeliveredPairs,
+      "التالف (زوج)": damagedPairs,
+      "المحول لثانٍ (زوج)": convertedPairs,
+    },
+  );
+  const workedMachines = new Set(
+    allMachines
+      .filter((m) => m.machineStatus === "worked")
+      .map((m) => m.machineId),
+  ).size;
+  const idleMachines = new Set(
+    allMachines
+      .filter((m) => m.machineStatus === "idle")
+      .map((m) => m.machineId),
+  ).size;
+  section(
+    "machines",
+    "جميع المكائن المسجلة",
+    [
+      "الماكينة",
+      "الحالة",
+      "المنتج",
+      "المقاس",
+      "اللون",
+      "الوردية",
+      "أول (زوج)",
+      "ثانٍ (زوج)",
+      "المجموع (زوج)",
+      "درزن كامل",
+      "باقي (زوج)",
+    ],
+    allMachines.map((m, i) =>
+      row(
+        `${m.machineId}:${i}`,
+        {
+          الماكينة: m.machineName,
+          الحالة: m.status,
+          المنتج: m.name,
+          المقاس: m.size,
+          اللون: m.color,
+          الوردية: m.shiftName,
+          "أول (زوج)": m.firstPairs,
+          "ثانٍ (زوج)": m.secondPairs,
+          "المجموع (زوج)": m.pairs,
+          "درزن كامل": m.dozens,
+          "باقي (زوج)": m.remainderPairs,
+        },
+        m.sources,
+      ),
+    ),
+    {
+      "المجموع (زوج)": sum(allMachines, (m) => m.pairs),
+      عملت: workedMachines,
+      "لم تعمل": idleMachines,
+    },
+  );
+  const stockGroups = new Map<
+    string,
+    {
+      name: string;
+      size: string;
+      color: string;
+      grade: string;
+      barcode: string;
+      opening: number;
+      incoming: number;
+      sales: number;
+      returns: number;
+      correctionIn: number;
+      correctionOut: number;
+      closing: number;
+      sources: ReportSource[];
+    }
+  >();
+  let openingStockPairs = 0,
+    closingStockPairs = 0,
+    stockInPairs = 0,
+    soldPairs = 0,
+    returnedPairs = 0,
+    stockCorrectionInPairs = 0,
+    stockCorrectionOutPairs = 0;
+  for (const m of state.movements) {
+    const date = operationsBusinessDate(m.at);
+    if (!date || date > to) continue;
+    if (
+      filtered &&
+      !matchesRecord(byId.get(m.batchId ?? "") ?? byId.get(m.recordId))
+    )
+      continue;
+    const quantity = nonnegative(m.pairs);
+    const signed =
+      m.type === "sale" || m.type === "correction_out" ? -quantity : quantity;
+    const key = JSON.stringify([m.barcode, m.name, m.size, m.color, m.grade]);
+    const g = stockGroups.get(key) ?? {
+      name: m.name,
+      size: m.size,
+      color: m.color,
+      grade: m.grade === "first" ? "أول" : "ثانٍ",
+      barcode: m.barcode,
+      opening: 0,
+      incoming: 0,
+      sales: 0,
+      returns: 0,
+      correctionIn: 0,
+      correctionOut: 0,
+      closing: 0,
+      sources: [],
+    };
+    g.closing += signed;
+    closingStockPairs += signed;
+    if (date < from) {
+      g.opening += signed;
+      openingStockPairs += signed;
+    } else if (m.type === "sale") {
+      g.sales += quantity;
+      soldPairs += quantity;
+    } else if (m.type === "return") {
+      g.returns += quantity;
+      returnedPairs += quantity;
+    } else if (m.type === "correction_in") {
+      g.correctionIn += quantity;
+      stockCorrectionInPairs += quantity;
+    } else if (m.type === "correction_out") {
+      g.correctionOut += quantity;
+      stockCorrectionOutPairs += quantity;
+    } else if (m.type === "in") {
+      g.incoming += quantity;
+      stockInPairs += quantity;
+    }
+    const r = byId.get(m.recordId);
+    g.sources.push(
+      r
+        ? source(r, date, movementCreatingEvent(state, m), m)
+        : {
+            recordId: m.recordId,
+            reference: m.recordId,
+            kind: "movement",
+            date,
+            movementId: m.id,
+            actorId: m.actorId,
+          },
+    );
+    stockGroups.set(key, g);
+  }
+  const stockRows = [...stockGroups].map(([id, g]) =>
+    row(
+      id,
+      {
+        المنتج: g.name,
+        المقاس: g.size,
+        اللون: g.color,
+        النخب: g.grade,
+        الباركود: g.barcode,
+        "افتتاحي (زوج)": g.opening,
+        "وارد (زوج)": g.incoming,
+        "مبيعات (زوج)": g.sales,
+        "مرتجع (زوج)": g.returns,
+        "تصحيح وارد (زوج)": g.correctionIn,
+        "تصحيح صادر (زوج)": g.correctionOut,
+        "ختامي (زوج)": g.closing,
+      },
+      g.sources,
+    ),
+  );
+  section(
+    "stock",
+    "المخزون وحركات الفترة",
+    [
+      "المنتج",
+      "المقاس",
+      "اللون",
+      "النخب",
+      "الباركود",
+      "افتتاحي (زوج)",
+      "وارد (زوج)",
+      "مبيعات (زوج)",
+      "مرتجع (زوج)",
+      "تصحيح وارد (زوج)",
+      "تصحيح صادر (زوج)",
+      "ختامي (زوج)",
+    ],
+    stockRows,
+    {
+      "افتتاحي (زوج)": openingStockPairs,
+      "ختامي (زوج)": closingStockPairs,
+      "وارد (زوج)": stockInPairs,
+      "مبيعات (زوج)": soldPairs,
+      "مرتجع (زوج)": returnedPairs,
+      "تصحيح وارد (زوج)": stockCorrectionInPairs,
+      "تصحيح صادر (زوج)": stockCorrectionOutPairs,
+    },
+  );
+  let invoiceAmount = 0,
+    returnAmount = 0,
+    collectionAmount = 0;
+  const commercialRows: ReportRow[] = [];
+  const invoiceSources: ReportSource[] = [],
+    returnSources: ReportSource[] = [],
+    collectionSources: ReportSource[] = [];
+  for (const r of historicalFinancialRecords(state).filter(
+    (r) =>
+      ["invoice", "collection", "return", "sales_order"].includes(r.kind) &&
+      matchesRecord(r),
+  )) {
+    let date: string | null;
+    let event: OpEvent | undefined;
+    let amount = 0;
+    let kind: string;
+    if (r.kind === "invoice") {
+      if (!issuedInvoice(r)) continue;
+      date = operationsBusinessDate(r.data.invoiceDate);
+      kind = "فاتورة صادرة";
+      amount = nonnegative(r.data.amount);
+      event = financialEvent(state, r, "sales.deliver");
+    } else if (r.kind === "return") {
+      if (!receivedReturn(r, state)) continue;
+      date = operationsBusinessDate(r.data.invoiceDate);
+      kind = "مرتجع مستلم نهائي";
+      amount = nonnegative(r.data.amount);
+      event = financialEvent(state, r, "return.receive");
+    } else if (r.kind === "collection") {
+      if (["draft", "rejected", "cancelled"].includes(r.status)) continue;
+      event = financialEvent(state, r, "collection.save");
+      date =
+        operationsBusinessDate(r.data.savedAt) ??
+        (event
+          ? operationsBusinessDate(event.at)
+          : operationsBusinessDate(r.createdAt));
+      kind = "تحصيل";
+      amount = nonnegative(r.data.amount);
+    } else {
+      date =
+        recordActionDate(state, r, "sales.approve") ??
+        operationsBusinessDate(r.data.approvedAt) ??
+        operationsBusinessDate(r.createdAt);
+      kind = "طلب عميل (لا قيمة مبيعات قبل الفوترة)";
+    }
+    if (!inPeriod(date, from, to)) continue;
+    const s = source(r, date!, event);
+    if (r.kind === "invoice") {
+      invoiceAmount += amount;
+      invoiceSources.push(s);
+    }
+    if (r.kind === "return") {
+      returnAmount += amount;
+      returnSources.push(s);
+    }
+    if (r.kind === "collection") {
+      collectionAmount += amount;
+      collectionSources.push(s);
+    }
+    commercialRows.push(
+      row(
+        r.id,
+        {
+          المرجع: r.reference,
+          "تاريخ العمل": date!,
+          النوع: kind,
+          العميل: text(r.data.customer?.name),
+          "رقم الفاتورة": text(r.data.invoiceNumber),
+          "المبلغ (ريال)": r.kind === "sales_order" ? null : amount,
+          الأزواج: r.kind === "return" ? nonnegative(r.data.pairs) : null,
+          الحالة: r.status,
+          المسؤول: r.assigneeId ?? r.ownerId,
+          الأصل: text(
+            r.data.originalInvoiceId ??
+              r.data.invoiceId ??
+              r.data.saleId ??
+              r.data.salesOrderId,
+          ),
+          التوقيع: s.signature ? "موثق" : "غير مسجل",
+        },
+        [s],
+      ),
+    );
+  }
+  for (const correction of correctionFacts(state)) {
+    if (
+      !inPeriod(correction.date, from, to) ||
+      !matchesRecord(correction.record)
+    )
+      continue;
+    const s = source(correction.record, correction.date!, correction.event);
+    correction.effects.forEach((effect, index) => {
+      const amount = number(effect.amount);
+      if (effect.account === "sales") {
+        invoiceAmount += amount;
+        invoiceSources.push(s);
+      } else if (effect.account === "returns") {
+        returnAmount += amount;
+        returnSources.push(s);
+      } else if (effect.account === "collections") {
+        collectionAmount += amount;
+        collectionSources.push(s);
+      } else return;
+      commercialRows.push(
+        row(
+          `${correction.record.id}:financial:${index}`,
+          {
+            المرجع: correction.record.reference,
+            "تاريخ العمل": correction.date!,
+            النوع: `تصحيح ${effect.account === "sales" ? "فاتورة" : effect.account === "returns" ? "مرتجع" : "تحصيل"} — ${correction.data.mode === "replace" ? "استبدال" : "إلغاء"}`,
+            العميل: text(correction.data.originalSnapshot?.data.customer?.name),
+            "رقم الفاتورة": text(
+              correction.data.originalSnapshot?.data.invoiceNumber,
+            ),
+            "المبلغ (ريال)": amount,
+            الحالة: correction.record.status,
+            المسؤول:
+              correction.event?.actorName ??
+              correction.data.correctedBy ??
+              correction.record.ownerId,
+            الأصل: text(effect.originalRecordId),
+            البديل: text(
+              effect.replacementRecordId ?? correction.data.replacementId,
+            ),
+            السبب: text(correction.data.reason),
+            التوقيع: s.signature ? "موثق" : "غير مسجل",
+          },
+          [s],
+        ),
+      );
+    });
+  }
+  const netSalesAmount = invoiceAmount - returnAmount;
+  section(
+    "commercial",
+    "الفواتير والمبيعات والتحصيل والمرتجعات",
+    [
+      "المرجع",
+      "تاريخ العمل",
+      "النوع",
+      "العميل",
+      "رقم الفاتورة",
+      "المبلغ (ريال)",
+      "الأزواج",
+      "الحالة",
+      "المسؤول",
+      "الأصل",
+      "البديل",
+      "السبب",
+      "التوقيع",
+    ],
+    commercialRows,
+    {
+      "المفوتر (ريال)": invoiceAmount,
+      "المرتجع النهائي (ريال)": returnAmount,
+      "صافي المبيعات (ريال)": netSalesAmount,
+      "التحصيل (ريال)": collectionAmount,
+    },
+  );
+  const goalRows: ReportRow[] = [];
+  for (const goal of state.records.filter(
+    (r) =>
+      r.kind === "goal" &&
+      validDay(text(r.data.startDate)) &&
+      validDay(text(r.data.endDate)) &&
+      r.data.startDate <= to &&
+      r.data.endDate >= from,
+  )) {
+    const scopedGoal = {
+      ...goal,
+      data: {
+        ...goal.data,
+        startDate: goal.data.startDate > from ? goal.data.startDate : from,
+        endDate: goal.data.endDate < to ? goal.data.endDate : to,
+      },
+    };
+    const scopedState = filtered
+      ? {
+          ...state,
+          records: state.records.filter(
+            (r) => matchesRecord(r) || r.kind === "goal",
+          ),
+        }
+      : state;
+    const progress = calculateGoalProgress(
+      scopedGoal,
+      scopedState,
+      new Date(`${to}T20:59:59Z`),
+    );
+    if (filtered && !progress.sources.length) continue;
+    const completeGoalPeriod =
+      !filtered && from <= goal.data.startDate && to >= goal.data.endDate;
+    // Never pro-rate a target or leak attainment before the selected report period.
+    goalRows.push(
+      row(
+        goal.id,
+        {
+          المرجع: goal.reference,
+          النوع:
+            (
+              {
+                production: "إنتاج",
+                sales: "مبيعات",
+                collection: "تحصيل",
+                custom: "تصنيع خاص",
+              } as Record<string, string>
+            )[text(goal.data.goalType)] ?? "نوع غير مدعوم",
+          المسؤول: goal.data.assigneeId ?? goal.assigneeId ?? goal.ownerId,
+          "بداية الهدف": text(goal.data.startDate),
+          "نهاية الهدف": text(goal.data.endDate),
+          "المستهدف الأصلي": progress.target,
+          "المتحقق بفترة التقرير": progress.achieved,
+          المتبقي: completeGoalPeriod ? progress.remaining : null,
+          "النسبة %": completeGoalPeriod ? progress.percent : null,
+          الوحدة: progress.unit,
+          الحالة: completeGoalPeriod
+            ? "فترة الهدف كاملة"
+            : "فترة جزئية: لا توزيع تخميني للمستهدف",
+        },
+        [source(goal, from), ...progress.sources],
+      ),
+    );
+  }
+  const qualityRows = facts.map((f) =>
+    row(
+      `quality:${f.record.id}`,
+      {
+        المرجع: f.record.reference,
+        النوع: "جودة التشغيل",
+        المستهدف: null,
+        "المتحقق بفترة الهدف": null,
+        الوحدة: "جم",
+        "الخيوط المستخدمة (جم)": nonnegative(f.data.yarnUsedGrams),
+        "الهدر (جم)": nonnegative(f.data.wasteGrams),
+        "النسبة %":
+          nonnegative(f.data.yarnUsedGrams) > 0
+            ? (nonnegative(f.data.wasteGrams) /
+                nonnegative(f.data.yarnUsedGrams)) *
+              100
+            : null,
+        الحالة:
+          nonnegative(f.data.yarnUsedGrams) > 0 &&
+          nonnegative(f.data.wasteGrams) / nonnegative(f.data.yarnUsedGrams) >
+            0.05
+            ? "تحذير: تجاوز 5%"
+            : nonnegative(f.data.yarnUsedGrams) === 0
+              ? "المقام غير مسجل"
+              : "ضمن الحد",
+      },
+      [source(f.record, f.date!, f.event)],
+    ),
+  );
+  const correctionRows = correctionFacts(state)
+    .filter((c) => inPeriod(c.date, from, to) && matchesRecord(c.record))
+    .map((c) =>
+      row(
+        `correction:${c.record.id}`,
+        {
+          المرجع: c.record.reference,
+          النوع: "تصحيح موثق",
+          "تاريخ العمل": c.date!,
+          المسؤول: c.event?.actorName ?? c.data.correctedBy ?? c.record.ownerId,
+          الأصل: text(c.data.originalId),
+          البديل: text(c.data.replacementId),
+          السبب: text(c.data.reason),
+          الحالة:
+            c.data.mode === "replace"
+              ? "استبدال مع حفظ الأصل"
+              : "إلغاء مع حفظ الأصل",
+          التوقيع: c.event?.signature ? "موثق" : "غير مسجل",
+        },
+        [source(c.record, c.date!, c.event)],
+      ),
+    );
+  section(
+    "plansQuality",
+    "الخطط والأهداف والجودة",
+    [
+      "المرجع",
+      "النوع",
+      "المسؤول",
+      "بداية الهدف",
+      "نهاية الهدف",
+      "المستهدف الأصلي",
+      "المتحقق بفترة التقرير",
+      "المتبقي",
+      "النسبة %",
+      "الوحدة",
+      "الخيوط المستخدمة (جم)",
+      "الهدر (جم)",
+      "الحالة",
+      "تاريخ العمل",
+      "الأصل",
+      "البديل",
+      "السبب",
+      "التوقيع",
+    ],
+    [...goalRows, ...qualityRows, ...correctionRows],
+    {
+      "الهدر (جم)": wasteGrams,
+      "الخيوط المستخدمة (جم)": yarnUsedGrams,
+      "نسبة الهدر %": wastePercent,
+    },
+  );
+  const metrics = {
+    productionPairs,
+    firstPairs,
+    secondPairs,
+    dozens: Math.floor(productionPairs / 12),
+    remainderPairs: productionPairs % 12,
+    workedMachines,
+    idleMachines,
+    yarnIssuedGrams,
+    yarnReceivedGrams,
+    yarnDeficitGrams,
+    wasteGrams,
+    yarnUsedGrams,
+    wastePercent,
+    openingStockPairs,
+    closingStockPairs,
+    stockInPairs,
+    soldPairs,
+    returnedPairs,
+    stockCorrectionInPairs,
+    stockCorrectionOutPairs,
+    invoiceAmount,
+    returnAmount,
+    netSalesAmount,
+    collectionAmount,
+    stageReceivedPairs,
+    stageDeliveredPairs,
+    damagedPairs,
+    convertedPairs,
+  };
+  const metricCards: ReportMetric[] = [
+    {
+      id: "productionPairs",
+      label: "الإنتاج الفعلي",
+      value: productionPairs,
+      unit: "زوج",
+      sectionId: "production",
+      sources: productionSources,
+    },
+    {
+      id: "workedMachines",
+      label: "مكائن عملت",
+      value: workedMachines,
+      unit: "ماكينة",
+      sectionId: "machines",
+      sources: allMachines
+        .filter((m) => m.machineStatus === "worked")
+        .flatMap((m) => m.sources),
+    },
+    {
+      id: "idleMachines",
+      label: "مكائن لم تعمل",
+      value: idleMachines,
+      unit: "ماكينة",
+      sectionId: "machines",
+      sources: allMachines
+        .filter((m) => m.machineStatus === "idle")
+        .flatMap((m) => m.sources),
+    },
+    {
+      id: "netSalesAmount",
+      label: "صافي المبيعات",
+      value: netSalesAmount,
+      unit: "ريال",
+      sectionId: "commercial",
+      sources: [...invoiceSources, ...returnSources],
+    },
+    {
+      id: "collectionAmount",
+      label: "التحصيل",
+      value: collectionAmount,
+      unit: "ريال",
+      sectionId: "commercial",
+      sources: collectionSources,
+    },
+    {
+      id: "yarnIssuedGrams",
+      label: "الخيوط المصروفة",
+      value: yarnIssuedGrams,
+      unit: "جم",
+      sectionId: "yarn",
+      sources: yarnSources,
+    },
+    {
+      id: "stageDeliveredPairs",
+      label: "تسليمات المراحل (ليست إنتاجًا إضافيًا)",
+      value: stageDeliveredPairs,
+      unit: "زوج",
+      sectionId: "stages",
+      sources: stageSources,
+    },
+    {
+      id: "closingStockPairs",
+      label: "المخزون الختامي",
+      value: closingStockPairs,
+      unit: "زوج",
+      sectionId: "stock",
+      sources: stockRows.flatMap((r) => r.sources),
+    },
+    {
+      id: "wastePercent",
+      label: "نسبة الهدر",
+      value: wastePercent,
+      unit: "%",
+      sectionId: "plansQuality",
+      sources: productionSources,
+    },
+  ].map((m) => ({ ...m, sources: sourcesUnique(m.sources) }));
+  const signedDocuments = state.events
+    .filter(
+      (e) =>
+        e.signature &&
+        inPeriod(operationsBusinessDate(e.at), from, to) &&
+        matchesRecord(byId.get(e.recordId)),
+    )
+    .map((e) => {
+      const r = byId.get(e.recordId);
+      return r
+        ? source(r, operationsBusinessDate(e.at)!, e)
+        : {
+            recordId: e.recordId,
+            reference: e.recordId,
+            kind: e.recordKind,
+            date: operationsBusinessDate(e.at)!,
+            eventId: e.id,
+            actorId: e.actorId,
+            signature: e.signature,
+            version: e.version,
+          };
+    });
+  return {
+    from,
+    to,
+    filters: { ...filters },
+    filterLabels: {
+      machine: text(
+        byId.get(filters.machineId ?? "")?.data.name ||
+          filters.machineId ||
+          "جميع المكائن",
+      ),
+      shift: text(
+        byId.get(filters.shiftId ?? "")?.data.name ||
+          filters.shiftId ||
+          "جميع الورديات",
+      ),
+      status:
+        !statusFilter || statusFilter === "all"
+          ? "جميع الحالات"
+          : ["worked", "working", "عملت"].includes(statusFilter)
+            ? "عملت"
+            : "لم تعمل",
+    },
+    sections,
+    allMachines,
+    metrics,
+    metricCards,
+    signedDocuments,
+    notes,
+  };
+}
+const escapeHtml = (value: unknown) =>
+  text(value).replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ]!,
+  );
+const display = (value: unknown) =>
+  value == null ? "غير محسوب / غير مسجل" : text(value);
+const printableSource = (s: ReportSource) =>
+  `${s.reference} | ${s.date}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${s.signature ? " | توقيع موثق" : ""}`;
+/** Text-based print document; includes every row, period, filters, totals and trace references. */
+export function renderOperationsReportHtml(
+  report: OperationsReport,
+  sectionId?: string,
+): string {
+  const sections = sectionId
+    ? report.sections.filter((s) => s.id === sectionId)
+    : report.sections;
+  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقارير العمليات</title><style>@page{size:A4 landscape;margin:12mm}body{font-family:Arial,sans-serif;color:#123D32;font-size:11px}h1{font-size:20px}h2{font-size:16px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #bbb;padding:5px;text-align:right;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}section{margin-bottom:20px}.sources{font-size:9px;color:#444}.totals{font-weight:bold}</style></head><body><h1>الأهداف وإجراءات التنفيذ والمراقبة — تقارير العمليات</h1><p>الفترة: ${escapeHtml(report.from)} إلى ${escapeHtml(report.to)}</p><p>الماكينة: ${escapeHtml(report.filterLabels.machine)} | الوردية: ${escapeHtml(report.filterLabels.shift)} | الحالة: ${escapeHtml(report.filterLabels.status)}</p>${report.metricCards.map((m) => `<span>${escapeHtml(m.label)}: ${escapeHtml(display(m.value))} ${escapeHtml(m.unit)} | </span>`).join("")}${sections
+    .map(
+      (s) =>
+        `<section><h2>${escapeHtml(s.title)}</h2><table><thead><tr>${s.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>مراجع المصدر</th></tr></thead><tbody>${s.rows.length ? s.rows.map((r) => `<tr>${s.columns.map((c) => `<td>${escapeHtml(display(r.values[c]))}</td>`).join("")}<td class="sources">${r.sources.map((x) => escapeHtml(printableSource(x))).join("<br>")}</td></tr>`).join("") : `<tr><td colspan="${s.columns.length + 1}">لا نشاط مسجل في الفترة والفلاتر المختارة.</td></tr>`}</tbody></table><p class="totals">${Object.entries(
+          s.totals,
+        )
+          .map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(display(v))}`)
+          .join(" | ")}</p></section>`,
+    )
+    .join(
+      "",
+    )}<h2>سجل المستندات الموقعة</h2>${report.signedDocuments.map((s) => `<p>${escapeHtml(s.reference)} | ${escapeHtml(s.date)} | الحدث ${escapeHtml(s.eventId)} | الموقّع ${escapeHtml(s.actorId)} | الإصدار ${escapeHtml(s.version)}</p>`).join("") || "<p>لا مستند موقع مسجل في الفترة.</p>"}<h2>أسس التقرير</h2>${report.notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</body></html>`;
+}
