@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getApiBaseUrl } from "@/constants/oauth";
 import { getLocalSessionId } from "@/lib/local-session";
 import type { OpCommand, OpSnapshot } from "@/shared/operations-model";
+import { readApiJson } from "@/lib/api-response";
 
 export async function operationsCall<T>(endpoint: string, input: unknown, query = false): Promise<T> {
   const session = await getLocalSessionId();
@@ -10,7 +11,7 @@ export async function operationsCall<T>(endpoint: string, input: unknown, query 
   try {
     const url = `${getApiBaseUrl()}/api/trpc/${endpoint}` + (query ? `?input=${encodeURIComponent(JSON.stringify({ json: input }))}` : "");
     const response = await fetch(url, { method: query ? "GET" : "POST", credentials: "include", headers: { "Content-Type": "application/json", ...(session ? { "x-session-id": session } : {}) }, ...(query ? {} : { body: JSON.stringify({ json: input }) }), signal: controller.signal });
-    const result = await response.json();
+    const result = await readApiJson(response);
     if (!response.ok || result.error) {
       const message = result.error?.json?.message || result.error?.message || "تعذر تنفيذ العملية";
       throw new Error(/mysql|sql|failed query|database_url|secret|Bearer /i.test(message) ? "تعذر تنفيذ العملية على الخادم. لم تُعرض بيانات اتصال أو أسرار." : message);

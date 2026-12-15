@@ -1,5 +1,6 @@
 import * as Linking from "expo-linking";
 import * as ReactNative from "react-native";
+import { resolveWebApiBaseUrl } from "../shared/api-origin";
 
 // Extract scheme from bundle ID (last segment timestamp, prefixed with "manus")
 // e.g., "space.manus.my.app.t20240115103045" -> "manus20240115103045"
@@ -30,16 +31,9 @@ export const API_BASE_URL = env.apiBaseUrl;
  * URL pattern: https://PORT-sandboxid.region.domain
  */
 export function getApiBaseUrl(): string {
-  // On web, always use current origin (same server serves web + API)
+  // Managed Preview/Metro serve only Web; deployed and isolated servers serve both.
   if (ReactNative.Platform.OS === "web" && typeof window !== "undefined" && window.location) {
-    const { protocol, hostname, port } = window.location;
-    // Dev mode: 8081-sandboxid.region.domain -> 3000-sandboxid.region.domain
-    const apiHostname = hostname.replace(/^8081-/, "3000-");
-    if (apiHostname !== hostname) {
-      return `${protocol}//${apiHostname}`;
-    }
-    // Production: web is served from same server, use same origin
-    return `${protocol}//${hostname}${port ? ':' + port : ''}`;
+    return resolveWebApiBaseUrl(window.location);
   }
 
   // Native apps: use API_BASE_URL if set, otherwise fallback

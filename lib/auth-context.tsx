@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from "react";
 import { getApiBaseUrl } from "@/constants/oauth";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { readApiJson } from "@/lib/api-response";
 import {
   clearLocalSession,
   getLocalSessionId,
@@ -71,21 +72,26 @@ async function apiCall(endpoint: string, body: any, method: "query" | "mutation"
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 12000);
   let response: Response;
+  let data: any;
   try {
     // Web serves the app and API from different subdomains. Keep the cookie
     // issued by auth.login; x-session-id remains the mobile fallback.
-    response = await fetch(url, { ...options, credentials: "include", signal: controller.signal });
+    try {
+      response = await fetch(url, { ...options, credentials: "include", signal: controller.signal });
+    } catch {
+      if (controller.signal.aborted) throw new Error("انتهت مهلة الاتصال بالخادم. تحقق من الاتصال بالإنترنت وحاول مرة أخرى.");
+      throw new Error("تعذر الاتصال بالخادم. حاول مرة أخرى.");
+    }
+    data = await readApiJson(response);
   } catch (requestError) {
-    if (requestError instanceof DOMException && requestError.name === "AbortError") {
+    if (controller.signal.aborted) {
       throw new Error("انتهت مهلة الاتصال بالخادم. تحقق من الاتصال بالإنترنت وحاول مرة أخرى.");
     }
-    throw new Error("تعذر الاتصال بالخادم. حاول مرة أخرى.");
+    throw requestError;
   } finally {
     clearTimeout(timeoutId);
   }
 
-  const data = await response.json();
-  
   if (data.error) {
     const rawMessage = data.error?.json?.message || data.error?.message || "حدث خطأ";
     const hasSensitiveDatabaseDetails = /failed query|insert into|select .* from|update .* set|delete from|mysql|sql/i.test(rawMessage);
@@ -96,7 +102,9 @@ async function apiCall(endpoint: string, body: any, method: "query" | "mutation"
   }
   
   // superjson wraps response in {result: {data: {json: ...}}}
-  return data.result?.data?.json;
+  const rpcData = data.result?.data;
+  if (!rpcData || typeof rpcData !== "object" || !("json" in rpcData)) throw new Error("استجابة غير مكتملة من الخادم. حاول مجددًا.");
+  return rpcData.json;
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
