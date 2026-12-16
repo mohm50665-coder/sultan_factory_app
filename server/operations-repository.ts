@@ -1,5 +1,6 @@
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "./db";
+import { directoryRestorationCommands } from "../shared/operations-directory";
 import {
   applyCommand,
   operationDepartment,
@@ -202,6 +203,34 @@ export async function getOperationsSnapshot(
     },
     { isolationLevel: "repeatable read" },
   ); // SELECT-only; TiDB rejects START TRANSACTION READ ONLY.
+}
+/** Explicit reference-only restoration. Never called on startup, snapshot or an ordinary command. */
+export async function restoreOperationsDirectory(
+  suppliedActor: OpActor,
+  provided?: OperationsDatabase,
+) {
+  const db = await database(provided);
+  return db.transaction(async tx => {
+    const before = await loadState(tx, true);
+    const staff = await activeStaff(tx);
+    const actor = authenticatedActor(staff, suppliedActor);
+    if (actor.role !== "admin") throw new OperationsError("FORBIDDEN", "استعادة الدليل للأدمن فقط");
+    const commands = directoryRestorationCommands(before);
+    let after = before;
+    const at = new Date();
+    for (const command of commands) after = applyCommand(after, command, actor, at).state;
+    if (commands.length) await persist(tx, before, after);
+    return {
+      restoredMachines: commands.filter(command => command.action === "machine.save").length,
+      restoredShifts: commands.filter(command => command.action === "shift.save").length,
+      machines: after.records.filter(record => record.kind === "machine").length,
+      shifts: after.records.filter(record => record.kind === "shift").length,
+      activeEmployees: staff.length,
+      operationalRecords: after.records.filter(record => !["machine", "shift"].includes(record.kind)).length,
+      movements: after.movements.length,
+      revision: after.revision,
+    };
+  }, { isolationLevel: "read committed", accessMode: "read write" });
 }
 function validateTargets(
   command: OpCommand,
