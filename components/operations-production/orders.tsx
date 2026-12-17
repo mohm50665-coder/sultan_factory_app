@@ -35,6 +35,7 @@ import {
   requireSignature,
   requireText,
   styles,
+  time,
   useAction,
   workerOptions,
 } from "./common";
@@ -266,6 +267,12 @@ function OrderForm({
           />
         </View>
       </Row>
+      <Text style={styles.muted}>
+        وقت التسليم الآلي:{" "}
+        {record?.data.sentAt
+          ? time(record.data.sentAt)
+          : "يسجله النظام عند حفظ وإرسال الأمر إلى مدير الإنتاج"}
+      </Text>
       <Text style={styles.title}>
         بيانات العميل طالب الإنتاج — الاسم والجوال إلزاميان
       </Text>
@@ -411,6 +418,12 @@ function OrderCard(
           <Text style={styles.text}>
             {pairsText(Number(record.data.pairs ?? 0))} · موعد الاستلام المطلوب:{" "}
             {orderReceiptTime(record.data.dueAt)} · بتوقيت الرياض
+          </Text>
+          <Text style={styles.text}>
+            وقت التسليم الآلي:{" "}
+            {record.data.sentAt
+              ? time(record.data.sentAt)
+              : "لم يتم التسليم بعد"}
           </Text>
           <OrderWarehouseProgress record={record} />
           {record.data.customer?.name ? (

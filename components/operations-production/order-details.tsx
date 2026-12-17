@@ -66,6 +66,10 @@ export function OrderDetails({
       <Text style={styles.text}>
         موعد الاستلام المطلوب: {orderReceiptTime(data.dueAt)} · بتوقيت الرياض
       </Text>
+      <Text style={styles.text}>
+        وقت التسليم الآلي:{" "}
+        {data.sentAt ? time(data.sentAt) : "لم يتم التسليم بعد"}
+      </Text>
       <OrderWarehouseProgress record={record} />
       {customer ? (
         <Text style={styles.text}>
@@ -89,8 +93,8 @@ export function OrderDetails({
         </Text>
       ) : null}
       <Text style={styles.muted}>
-        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · الإرسال:{" "}
-        {time(data.sentAt)} · عدد الإرسالات: {data.sendCount ?? 0}
+        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · عدد الإرسالات:{" "}
+        {data.sendCount ?? 0}
       </Text>
       <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
       {data.attachments?.length ? (

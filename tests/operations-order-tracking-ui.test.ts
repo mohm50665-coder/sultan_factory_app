@@ -371,6 +371,7 @@ describe("production order tracking in actual UI components", () => {
         customer: { name: "عميل اختبار", phone: "000" },
         signature: "signed",
         dueAt: "2026-12-22T11:30:00.000Z",
+        sentAt: actionDate,
         durationHours: 48,
         attachments: [{ key: "private/operations/test", name: "مرفق اختبار" }],
       },
@@ -390,6 +391,9 @@ describe("production order tracking in actual UI components", () => {
     expect(content).toContain("عميل اختبار");
     expect(content).toContain("توقيع الأمر: موثق");
     expect(content).toContain("موعد الاستلام المطلوب: 2026-12-22 14:30");
+    expect(content).toContain(
+      `وقت التسليم الآلي: ${operationsModel.riyadhTime(actionDate)}`,
+    );
     expect(content).toContain("التصميم أو صورة المنتج — إلزامي");
     expect(content).not.toContain("مدة التنفيذ");
     expect(content).not.toContain("ساعة");
@@ -753,6 +757,9 @@ describe("production order receipt/customer/design in the actual order form", ()
     ).toBe(false);
     expect(text(output)).toContain("موعد الاستلام المطلوب — بتوقيت الرياض");
     expect(text(output)).toContain("الاسم والجوال إلزاميان");
+    expect(text(output)).toContain(
+      "وقت التسليم الآلي: يسجله النظام عند حفظ وإرسال الأمر إلى مدير الإنتاج",
+    );
     expect(text(output)).toContain("التصميم أو صورة المنتج — إلزامي");
     expect(control(output, "Attachments").props.value).toEqual([]);
   });
