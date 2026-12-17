@@ -1,7 +1,7 @@
 import React, { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { useAuth } from "../../lib/auth-context";
-import { PRODUCT_TYPES, pairsText } from "../../shared/operations-model";
+import { ORDER_KINDS, PRODUCT_TYPES, orderKindLabel, pairsText } from "../../shared/operations-model";
 import type { OpRecord } from "../../shared/operations-model";
 import {
   Attachments,
@@ -9,6 +9,7 @@ import {
   Card,
   Empty,
   Field,
+  Notice,
   Quantity,
   Row,
   Select,
@@ -54,6 +55,8 @@ const blank = () => ({
   attachments: [] as any[],
   assigneeId: "",
   planId: "",
+  orderKind: "product",
+  instructions: "",
 });
 function OrderForm({
   snapshot,
@@ -61,7 +64,8 @@ function OrderForm({
   busy,
   record,
   close,
-}: PanelProps & { record?: OpRecord; close?: () => void }) {
+  onSaved,
+}: PanelProps & { record?: OpRecord; close?: () => void; onSaved?: (record: OpRecord) => void }) {
   const [form, setForm] = useState(() =>
     record
       ? {
@@ -157,37 +161,20 @@ function OrderForm({
   const save = () =>
     action.perform(async () => {
       const saved = await action.issue(
-        "order.save",
+        "order.submit",
         validate(),
         editBase.current,
       );
-      if (saved?.record) editBase.current = saved.record;
+      if (!saved?.record?.id || saved.record.status !== "sent") throw new Error("تعذر تأكيد تحويل الأمر إلى مدير الإنتاج؛ بقي النموذج دون مسح");
+      editBase.current = saved.record;
       if (!record) setForm(blank());
       close?.();
-    });
-  const send = () =>
-    action.perform(async () => {
-      const data = validate();
-      const saved = await action.issue("order.save", data, editBase.current);
-      const fresh: OpRecord | undefined = saved?.record;
-      if (!fresh?.id || !fresh.version)
-        throw new Error(
-          "حُفظ التعديل؛ أرسل من بطاقة السجل المحدث لأن استجابة الحفظ لم تتضمن الإصدار الجديد",
-        );
-      editBase.current = fresh;
-      await action.issue(
-        "order.send",
-        {
-          signature: data.signature,
-          ...(form.assigneeId ? { assigneeId: Number(form.assigneeId) } : {}),
-        },
-        fresh,
-      );
-      close?.();
-    });
+      onSaved?.(saved.record);
+    }, "تم حفظ الأمر وإرساله إلى مدير الإنتاج.");
   return (
     <View style={styles.panel}>
       {action.notices}
+      <Select label="نوع أمر الإنتاج" value={form.orderKind} onChange={value => update("orderKind", value)} options={[...ORDER_KINDS]} />
       <Row>
         <Field
           label="اسم المنتج"
@@ -303,6 +290,7 @@ function OrderForm({
         تظهر أهداف الإنتاج والتصنيع الخاص المخوّل بها والمطابقة للبيانات
         المدخلة؛ ينتقل الربط إلى دفعة الإنتاج دون تغيير الهدف.
       </Text>
+      <Field label="تعليمات ومواصفات التنفيذ" value={form.instructions} onChange={value => update("instructions", value)} multiline placeholder="التفاصيل الإضافية المطلوبة للمنتج أو العينة" />
       <Signature
         value={form.signature}
         onChange={(value) => update("signature", value)}
@@ -313,21 +301,10 @@ function OrderForm({
       />
       <Row>
         <Button
-          title={record ? "حفظ التعديل" : "حفظ أمر الإنتاج"}
+          title={record ? "حفظ التعديل وإرساله لمدير الإنتاج" : "حفظ وإرسال أمر الإنتاج"}
           onPress={() => void save()}
           disabled={action.disabled}
         />
-        {record ? (
-          <Button
-            title={
-              record.status === "draft"
-                ? "إرسال إلى مدير الإنتاج"
-                : "تعديل وإعادة إرسال"
-            }
-            onPress={() => void send()}
-            disabled={action.disabled}
-          />
-        ) : null}
         {close ? (
           <Button
             title="إلغاء التعديل"
@@ -339,14 +316,13 @@ function OrderForm({
       </Row>
       {!record ? (
         <Text style={styles.muted}>
-          احفظ أولًا، ثم أرسل من بطاقة السجل المحفوظ لضمان إرسال معرفه وإصداره
-          الفعليين.
+          الحفظ يرسل الأمر مباشرة إلى مدير الإنتاج. يطلب المواد الخام من المستودع عند الحاجة فقط، وإلا يبدأ الإنتاج من نفس الأمر.
         </Text>
       ) : null}
     </View>
   );
 }
-function OrderCard(props: PanelProps & { record: OpRecord }) {
+function OrderCard(props: PanelProps & { record: OpRecord; onSaved?: (record: OpRecord) => void }) {
   const { record, snapshot } = props;
   const [editing, setEditing] = useState(false);
   const [receiver, setReceiver] = useState(String(record.assigneeId ?? ""));
@@ -374,6 +350,7 @@ function OrderCard(props: PanelProps & { record: OpRecord }) {
       ) : (
         <>
           {action.notices}
+          <Text style={styles.text}>نوع الأمر: {orderKindLabel(record.data.orderKind)}</Text>
           <Text style={styles.text}>
             {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
             {record.data.type}
@@ -389,6 +366,7 @@ function OrderCard(props: PanelProps & { record: OpRecord }) {
               {record.data.customer.phone}
             </Text>
           ) : null}
+          {record.data.instructions ? <Text style={styles.text}>تعليمات التنفيذ: {record.data.instructions}</Text> : null}
           <Select
             label="مدير الإنتاج المستلم"
             value={receiver}
@@ -426,6 +404,12 @@ export function OrdersPanel(props: PanelProps) {
   const [newOpen, setNewOpen] = useState(false);
   const [filter, setFilter] = useState("");
   const [tab, setTab] = useState("orders");
+  const [savedMessage, setSavedMessage] = useState("");
+  const saved = (record: OpRecord) => {
+    setNewOpen(false);
+    setTab("yarn");
+    setSavedMessage(`تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. طلب المواد الخام اختياري؛ يمكن بدء الإنتاج مباشرة من الأمر.`);
+  };
   const orders = props.snapshot.records
     .filter((record) => record.kind === "production_order")
     .filter((record) =>
@@ -436,6 +420,7 @@ export function OrdersPanel(props: PanelProps) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return (
     <View style={styles.panel}>
+      {savedMessage ? <Notice text={savedMessage} tone="success" /> : null}
       <Row>
         <Button
           title="أوامر الإنتاج"
@@ -444,7 +429,7 @@ export function OrdersPanel(props: PanelProps) {
           onPress={() => setTab("orders")}
         />
         <Button
-          title="عهد الخيوط — المستودع والإنتاج"
+          title="عهدة الإنتاج والمواد الخام"
           secondary={tab !== "yarn"}
           disabled={props.busy}
           onPress={() => setTab("yarn")}
@@ -469,14 +454,14 @@ export function OrdersPanel(props: PanelProps) {
           </Row>
           {newOpen ? (
             <Card title="أمر إنتاج جديد">
-              <OrderForm {...props} />
+              <OrderForm {...props} onSaved={saved} />
             </Card>
           ) : null}
           {!orders.length ? (
             <Empty text="لا توجد أوامر إنتاج ضمن السجلات المخوّل بها." />
           ) : (
             orders.map((record) => (
-              <OrderCard key={record.id} {...props} record={record} />
+              <OrderCard key={record.id} {...props} record={record} onSaved={saved} />
             ))
           )}
         </>

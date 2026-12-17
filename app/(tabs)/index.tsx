@@ -259,7 +259,9 @@ const s = StyleSheet.create({
     lineHeight: 20,
   },
   modules: {
-    flexDirection: "row-reverse",
+    // RTL already starts a row on the right; row-reverse would reverse it twice.
+    direction: "rtl",
+    flexDirection: "row",
     flexWrap: "wrap",
     gap: 12,
     justifyContent: "space-between",

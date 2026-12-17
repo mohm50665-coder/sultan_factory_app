@@ -1,0 +1,32 @@
+import React from "react";
+import { Linking, Text, View } from "react-native";
+import type { OpRecord, OpSnapshot } from "../../shared/operations-model";
+import { orderKindLabel, pairsText } from "../../shared/operations-model";
+import { openOperationsFile } from "../../lib/operations-client";
+import { Button, Row } from "../operations-ui";
+import { Header, styles, time } from "./common";
+
+export function OrderDetails({ record, snapshot }: { record: OpRecord; snapshot: OpSnapshot }) {
+  const data = record.data;
+  const customer = data.customer;
+  const sources: Record<string, string> = { warehouse: "المستودع", representative: "المندوب", custom: "تصنيع خاص / عميل" };
+  return (
+    <View style={{ gap: 6 }}>
+      <Header record={record} snapshot={snapshot} />
+      <Text style={styles.text}>نوع الأمر: {orderKindLabel(data.orderKind)} · {data.name} · {data.size} · {data.color} · {data.type}</Text>
+      <Text style={styles.text}>{pairsText(Number(data.pairs ?? 0))} · المصدر: {sources[data.source] ?? data.source}</Text>
+      <Text style={styles.text}>التسليم: {time(data.dueAt)} · مدة التنفيذ: {data.durationHours ?? "—"} ساعة</Text>
+      {customer ? <Text style={styles.text}>{[
+        ["name", "العميل"], ["phone", "الجوال"], ["commercialName", "الاسم التجاري"],
+        ["registration", "السجل التجاري"], ["taxNumber", "الرقم الضريبي"],
+        ["email", "البريد الإلكتروني"], ["responsible", "المسؤول عن الطلب"],
+      ].filter(([field]) => customer[field]).map(([field, label]) => `${label}: ${customer[field]}`).join(" · ")}</Text> : null}
+      {data.instructions ? <Text style={styles.text}>تعليمات ومواصفات التنفيذ: {data.instructions}</Text> : null}
+      <Text style={styles.muted}>توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · الإرسال: {time(data.sentAt)} · عدد الإرسالات: {data.sendCount ?? 0}</Text>
+      {data.attachments?.length ? <Row>{data.attachments.map((file: any, index: number) => <Button
+        key={file.key ?? index} title={`فتح المرفق: ${file.name ?? index + 1}`} secondary
+        onPress={async () => { const result = await openOperationsFile(file.key); await Linking.openURL(result); }}
+      />)}</Row> : null}
+    </View>
+  );
+}

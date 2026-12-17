@@ -1,4 +1,6 @@
 export const OPERATIONS_NAME = "الأهداف وإجراءات التنفيذ والمراقبة";
+export const ORDER_KINDS = [{ value: "product", label: "منتج" }, { value: "sample", label: "عينة" }] as const;
+export const orderKindLabel = (kind: unknown) => kind === "sample" ? "عينة" : "منتج";
 export const OP_MODULES = [
   "planning",
   "orders",

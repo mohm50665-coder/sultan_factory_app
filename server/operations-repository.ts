@@ -271,7 +271,7 @@ function validateTargets(
           : ["rosso", "qalb", "kawiya", "inspection", "packing", "storage"];
       expected = route[route.indexOf(record.data.stage) + 1];
     }
-    if (command.action === "order.send") expected = "production";
+    if (["order.send", "order.submit"].includes(command.action)) expected = "production";
     if (
       expected &&
       target.role !== "admin" &&
@@ -283,7 +283,7 @@ function validateTargets(
         "قسم المستلم لا يطابق المرحلة التالية",
       );
     if (
-      command.action === "order.send" &&
+      ["order.send", "order.submit"].includes(command.action) &&
       target.role !== "admin" &&
       !["manager", "supervisor"].includes(target.role)
     )
@@ -307,7 +307,7 @@ function validateTargets(
       );
   }
   if (d.assigneeId !== undefined) find(d.assigneeId);
-  if (command.action === "order.send" && d.assigneeId !== undefined) {
+  if (["order.send", "order.submit"].includes(command.action) && d.assigneeId !== undefined) {
     const target = find(d.assigneeId);
     if (
       target.role !== "admin" &&
@@ -321,7 +321,7 @@ function validateTargets(
         "أمر الإنتاج يرسل إلى مدير الإنتاج",
       );
   }
-  if (d.planId !== undefined && d.planId !== "") {
+  if (d.planId !== undefined && d.planId !== null && d.planId !== "") {
     const plan = state.records.find(
       (r) => r.id === d.planId && r.kind === "goal",
     );
@@ -430,10 +430,23 @@ export async function runOperationsCommand(
       const before = await loadState(tx, true);
       const staff = await activeStaff(tx),
         actor = authenticatedActor(staff, suppliedActor);
+      let productionReceiverId: number | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
       if (!before.events.some((e) => e.key === command.key)) {
         validateTargets(command, before, staff, actor);
         await validatePrivateFiles(tx, command, before, actor);
+        if (command.action === "order.submit") {
+          const isDirector = (a: OpActor) => a.role === "admin" ||
+            (operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role));
+          const existing = before.records.find(r => r.id === command.id);
+          const requested = command.data.assigneeId ?? command.data.receiverId;
+          const target = requested !== undefined
+            ? staff.find(a => a.id === requested && isDirector(a))
+            : staff.find(a => a.id === existing?.assigneeId && isDirector(a)) ??
+              staff.find(a => operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role));
+          if (!target) throw new OperationsError("BAD_REQUEST", "لا يوجد مدير إنتاج مفعّل؛ عيّن مستلمًا صالحًا");
+          productionReceiverId = target.id;
+        }
         if (
           command.action === "order.send" &&
           command.data.assigneeId === undefined &&
@@ -455,7 +468,7 @@ export async function runOperationsCommand(
           if (record) record.assigneeId = target.id;
         }
       }
-      const result = applyCommand(before, command, actor, new Date());
+      const result = applyCommand(before, command, actor, new Date(), { productionReceiverId });
       if (!result.idempotent) await persist(tx, before, result.state);
       const safe = snapshot(result.state, staff, actor);
       // Never return an unfiltered authoritative state across the RPC boundary.

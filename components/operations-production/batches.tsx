@@ -1,7 +1,9 @@
 import React, { useRef, useState } from "react";
 import { Text, View } from "react-native";
+import { useLocalSearchParams } from "expo-router";
+import { OrderDetails } from "./order-details";
 import type { OpRecord } from "../../shared/operations-model";
-import { pairsText, riyadhDate } from "../../shared/operations-model";
+import { orderKindLabel, pairsText, riyadhDate } from "../../shared/operations-model";
 import {
   Attachments,
   Button,
@@ -91,12 +93,12 @@ function Directory(props: PanelProps) {
     </Card>
   );
 }
-function BatchStart(props: PanelProps) {
+function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   const { snapshot } = props;
   const [machineId, setMachineId] = useState("");
   const [shiftId, setShiftId] = useState("");
   const [products, setProducts] = useState([
-    { orderId: "", yarnRequestId: "", image: "" },
+    { orderId: props.initialOrderId ?? "", yarnRequestId: "", image: "" },
   ]);
   const [signature, setSignature] = useState("");
   const [attachments, setAttachments] = useState<any[]>([]);
@@ -228,23 +230,20 @@ function BatchStart(props: PanelProps) {
               options={[
                 { label: "اختر أمرًا مرسلًا", value: "" },
                 ...orders.map((record) => ({
-                  label: `${record.reference} · ${record.data.name} · ${record.data.size} · ${record.data.color}`,
+                  label: `${record.reference} · ${orderKindLabel(record.data.orderKind)} · ${record.data.name} · ${record.data.size} · ${record.data.color}`,
                   value: record.id,
                 })),
               ]}
             />
             {order ? (
-              <Text style={styles.text}>
-                {order.data.name} · {order.data.size} · {order.data.color} ·{" "}
-                {order.data.type} · {pairsText(number(order.data.pairs))}
-              </Text>
+              <OrderDetails record={order} snapshot={snapshot} />
             ) : null}
             <Select
               label="عهدة خيوط مستلمة مرتبطة"
               value={product.yarnRequestId}
               onChange={(value) => update(index, "yarnRequestId", value)}
               options={[
-                { label: "بدون ربط عهدة", value: "" },
+                { label: "لا يحتاج مواد خام من المستودع — إنتاج مباشر", value: "" },
                 ...yarns.map((record) => ({
                   label: `${record.reference} · مستلم ${record.data.receivedGrams} جم`,
                   value: record.id,
@@ -629,7 +628,9 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   );
 }
 export function BatchPanel(props: PanelProps) {
-  const [open, setOpen] = useState(false);
+  const params = useLocalSearchParams<{ orderId?: string }>();
+  const initialOrderId = typeof params.orderId === "string" ? params.orderId : "";
+  const [open, setOpen] = useState(Boolean(initialOrderId));
   const [directory, setDirectory] = useState(false);
   const [status, setStatus] = useState("");
   const [machine, setMachine] = useState("");
@@ -665,7 +666,7 @@ export function BatchPanel(props: PanelProps) {
         />
       </Row>
       {directory ? <Directory {...props} /> : null}
-      {open ? <BatchStart {...props} /> : null}
+      {open ? <BatchStart key={initialOrderId || "new"} {...props} initialOrderId={initialOrderId} /> : null}
       <Row>
         <Select
           label="الحالة"

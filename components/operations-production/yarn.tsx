@@ -1,5 +1,9 @@
 import React, { useState } from "react";
 import { Text, View } from "react-native";
+import { useRouter } from "expo-router";
+import { useAuth } from "../../lib/auth-context";
+import { operationDepartment } from "../../shared/operations-engine";
+import { OrderDetails } from "./order-details";
 import type { OpRecord } from "../../shared/operations-model";
 import {
   Attachments,
@@ -38,7 +42,7 @@ const emptyLine = (): YarnLine => ({
   issuedGrams: 0,
 });
 export function YarnForm(
-  props: PanelProps & { record?: OpRecord; close?: () => void },
+  props: PanelProps & { record?: OpRecord; close?: () => void; initialOrderId?: string },
 ) {
   const { record, snapshot } = props;
   const [lines, setLines] = useState<YarnLine[]>(
@@ -47,7 +51,7 @@ export function YarnForm(
         emptyLine(),
       ],
   );
-  const [orderId, setOrderId] = useState(record?.data.productionOrderId ?? "");
+  const [orderId, setOrderId] = useState(record?.data.productionOrderId ?? props.initialOrderId ?? "");
   const [signature, setSignature] = useState("");
   const [attachments, setAttachments] = useState<any[]>(
     record?.data.attachments ?? [],
@@ -358,19 +362,35 @@ function YarnCard(props: PanelProps & { record: OpRecord }) {
 }
 export function YarnPanel(props: PanelProps) {
   const [open, setOpen] = useState(false);
+  const [orderId, setOrderId] = useState("");
+  const router = useRouter();
+  const { user } = useAuth();
+  const canProduce = user?.role === "admin" || (user && operationDepartment(user) === "production");
+  const orders = props.snapshot.records.filter(record => record.kind === "production_order" && record.status === "sent");
   const requests = props.snapshot.records
     .filter((record) => record.kind === "yarn_request")
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return (
     <View style={styles.panel}>
+      <Notice text="الأمر يرسل لمدير الإنتاج. يطلب مواد خام من المستودع عند الحاجة فقط؛ إذا لم يحتجها يحدد الأمر ويبدأ الإنتاج مباشرة. طلب المواد لا يعني صرفها أو استلامها." />
+      {orders.map(order => <Card key={order.id} title={`أمر محوّل للإنتاج — ${order.reference}`}>
+        <OrderDetails record={order} snapshot={props.snapshot} />
+        <Row>
+          <Button title={`تنفيذ الأمر ${order.reference}`} disabled={props.busy || !canProduce}
+            onPress={() => router.push(`/operations/production?orderId=${encodeURIComponent(order.id)}` as any)} />
+          <Button title={`طلب مواد خام للأمر ${order.reference}`} secondary disabled={props.busy || !canProduce}
+            onPress={() => { setOrderId(order.id); setOpen(true); }} />
+        </Row>
+        <RecordPrint record={order} snapshot={props.snapshot} disabled={props.busy} />
+      </Card>)}
       <Button
         title={open ? "إخفاء طلب الخيوط" : "طلب خيوط جديد"}
-        onPress={() => setOpen(!open)}
-        disabled={props.busy}
+        onPress={() => { setOrderId(""); setOpen(!open); }}
+        disabled={props.busy || !canProduce}
       />
       {open ? (
         <Card title="طلب خيوط للإنتاج">
-          <YarnForm {...props} />
+          <YarnForm key={orderId || "unlinked"} {...props} initialOrderId={orderId} close={() => setOpen(false)} />
         </Card>
       ) : null}
       {!requests.length ? (

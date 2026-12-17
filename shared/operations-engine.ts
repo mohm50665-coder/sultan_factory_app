@@ -423,6 +423,7 @@ export function isRecordVoided(state: OpState, id: string): boolean {
 }
 const actionKinds: Record<string, RecordKind> = {
   "order.save": "production_order",
+  "order.submit": "production_order",
   "order.send": "production_order",
   "yarn.save": "yarn_request",
   "yarn.send": "yarn_request",
@@ -529,6 +530,7 @@ export function applyCommand(
   command: OpCommand,
   actor: OpActor,
   now: Date = new Date(),
+  options: { productionReceiverId?: number } = {},
 ): { state: OpState; record?: OpRecord; idempotent: boolean } {
   check(command && typeof command === "object", "الأمر غير صالح");
   check(
@@ -585,6 +587,7 @@ export function applyCommand(
     check(
       [
         "order.save",
+        "order.submit",
         "yarn.save",
         "machine.save",
         "shift.save",
@@ -1004,7 +1007,7 @@ export function applyCommand(
     }
   };
   const a = command.action;
-  if (a === "order.save") {
+  if (a === "order.save" || a === "order.submit") {
     if (record) {
       status(record, ["draft", "sent"]);
       check(
@@ -1039,8 +1042,16 @@ export function applyCommand(
         "signature",
         "attachments",
         "planId",
+        "orderKind",
+        "instructions",
       ]),
     };
+    data.orderKind = data.orderKind ?? "product";
+    check(["product", "sample"].includes(data.orderKind), "نوع أمر الإنتاج يجب أن يكون منتجًا أو عينة");
+    if (data.instructions !== undefined) {
+      check(typeof data.instructions === "string" && data.instructions.length <= 4000, "تعليمات التنفيذ يجب ألا تتجاوز 4000 حرف");
+      data.instructions = data.instructions.trim();
+    }
     product(data);
     pairs(data.pairs);
     check(data.pairs > 0, "كمية الأمر مطلوبة");
@@ -1075,6 +1086,12 @@ export function applyCommand(
       );
     }
     record = save("production_order", data);
+    if (a === "order.submit") {
+      record.assigneeId = positiveId(d.assigneeId ?? d.receiverId ?? options.productionReceiverId);
+      record.status = "sent";
+      record.data.sentAt = at;
+      record.data.sendCount = (record.data.sendCount ?? 0) + 1;
+    }
   } else if (a === "order.send") {
     status(record!, ["draft", "sent"]);
     signed();
@@ -1268,6 +1285,8 @@ export function applyCommand(
       "batch",
       {
         machineId: d.machineId,
+        orderKind: order.data.orderKind ?? "product",
+        instructions: order.data.instructions ?? "",
         shiftId: d.shiftId,
         orderId: order.id,
         ...fields(order.data, [

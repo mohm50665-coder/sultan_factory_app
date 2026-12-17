@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { View } from "react-native";
+import { useLocalSearchParams } from "expo-router";
 import { Button, Row } from "./operations-ui";
 import { BatchPanel } from "./operations-production/batches";
 import { YarnPanel } from "./operations-production/yarn";
@@ -9,7 +10,9 @@ import { styles } from "./operations-production/common";
 export { OrdersPanel } from "./operations-production/orders";
 export { StagesPanel } from "./operations-production/stages";
 export function ProductionPanel(props: PanelProps) {
+  const params = useLocalSearchParams<{ orderId?: string }>();
   const [tab, setTab] = useState<"batches" | "yarn">("batches");
+  useEffect(() => { if (params.orderId) setTab("batches"); }, [params.orderId]);
   return (
     <View style={styles.panel}>
       <Row>
@@ -20,7 +23,7 @@ export function ProductionPanel(props: PanelProps) {
           onPress={() => setTab("batches")}
         />
         <Button
-          title="طلبات وعهد الخيوط"
+          title="عهدة الإنتاج والمواد الخام"
           secondary={tab !== "yarn"}
           disabled={props.busy}
           onPress={() => setTab("yarn")}
