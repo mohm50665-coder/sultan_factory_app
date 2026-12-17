@@ -82,6 +82,10 @@ export interface OpMovement {
   invoiceId?: string;
   correctionId?: string;
   originalMovementId?: string;
+  orderId?: string;
+  orderNumber?: string;
+  orderDate?: string;
+  orderKind?: string;
 }
 export interface OpStockIdentity {
   barcode: string;

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Text, View } from "react-native";
 import type { OpRecord } from "../../shared/operations-model";
 import { pairsText } from "../../shared/operations-model";
+import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import {
   barcodeSvg,
   Button,
@@ -27,15 +28,19 @@ const escape = (value: unknown) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
-function labelsHtml(labels: OpRecord[]) {
+function labelsHtml(labels: OpRecord[], records: OpRecord[]) {
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>ملصقات مصنع السلطان</title><style>@page{size:A4;margin:8mm}body{font:12px Arial;direction:rtl;color:#111}.grid{display:flex;flex-wrap:wrap;gap:3mm}.label{width:88mm;min-height:42mm;box-sizing:border-box;border:1px solid #222;padding:3mm;break-inside:avoid;text-align:center}.label p{margin:2mm 0;font-size:11px}.label svg{width:100%;height:18mm}h2{margin:0;font-size:14px}</style></head><body><div class="grid">${labels
     .map((label) => {
       const data = label.data;
+      const identity = productionOrderIdentity(records, label);
+      const tracking = identity
+        ? `<p>رقم الطلب: ${escape(identity.orderNumber)}</p><p>تاريخ الطلب: ${escape(time(identity.orderDate))}</p>`
+        : "";
       const value = String(
         data.labelBarcode || data.labelId || data.barcode || "",
       );
       if (!value) throw new Error("الملصق لا يحتوي باركودًا محفوظًا");
-      return `<section class="label"><h2>مصنع السلطان · ${escape(data.name)}</h2><p>${escape(label.reference)} · ${escape(data.size)} · ${escape(data.color)}</p>${barcodeSvg(value)}<p dir="ltr">${escape(value)}</p><p>العبوة: ${escape(data.packPairs)} أزواج · النخب: ${data.grade === "first" ? "أول" : "ثانٍ"}</p><p>السعر شامل الضريبة: ${escape(Number(data.price).toFixed(2))} ر.س</p><p>تتبع المنتج: ${escape(data.barcode)}</p></section>`;
+      return `<section class="label"><h2>مصنع السلطان · ${escape(data.name)}</h2><p>${escape(label.reference)} · ${escape(data.size)} · ${escape(data.color)}</p>${tracking}${barcodeSvg(value)}<p dir="ltr">${escape(value)}</p><p>العبوة: ${escape(data.packPairs)} أزواج · النخب: ${data.grade === "first" ? "أول" : "ثانٍ"}</p><p>السعر شامل الضريبة: ${escape(Number(data.price).toFixed(2))} ر.س</p><p>تتبع المنتج: ${escape(data.barcode)}</p></section>`;
     })
     .join("")}</div></body></html>`;
 }
@@ -105,7 +110,7 @@ export function Storage(props: PanelProps & { record: OpRecord }) {
   const print = (chosen: OpRecord[]) =>
     action.perform(async () => {
       if (!chosen.length) throw new Error("اختر ملصقًا محفوظًا للطباعة");
-      const html = labelsHtml(chosen);
+      const html = labelsHtml(chosen, snapshot.records);
       // label.print is explicitly supported by the shared architecture/engine and never moves stock.
       // Log each print against the label's real version; no synthetic label or stock is generated.
       for (const label of chosen) await action.issue("label.print", {}, label);
@@ -216,55 +221,71 @@ export function Storage(props: PanelProps & { record: OpRecord }) {
       {!labels.length ? (
         <Notice text="لا توجد ملصقات محفوظة لهذه العهدة بعد." />
       ) : (
-        labels.map((label) => (
-          <View key={label.id} style={styles.group}>
-            <Text style={styles.text}>
-              {label.reference} · {label.data.packPairs} أزواج ·{" "}
-              {label.data.grade === "first" ? "أول" : "ثانٍ"} ·{" "}
-              {number(label.data.price).toFixed(2)} ر.س شامل الضريبة
-            </Text>
-            <Text selectable style={styles.muted}>
-              {label.data.labelBarcode ||
-                label.data.labelId ||
-                label.data.barcode}{" "}
-              · طُبع {number(label.data.printCount)} مرة ·{" "}
-              {label.status === "transferred"
-                ? `محول للمخزون ${time(label.data.transferredAt)}`
-                : "لم يُحوّل للمخزون"}
-            </Text>
-            <Row>
-              {label.status === "created" ? (
+        labels.map((label) => {
+          const labelIdentity = productionOrderIdentity(
+            snapshot.records,
+            label,
+          );
+          return (
+            <View key={label.id} style={styles.group}>
+              <Text style={styles.text}>
+                {label.reference} · {label.data.packPairs} أزواج ·{" "}
+                {label.data.grade === "first" ? "أول" : "ثانٍ"} ·{" "}
+                {number(label.data.price).toFixed(2)} ر.س شامل الضريبة
+              </Text>
+              {labelIdentity ? (
+                <>
+                  <Text style={styles.text} selectable>
+                    رقم الطلب: {labelIdentity.orderNumber}
+                  </Text>
+                  <Text style={styles.muted}>
+                    تاريخ الطلب: {time(labelIdentity.orderDate)}
+                  </Text>
+                </>
+              ) : null}
+              <Text selectable style={styles.muted}>
+                {label.data.labelBarcode ||
+                  label.data.labelId ||
+                  label.data.barcode}{" "}
+                · طُبع {number(label.data.printCount)} مرة ·{" "}
+                {label.status === "transferred"
+                  ? `محول للمخزون ${time(label.data.transferredAt)}`
+                  : "لم يُحوّل للمخزون"}
+              </Text>
+              <Row>
+                {label.status === "created" ? (
+                  <Button
+                    title={
+                      selected.includes(label.id)
+                        ? "إلغاء تحديد العبوة"
+                        : "تحديد العبوة للتحويل"
+                    }
+                    secondary
+                    disabled={action.disabled}
+                    onPress={() => {
+                      setSelected((previous) =>
+                        previous.includes(label.id)
+                          ? previous.filter((id) => id !== label.id)
+                          : [...previous, label.id],
+                      );
+                      setAttached(false);
+                    }}
+                  />
+                ) : null}
                 <Button
                   title={
-                    selected.includes(label.id)
-                      ? "إلغاء تحديد العبوة"
-                      : "تحديد العبوة للتحويل"
+                    number(label.data.printCount) > 0
+                      ? "إعادة طباعة الملصق"
+                      : "طباعة الملصق"
                   }
                   secondary
                   disabled={action.disabled}
-                  onPress={() => {
-                    setSelected((previous) =>
-                      previous.includes(label.id)
-                        ? previous.filter((id) => id !== label.id)
-                        : [...previous, label.id],
-                    );
-                    setAttached(false);
-                  }}
+                  onPress={() => void print([label])}
                 />
-              ) : null}
-              <Button
-                title={
-                  number(label.data.printCount) > 0
-                    ? "إعادة طباعة الملصق"
-                    : "طباعة الملصق"
-                }
-                secondary
-                disabled={action.disabled}
-                onPress={() => void print([label])}
-              />
-            </Row>
-          </View>
-        ))
+              </Row>
+            </View>
+          );
+        })
       )}
       <Row>
         <Button

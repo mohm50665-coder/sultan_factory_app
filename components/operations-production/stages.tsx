@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Text, View } from "react-native";
 import type { OpRecord } from "../../shared/operations-model";
 import { pairsText, STAGE_NAMES } from "../../shared/operations-model";
+import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import {
   Button,
   Card,
@@ -278,7 +279,7 @@ export function StagesPanel(props: PanelProps) {
               record.status,
             )
           : record.status === status) &&
-        `${record.reference} ${record.data.name} ${record.data.barcode}`.includes(
+        `${record.reference} ${record.data.name} ${record.data.barcode} ${productionOrderIdentity(props.snapshot.records, record)?.orderNumber ?? ""}`.includes(
           search,
         ),
     )
@@ -326,7 +327,7 @@ export function StagesPanel(props: PanelProps) {
           options={workerOptions(workers, "جميع الموظفين المعروضين")}
         />
         <Field
-          label="بحث بالمرجع أو المنتج أو الباركود"
+          label="بحث برقم الطلب أو المرجع أو المنتج أو الباركود"
           value={search}
           onChange={setSearch}
         />
@@ -341,27 +342,39 @@ export function StagesPanel(props: PanelProps) {
               Promise.resolve(
                 printRecords(
                   "تقرير عهد مراحل التصنيع — الفلاتر المعروضة",
-                  records.map((record) => ({
-                    المرجع: record.reference,
-                    المرحلة: STAGE_NAMES[record.data.stage],
-                    المسؤول:
-                      props.snapshot.staff.find(
-                        (person) => person.id === record.assigneeId,
-                      )?.name ?? record.assigneeId,
-                    الحالة: record.status,
-                    المنتج: record.data.name,
-                    المقاس: record.data.size,
-                    اللون: record.data.color,
-                    الباركود: record.data.barcode,
-                    أول: record.data.firstPairs,
-                    ثان: record.data.secondPairs,
-                    متبقي_أول: record.data.remainingFirstPairs,
-                    متبقي_ثان: record.data.remainingSecondPairs,
-                    تالف: record.data.damagedPairs,
-                    محول_للثاني: record.data.convertedPairs,
-                    الاستلام: time(record.data.receivedAt),
-                    آخر_تسليم: time(record.data.deliveredAt),
-                  })),
+                  records.map((record) => {
+                    const identity = productionOrderIdentity(
+                      props.snapshot.records,
+                      record,
+                    );
+                    return {
+                      المرجع: record.reference,
+                      ...(identity
+                        ? {
+                            "رقم الطلب": identity.orderNumber,
+                            "تاريخ الطلب": time(identity.orderDate),
+                          }
+                        : {}),
+                      المرحلة: STAGE_NAMES[record.data.stage],
+                      المسؤول:
+                        props.snapshot.staff.find(
+                          (person) => person.id === record.assigneeId,
+                        )?.name ?? record.assigneeId,
+                      الحالة: record.status,
+                      المنتج: record.data.name,
+                      المقاس: record.data.size,
+                      اللون: record.data.color,
+                      الباركود: record.data.barcode,
+                      أول: record.data.firstPairs,
+                      ثان: record.data.secondPairs,
+                      متبقي_أول: record.data.remainingFirstPairs,
+                      متبقي_ثان: record.data.remainingSecondPairs,
+                      تالف: record.data.damagedPairs,
+                      محول_للثاني: record.data.convertedPairs,
+                      الاستلام: time(record.data.receivedAt),
+                      آخر_تسليم: time(record.data.deliveredAt),
+                    };
+                  }),
                 ),
               ),
             "تم فتح تقرير المراحل المعروضة للطباعة.",

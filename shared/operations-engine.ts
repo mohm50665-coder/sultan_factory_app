@@ -1,4 +1,8 @@
 import {
+  productionOrderIdentity,
+  storedProductionOrderPairs,
+} from "./operations-order-tracking";
+import {
   OP_MODULES,
   PRODUCT_TYPES,
   STAGE_NAMES,
@@ -208,7 +212,12 @@ function canSee(r: OpRecord, a: OpActor): boolean {
   return false;
 }
 export function visibleState(state: OpState, actor: OpActor): OpState {
-  const records = state.records.filter((r) => canSee(r, actor)),
+  const records = state.records
+      .filter((r) => canSee(r, actor))
+      .map((r) => {
+        const identity = productionOrderIdentity(state.records, r);
+        return identity ? { ...r, data: { ...r.data, ...identity } } : r;
+      }),
     ids = new Set(records.map((r) => r.id));
   // Warehouse and sales staff need the complete grade-aware ledger to see actual available stock;
   // movement metadata is redacted unless the source document is independently authorized.
@@ -239,6 +248,10 @@ export function visibleState(state: OpState, actor: OpActor): OpState {
               invoiceId: undefined,
               correctionId: undefined,
               originalMovementId: undefined,
+              orderId: undefined,
+              orderNumber: undefined,
+              orderDate: undefined,
+              orderKind: undefined,
             },
       ),
   });
@@ -700,6 +713,9 @@ export function applyCommand(
       pairs: count,
       type,
       actorId: actor.id,
+      ...(batchId
+        ? (productionOrderIdentity(state.records, get(batchId, "batch")) ?? {})
+        : {}),
       ...fields(data, [
         "salesOrderId",
         "salesLineIndex",
@@ -721,6 +737,7 @@ export function applyCommand(
       "stage",
       {
         batchId: batch.id,
+        ...productionOrderIdentity(state.records, batch),
         stage: name,
         barcode: batch.data.barcode,
         name: batch.data.name,
@@ -1047,9 +1064,16 @@ export function applyCommand(
       ]),
     };
     data.orderKind = data.orderKind ?? "product";
-    check(["product", "sample"].includes(data.orderKind), "نوع أمر الإنتاج يجب أن يكون منتجًا أو عينة");
+    check(
+      ["product", "sample"].includes(data.orderKind),
+      "نوع أمر الإنتاج يجب أن يكون منتجًا أو عينة",
+    );
     if (data.instructions !== undefined) {
-      check(typeof data.instructions === "string" && data.instructions.length <= 4000, "تعليمات التنفيذ يجب ألا تتجاوز 4000 حرف");
+      check(
+        typeof data.instructions === "string" &&
+          data.instructions.length <= 4000,
+        "تعليمات التنفيذ يجب ألا تتجاوز 4000 حرف",
+      );
       data.instructions = data.instructions.trim();
     }
     product(data);
@@ -1086,8 +1110,12 @@ export function applyCommand(
       );
     }
     record = save("production_order", data);
+    record.data.orderNumber = record.reference;
+    record.data.orderDate = record.createdAt;
     if (a === "order.submit") {
-      record.assigneeId = positiveId(d.assigneeId ?? d.receiverId ?? options.productionReceiverId);
+      record.assigneeId = positiveId(
+        d.assigneeId ?? d.receiverId ?? options.productionReceiverId,
+      );
       record.status = "sent";
       record.data.sentAt = at;
       record.data.sendCount = (record.data.sendCount ?? 0) + 1;
@@ -1128,12 +1156,11 @@ export function applyCommand(
       data.lines.some((l: OpData) => l.grams > 0),
       "كمية الخيوط مطلوبة",
     );
-    if (data.productionOrderId)
-      check(
-        canSee(get(data.productionOrderId, "production_order"), actor),
-        "أمر الإنتاج غير مخوّل",
-        "FORBIDDEN",
-      );
+    if (data.productionOrderId) {
+      const order = get(data.productionOrderId, "production_order");
+      check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
+      Object.assign(data, productionOrderIdentity(state.records, order));
+    }
     validateOperationsSignature(data.signature);
     attachments(data);
     record = save("yarn_request", data);
@@ -1193,6 +1220,7 @@ export function applyCommand(
         {
           yarnRequestId: record!.id,
           productionOrderId: record!.data.productionOrderId,
+          ...productionOrderIdentity(state.records, record!),
           lines: missing,
         },
         "pending",
@@ -1285,6 +1313,7 @@ export function applyCommand(
       "batch",
       {
         machineId: d.machineId,
+        ...productionOrderIdentity(state.records, order),
         orderKind: order.data.orderKind ?? "product",
         instructions: order.data.instructions ?? "",
         shiftId: d.shiftId,
@@ -1491,6 +1520,7 @@ export function applyCommand(
         "label",
         {
           stageId: record!.id,
+          ...productionOrderIdentity(state.records, record!),
           batchId: record!.data.batchId,
           barcode: record!.data.barcode,
           name: record!.data.name,
@@ -1603,6 +1633,22 @@ export function applyCommand(
       record!.data.remainingFirstPairs + record!.data.remainingSecondPairs
         ? "partial"
         : "stored";
+    const batch = get(record!.data.batchId, "batch");
+    const order = get(batch.data.orderId, "production_order");
+    const storedPairs = storedProductionOrderPairs(state, order.id);
+    check(
+      storedPairs <= order.data.pairs,
+      "التخزين يتجاوز كمية أمر الإنتاج",
+      "CONFLICT",
+    );
+    touch(order);
+    order.data.storedPairs = storedPairs;
+    order.data.remainingPairs = order.data.pairs - storedPairs;
+    if (storedPairs === order.data.pairs) {
+      order.status = "completed";
+      order.data.completedAt = at;
+      order.data.completedBy = actor.id;
+    }
   } else if (a === "sales.save") {
     if (record) {
       status(record, ["draft", "sent", "rejected"]);
@@ -2283,6 +2329,10 @@ export function applyCommand(
     record.assigneeId = data.assigneeId;
   }
   check(record, "لم ينتج الإجراء سجلًا");
+  if (record.kind === "production_order") {
+    record.data.orderNumber = record.reference;
+    record.data.orderDate = record.createdAt;
+  }
   // No command may mutate immutable product identity, even if an unexpected field is supplied.
   if (
     [

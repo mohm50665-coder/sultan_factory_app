@@ -8,6 +8,10 @@ import {
   OpState,
   STAGE_NAMES,
 } from "./operations-model";
+import {
+  productionOrderIdentity,
+  type ProductionOrderIdentity,
+} from "./operations-order-tracking";
 
 export type ReportFilters = {
   machineId?: string;
@@ -26,6 +30,10 @@ export interface ReportSource {
   signature?: string;
   version?: number;
   action?: string;
+  orderId?: string;
+  orderNumber?: string;
+  orderDate?: string;
+  orderKind?: string;
 }
 export interface ReportRow {
   id: string;
@@ -553,6 +561,25 @@ export function buildOperationsReport(
   const state = snapshot;
   const byId = new Map(state.records.map((r) => [r.id, r]));
   const machines = state.records.filter((r) => r.kind === "machine");
+  const orderColumns = ["رقم الطلب", "تاريخ الطلب", "نوع الطلب"];
+  const identityValues = (
+    identity: ProductionOrderIdentity | null,
+  ): ReportRow["values"] => ({
+    "رقم الطلب": identity?.orderNumber ?? null,
+    "تاريخ الطلب": operationsBusinessDate(identity?.orderDate),
+    "نوع الطلب": identity
+      ? identity.orderKind === "sample"
+        ? "عينة"
+        : "منتج"
+      : null,
+  });
+  const orderValues = (record: OpRecord, data?: OpData) =>
+    identityValues(
+      productionOrderIdentity(
+        state.records,
+        data ? { ...record, data: { ...record.data, ...data } } : record,
+      ),
+    );
   const shifts = state.records.filter((r) => r.kind === "shift");
   const allFacts = state.records
     .filter((r) => r.kind === "batch")
@@ -689,6 +716,7 @@ export function buildOperationsReport(
     "المخزون الافتتاحي قبل يوم البداية والختامي حتى نهاية يوم النهاية من الحركات، لا من الرصيد الحالي.",
     "عهد الخيوط والمراحل من أحداث الاستلام والصرف والتسليم وصورها؛ النواقص معروضة عند الحدث وليست جمعًا متكررًا للرصيد.",
     "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
+    "رقم الطلب وتاريخه هوية أصلية للعرض فقط؛ اختيار الفترة يبقى بتاريخ الإجراء الفعلي. إنشاء الملصق أو إعادة طباعته ليس دخولًا للمخزون.",
   ];
   if (filtered)
     notes.push(
@@ -721,6 +749,19 @@ export function buildOperationsReport(
             {
               المرجع: r.reference,
               التاريخ: operationsBusinessDate(e.at)!,
+              ...orderValues(r),
+              الحالة: r.status === "completed" ? "منتهي" : r.status,
+              "المخزن (زوج)":
+                r.data.storedPairs == null
+                  ? null
+                  : nonnegative(r.data.storedPairs),
+              "المتبقي للتخزين (زوج)":
+                r.data.remainingPairs == null
+                  ? null
+                  : nonnegative(r.data.remainingPairs),
+              "تاريخ الإكمال": operationsBusinessDate(r.data.completedAt),
+              "وقت الإكمال": text(r.data.completedAt) || null,
+              "مسؤول الإكمال": r.data.completedBy ?? null,
               "نوع الأمر": e.snapshot.orderKind === "sample" ? "عينة" : "منتج",
               المنتج: text(e.snapshot.name),
               المقاس: text(e.snapshot.size),
@@ -745,13 +786,26 @@ export function buildOperationsReport(
           {
             المرجع: r.reference,
             التاريخ: operationsBusinessDate(r.createdAt)!,
+            ...orderValues(r),
+            الحالة: r.status === "completed" ? "منتهي" : r.status,
+            "المخزن (زوج)":
+              r.data.storedPairs == null
+                ? null
+                : nonnegative(r.data.storedPairs),
+            "المتبقي للتخزين (زوج)":
+              r.data.remainingPairs == null
+                ? null
+                : nonnegative(r.data.remainingPairs),
+            "تاريخ الإكمال": operationsBusinessDate(r.data.completedAt),
+            "وقت الإكمال": text(r.data.completedAt) || null,
+            "مسؤول الإكمال": r.data.completedBy ?? null,
             "نوع الأمر": r.data.orderKind === "sample" ? "عينة" : "منتج",
             المنتج: text(r.data.name),
             المقاس: text(r.data.size),
             اللون: text(r.data.color),
             "تعليمات التنفيذ": text(r.data.instructions),
             "المطلوب (زوج)": nonnegative(r.data.pairs),
-            الإجراء: r.status,
+            الإجراء: r.status === "completed" ? "منتهي" : r.status,
             المسؤول: r.ownerId,
             الإصدار: r.version,
             التوقيع: "لا حدث توقيع مسجل",
@@ -766,12 +820,19 @@ export function buildOperationsReport(
     [
       "المرجع",
       "التاريخ",
+      ...orderColumns,
+      "الحالة",
       "نوع الأمر",
       "المنتج",
       "المقاس",
       "اللون",
       "تعليمات التنفيذ",
       "المطلوب (زوج)",
+      "المخزن (زوج)",
+      "المتبقي للتخزين (زوج)",
+      "تاريخ الإكمال",
+      "وقت الإكمال",
+      "مسؤول الإكمال",
       "الإجراء",
       "المسؤول",
       "الإصدار",
@@ -811,6 +872,7 @@ export function buildOperationsReport(
               {
                 المرجع: r.reference,
                 التاريخ: date!,
+                ...orderValues(r, e.snapshot),
                 الصنف: text(line.name),
                 الرقم: text(line.number),
                 اللون: text(line.color),
@@ -855,6 +917,7 @@ export function buildOperationsReport(
                 {
                   المرجع: r.reference,
                   التاريخ: date!,
+                  ...orderValues(r, e.snapshot),
                   الصنف: text(line.name),
                   الرقم: text(line.number),
                   اللون: text(line.color),
@@ -897,6 +960,7 @@ export function buildOperationsReport(
           {
             المرجع: r.reference,
             التاريخ: operationsBusinessDate(r.createdAt)!,
+            ...orderValues(r, d),
             الإجراء: "طلب شراء للنواقص",
             الصنف: text(line.name),
             الرقم: text(line.number),
@@ -921,6 +985,7 @@ export function buildOperationsReport(
     [
       "المرجع",
       "التاريخ",
+      ...orderColumns,
       "الصنف",
       "الرقم",
       "اللون",
@@ -961,6 +1026,7 @@ export function buildOperationsReport(
           {
             المرجع: f.record.reference,
             "تاريخ الإنهاء": f.date!,
+            ...orderValues(f.record, f.data),
             الماكينة: text(
               byId.get(f.data.machineId)?.data.name || f.data.machineId,
             ),
@@ -974,9 +1040,7 @@ export function buildOperationsReport(
             "ثانٍ (زوج)": second,
             "المجموع (زوج)": first + second,
             الباركود: text(p.barcode ?? f.data.barcode),
-            "أمر الإنتاج": text(
-              byId.get(f.data.orderId)?.reference ?? f.data.orderId,
-            ),
+            "أمر الإنتاج": orderValues(f.record, f.data)["رقم الطلب"],
             التوقيع: s.signature ? "موثق" : "غير مسجل",
           },
           [s],
@@ -993,6 +1057,7 @@ export function buildOperationsReport(
     [
       "المرجع",
       "تاريخ الإنهاء",
+      ...orderColumns,
       "الماكينة",
       "الوردية",
       "المنتج",
@@ -1067,6 +1132,7 @@ export function buildOperationsReport(
           {
             المرجع: r.reference,
             "التاريخ الفعلي": date!,
+            ...orderValues(r, d),
             المرحلة:
               STAGE_NAMES[text(d.stage ?? r.data.stage)] ??
               text(d.stage ?? r.data.stage),
@@ -1088,12 +1154,85 @@ export function buildOperationsReport(
       );
     }
   }
+  // Storage and label actions are trace rows, not additional manufacturing receipts/deliveries.
+  for (const r of state.records.filter(
+    (r) =>
+      ((r.kind === "stage" && r.data.stage === "storage") ||
+        r.kind === "label") &&
+      matchesRecord(r),
+  )) {
+    const actions = recordEvents(state, r.id).filter((e) =>
+      r.kind === "label"
+        ? ["label.create", "label.print", "stock.transfer"].includes(e.action)
+        : e.action === "stock.transfer",
+    );
+    for (const e of actions) {
+      const date = operationsBusinessDate(e.at);
+      if (!inPeriod(date, from, to)) continue;
+      const d = { ...r.data, ...e.snapshot };
+      const stored =
+        r.kind === "stage"
+          ? sum(
+              state.movements.filter(
+                (m) =>
+                  m.type === "in" &&
+                  movementCreatingEvent(state, m)?.id === e.id,
+              ),
+              (m) => nonnegative(m.pairs),
+            )
+          : 0;
+      stageRows.push(
+        row(
+          e.id,
+          {
+            المرجع: r.reference,
+            "التاريخ الفعلي": date!,
+            ...orderValues(r, d),
+            المرحلة: STAGE_NAMES.storage,
+            المنتج: text(d.name),
+            الباركود: text(d.barcode),
+            الإجراء:
+              e.action === "label.create"
+                ? "إنشاء ملصق"
+                : e.action === "label.print"
+                  ? "طباعة ملصق"
+                  : r.kind === "label"
+                    ? "تركيب ملصق ودخول المستودع"
+                    : "دخول المستودع",
+            "المخزن (زوج)": stored,
+            "رقم الملصق":
+              r.kind === "label"
+                ? text(d.labelBarcode ?? d.labelId ?? r.reference)
+                : null,
+            "حجم العبوة (زوج)":
+              r.kind === "label" ? nonnegative(d.packPairs) : null,
+            "السعر شامل الضريبة": r.kind === "label" ? number(d.price) : null,
+            النخب:
+              r.kind === "label"
+                ? d.grade === "second"
+                  ? "ثانٍ"
+                  : "أول"
+                : null,
+            "المتبقي عند الحدث (زوج)":
+              r.kind === "stage"
+                ? nonnegative(d.remainingFirstPairs) +
+                  nonnegative(d.remainingSecondPairs)
+                : null,
+            المسؤول: e.actorName,
+            التوقيع: e.signature ? "موثق" : "غير مسجل",
+          },
+          [source(r, date!, e)],
+        ),
+      );
+    }
+  }
   section(
     "stages",
-    "مراحل التصنيع والاستلام والتسليم",
+    "مراحل التصنيع والاستلام والتسليم والتخزين والملصقات",
     [
       "المرجع",
       "التاريخ الفعلي",
+      ...orderColumns,
       "المرحلة",
       "المنتج",
       "الباركود",
@@ -1103,6 +1242,11 @@ export function buildOperationsReport(
       "التالف (زوج)",
       "المحول لثانٍ (زوج)",
       "المتبقي عند الحدث (زوج)",
+      "المخزن (زوج)",
+      "رقم الملصق",
+      "حجم العبوة (زوج)",
+      "السعر شامل الضريبة",
+      "النخب",
       "المسؤول",
       "التوقيع",
     ],
@@ -1181,6 +1325,7 @@ export function buildOperationsReport(
       correctionOut: number;
       closing: number;
       sources: ReportSource[];
+      orders: Map<string, ProductionOrderIdentity>;
     }
   >();
   let openingStockPairs = 0,
@@ -1216,6 +1361,7 @@ export function buildOperationsReport(
       correctionOut: 0,
       closing: 0,
       sources: [],
+      orders: new Map<string, ProductionOrderIdentity>(),
     };
     g.closing += signed;
     closingStockPairs += signed;
@@ -1239,24 +1385,48 @@ export function buildOperationsReport(
       stockInPairs += quantity;
     }
     const r = byId.get(m.recordId);
-    g.sources.push(
-      r
-        ? source(r, date, movementCreatingEvent(state, m), m)
-        : {
-            recordId: m.recordId,
-            reference: m.recordId,
-            kind: "movement",
-            date,
-            movementId: m.id,
-            actorId: m.actorId,
-          },
-    );
+    const batch = byId.get(m.batchId ?? "");
+    const identity =
+      (r ? productionOrderIdentity(state.records, r) : null) ??
+      (batch ? productionOrderIdentity(state.records, batch) : null) ??
+      (m.orderId &&
+      typeof m.orderNumber === "string" &&
+      typeof m.orderDate === "string"
+        ? {
+            orderId: m.orderId,
+            orderNumber: m.orderNumber,
+            orderDate: m.orderDate,
+            orderKind: m.orderKind ?? "product",
+          }
+        : null);
+    if (identity) g.orders.set(identity.orderId, identity);
+    const movementSource: ReportSource = r
+      ? source(r, date, movementCreatingEvent(state, m), m)
+      : {
+          recordId: m.recordId,
+          reference: m.recordId,
+          kind: "movement",
+          date,
+          movementId: m.id,
+          actorId: m.actorId,
+        };
+    g.sources.push({ ...movementSource, ...identity });
     stockGroups.set(key, g);
   }
   const stockRows = [...stockGroups].map(([id, g]) =>
     row(
       id,
       {
+        "رقم الطلب":
+          [...g.orders.values()].map((o) => o.orderNumber).join("، ") || null,
+        "تاريخ الطلب":
+          [...g.orders.values()]
+            .map((o) => operationsBusinessDate(o.orderDate) ?? "غير مسجل")
+            .join("، ") || null,
+        "نوع الطلب":
+          [...g.orders.values()]
+            .map((o) => (o.orderKind === "sample" ? "عينة" : "منتج"))
+            .join("، ") || null,
         المنتج: g.name,
         المقاس: g.size,
         اللون: g.color,
@@ -1277,6 +1447,7 @@ export function buildOperationsReport(
     "stock",
     "المخزون وحركات الفترة",
     [
+      ...orderColumns,
       "المنتج",
       "المقاس",
       "اللون",
@@ -1776,7 +1947,7 @@ const escapeHtml = (value: unknown) =>
 const display = (value: unknown) =>
   value == null ? "غير محسوب / غير مسجل" : text(value);
 const printableSource = (s: ReportSource) =>
-  `${s.reference} | ${s.date}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${s.signature ? " | توقيع موثق" : ""}`;
+  `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${s.signature ? " | توقيع موثق" : ""}`;
 /** Text-based print document; includes every row, period, filters, totals and trace references. */
 export function renderOperationsReportHtml(
   report: OperationsReport,

@@ -220,14 +220,6 @@ function YarnCard(props: PanelProps & { record: OpRecord }) {
     <Card title={`عهدة الخيوط ${record.reference}`}>
       <Header record={record} snapshot={snapshot} />
       {action.notices}
-      {record.data.productionOrderId ? (
-        <Text style={styles.muted}>
-          أمر الإنتاج:{" "}
-          {snapshot.records.find(
-            (item) => item.id === record.data.productionOrderId,
-          )?.reference ?? record.data.productionOrderId}
-        </Text>
-      ) : null}
       {editing ? (
         <YarnForm
           key={`${record.id}:${record.version}`}

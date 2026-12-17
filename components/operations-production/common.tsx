@@ -6,7 +6,12 @@ import type {
   OpRecord,
   OpSnapshot,
 } from "../../shared/operations-model";
-import { riyadhTime } from "../../shared/operations-model";
+import {
+  orderKindLabel,
+  riyadhTime,
+  STAGE_NAMES,
+} from "../../shared/operations-model";
+import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import { Button, Notice, Row, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
 
@@ -253,6 +258,7 @@ export function Header({
   const responsible = snapshot.staff.find(
     (person) => person.id === (record.assigneeId ?? record.ownerId),
   );
+  const identity = productionOrderIdentity(snapshot.records, record);
   const states: Record<string, string> = {
     draft: "مسودة",
     sent: "مرسل",
@@ -262,7 +268,7 @@ export function Header({
     running: "قيد الإنتاج",
     started: "بدأ التشغيل",
     finished: "منتهي",
-    completed: "مكتمل",
+    completed: record.kind === "production_order" ? "منتهي" : "مكتمل",
     transferred: "محول للمخزون",
     delivered: "مسلم",
     pending: "بانتظار الاستلام",
@@ -272,6 +278,16 @@ export function Header({
       <Text style={styles.title}>
         {record.reference} · {String(record.data.name ?? "")}
       </Text>
+      {identity ? (
+        <>
+          <Text style={styles.text} selectable>
+            رقم الطلب: {identity.orderNumber}
+          </Text>
+          <Text style={styles.muted}>
+            تاريخ الطلب: {time(identity.orderDate)}
+          </Text>
+        </>
+      ) : null}
       <Text style={styles.muted}>
         الحالة: {states[record.status] ?? record.status} · المسؤول:{" "}
         {responsible?.name ??
@@ -292,10 +308,25 @@ export function RecordPrint({
   disabled?: boolean;
 }) {
   const action = useAction(async () => undefined, disabled);
+  const identity = productionOrderIdentity(snapshot.records, record);
+  const tracking = identity
+    ? {
+        "رقم الطلب": identity.orderNumber,
+        "تاريخ الطلب": time(identity.orderDate),
+        "نوع الطلب": orderKindLabel(identity.orderKind),
+      }
+    : {};
   const detail = [
     {
+      ...record.data,
+      ...tracking,
       المرجع: record.reference,
-      الحالة: record.status,
+      الحالة:
+        record.status === "completed"
+          ? record.kind === "production_order"
+            ? "منتهي"
+            : "مكتمل"
+          : record.status,
       المسؤول:
         snapshot.staff.find(
           (person) => person.id === (record.assigneeId ?? record.ownerId),
@@ -303,12 +334,16 @@ export function RecordPrint({
       الإصدار: record.version,
       الإنشاء: time(record.createdAt),
       التحديث: time(record.updatedAt),
-      ...record.data,
+      ...(record.kind === "stage"
+        ? { المرحلة: STAGE_NAMES[record.data.stage] ?? record.data.stage }
+        : {}),
     },
   ];
   const history = snapshot.events
     .filter((event) => event.recordId === record.id)
     .map((event) => ({
+      ...tracking,
+      المرجع: record.reference,
       الإجراء: event.action,
       الوقت: time(event.at),
       الموظف: event.actorName,

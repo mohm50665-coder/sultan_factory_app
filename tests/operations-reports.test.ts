@@ -161,6 +161,8 @@ function correctionFixture(
     },
   );
   state.records.push(original);
+  // Ledger fixtures reference a real batch; no fabricated finish time or production quantity.
+  state.records.push(record("batch", "b29", identity, { status: "sent" }));
   state.movements.push(
     movement("opening", "2026-12-01T08:00:00Z", 20, "in", "opening-stock"),
   );
@@ -958,6 +960,540 @@ describe("تقرير العمليات — أرقام فعلية بلا اتصا�
     expect(printed).toContain("صباحية");
     expect(printed).not.toContain("ماكينة ٢");
     expect(printed).toContain("مرجع-b29");
+  });
+});
+
+describe("تقارير هوية طلب الإنتاج — عرض مستقل عن تاريخ الإجراء", () => {
+  const copiedIdentity = {
+    orderId: "private-order",
+    orderNumber: "طلب-٢٠٢٦-١٢٣",
+    orderDate: "2026-11-30T21:00:00Z",
+    orderKind: "sample",
+  };
+
+  it("يعرض المرجع والإنشاء الأصليين وحالة منتهي للأمر فقط ولا يستبدلهما ببيانات النسخ أو التحديث", () => {
+    const state = machines();
+    const order = record(
+      "production_order",
+      "private-order",
+      {
+        ...copiedIdentity,
+        orderNumber: "رقم مزور",
+        orderDate: `${day}T10:00:00Z`,
+        pairs: 29,
+        name: "رياضي",
+        storedPairs: 29,
+        remainingPairs: 0,
+        completedAt: `${day}T09:00:00Z`,
+        completedBy: 8,
+      },
+      {
+        reference: copiedIdentity.orderNumber,
+        createdAt: copiedIdentity.orderDate,
+        status: "completed",
+      },
+    );
+    state.records.push(
+      order,
+      record(
+        "sales_order",
+        "sale-completed",
+        {},
+        {
+          status: "completed",
+          createdAt: `${day}T08:00:00Z`,
+        },
+      ),
+    );
+    state.records.at(4)!.data = {
+      ...state.records.at(4)!.data,
+      ...copiedIdentity,
+      orderNumber: "نسخة غير أصلية",
+      orderDate: `${day}T09:00:00Z`,
+    };
+    state.events.push(
+      event(
+        order,
+        "order-resend",
+        "order.send",
+        `${day}T08:00:00Z`,
+        order.data,
+      ),
+    );
+    const report = buildOperationsReport(state, day, day);
+    const orderRow = report.sections.find((s) => s.id === "orders")!.rows[0];
+    expect(orderRow.values).toMatchObject({
+      "رقم الطلب": copiedIdentity.orderNumber,
+      "تاريخ الطلب": "2026-12-01",
+      التاريخ: day,
+      الحالة: "منتهي",
+      "المخزن (زوج)": 29,
+      "المتبقي للتخزين (زوج)": 0,
+      "تاريخ الإكمال": day,
+      "وقت الإكمال": `${day}T09:00:00Z`,
+      "مسؤول الإكمال": 8,
+    });
+    expect(
+      report.sections.find((s) => s.id === "production")!.rows[0].values,
+    ).toMatchObject({
+      "رقم الطلب": copiedIdentity.orderNumber,
+      "تاريخ الطلب": "2026-12-01",
+      "أمر الإنتاج": copiedIdentity.orderNumber,
+      "تاريخ الإنهاء": day,
+    });
+    expect(
+      report.sections.find((s) => s.id === "commercial")!.rows[0].values.الحالة,
+    ).toBe("completed");
+    expect(renderOperationsReportHtml(report, "orders")).toContain("منتهي");
+    expect(renderOperationsReportHtml(report, "orders")).not.toContain(
+      "رقم مزور",
+    );
+  });
+
+  it("التخزين الجزئي لا يظهر الأمر منتهيًا وغياب حقول الإكمال لا يولد قيمًا وهمية", () => {
+    const state = EMPTY_OP_STATE();
+    const partial = record(
+      "production_order",
+      "partial-order",
+      {
+        pairs: 12,
+        storedPairs: 6,
+        remainingPairs: 6,
+      },
+      { status: "sent", createdAt: `${day}T08:00:00Z` },
+    );
+    const legacy = record(
+      "production_order",
+      "legacy-order",
+      { pairs: 12 },
+      {
+        status: "sent",
+        createdAt: `${day}T08:00:00Z`,
+      },
+    );
+    state.records.push(partial, legacy);
+    const rows = buildOperationsReport(state, day, day).sections.find(
+      (s) => s.id === "orders",
+    )!.rows;
+    expect(rows[0].values).toMatchObject({
+      الحالة: "sent",
+      "المخزن (زوج)": 6,
+      "المتبقي للتخزين (زوج)": 6,
+      "وقت الإكمال": null,
+    });
+    expect(rows[1].values).toMatchObject({
+      "المخزن (زوج)": null,
+      "المتبقي للتخزين (زوج)": null,
+      "وقت الإكمال": null,
+      "مسؤول الإكمال": null,
+    });
+  });
+
+  it("طلب شراء النواقص يعرض الهوية المنسوخة بتاريخ إنشائه دون قراءة أمره الخاص", () => {
+    const state = EMPTY_OP_STATE();
+    state.records.push(
+      record(
+        "purchase_request",
+        "purchase",
+        {
+          ...copiedIdentity,
+          lines: [
+            { name: "قطن", number: "1", color: "أبيض", missingGrams: 10 },
+          ],
+        },
+        { createdAt: `${day}T08:00:00Z` },
+      ),
+    );
+    const report = buildOperationsReport(state, day, day);
+    expect(
+      report.sections.find((s) => s.id === "yarn")!.rows[0].values,
+    ).toMatchObject({
+      "رقم الطلب": copiedIdentity.orderNumber,
+      "تاريخ الطلب": "2026-12-01",
+      التاريخ: day,
+      "المطلوب (جم)": 10,
+    });
+  });
+
+  it.each(["daily", "weekly", "monthly", "custom"] as const)(
+    "فترة %s تختار الإجراء لا تاريخ الطلب حتى لو أنشئ خارج الفترة",
+    (period) => {
+      const range = operationsPeriod(period, new Date(`${day}T08:00:00Z`), {
+        from: "2026-12-10",
+        to: "2026-12-12",
+      });
+      const state = machines();
+      const batch = state.records.at(-1)!;
+      batch.data = {
+        ...batch.data,
+        ...copiedIdentity,
+        endedAt: `${range.from}T08:00:00Z`,
+      };
+      state.records.push(
+        record("batch", "outside-action", {
+          ...batch.data,
+          orderDate: `${range.from}T08:00:00Z`,
+          endedAt: "2026-11-30T08:00:00Z",
+          firstPairs: 100,
+        }),
+      );
+      const report = buildOperationsReport(state, range.from, range.to);
+      expect(report.metrics.productionPairs).toBe(29);
+      expect(
+        report.sections.find((s) => s.id === "production")!.rows,
+      ).toHaveLength(1);
+      expect(
+        report.sections.find((s) => s.id === "production")!.rows[0].values[
+          "تاريخ الطلب"
+        ],
+      ).toBe("2026-12-01");
+      const html = renderOperationsReportHtml(report, "production");
+      expect(html).toContain(copiedIdentity.orderNumber);
+      expect(html).toContain("2026-12-01");
+      expect(html).not.toContain("مرجع-outside-action");
+    },
+  );
+
+  it.each(["batch", "stage", "label", "yarn_request"] as const)(
+    "يعرض هوية %s المنسوخة مع parent محجوب دون تسريب تفاصيله أو توقيعه",
+    (kind) => {
+      const state = EMPTY_OP_STATE();
+      const hiddenOrder = record(
+        "production_order",
+        copiedIdentity.orderId,
+        {
+          name: "اسم خاص غير مخول",
+          instructions: "تعليمات خاصة غير مخولة",
+        },
+        { status: "draft", ownerId: 9 },
+      );
+      const hiddenBatch = record(
+        "batch",
+        "private-batch",
+        { orderId: hiddenOrder.id, secret: "دفعة خاصة" },
+        { ownerId: 9 },
+      );
+      const child = record(
+        kind,
+        "authorized-child",
+        {
+          ...copiedIdentity,
+          productionOrderId: hiddenOrder.id,
+          batchId: hiddenBatch.id,
+          stageId: "private-storage",
+          stage: "storage",
+          name: "منتج مخول",
+          firstPairs: 6,
+          endedAt: `${day}T08:00:00Z`,
+          packPairs: 6,
+          price: 12,
+          lines: [
+            {
+              name: "قطن",
+              number: "1",
+              color: "أبيض",
+              grams: 20,
+              issuedGrams: 10,
+            },
+          ],
+        },
+        { ownerId: 4 },
+      );
+      const action =
+        kind === "batch"
+          ? "batch.finish"
+          : kind === "stage"
+            ? "stage.receive"
+            : kind === "label"
+              ? "label.print"
+              : "yarn.issue";
+      state.records.push(hiddenOrder, hiddenBatch, child);
+      state.events.push(
+        event(
+          hiddenOrder,
+          "private-order-event",
+          "order.save",
+          `${day}T08:00:00Z`,
+          hiddenOrder.data,
+          9,
+        ),
+        event(
+          child,
+          "authorized-event",
+          action,
+          `${day}T08:00:00Z`,
+          child.data,
+          4,
+        ),
+      );
+      const authorized = visibleState(state, {
+        id: 4,
+        name: "عامل مخول",
+        role: "user",
+        department: "rosso",
+        isActive: 1,
+        allowedSections: ["production", "orders", "stages"],
+      });
+      expect(authorized.records.map((r) => r.id)).toEqual([child.id]);
+      const report = buildOperationsReport(authorized, day, day);
+      const sectionId =
+        kind === "batch"
+          ? "production"
+          : kind === "yarn_request"
+            ? "yarn"
+            : "stages";
+      const section = report.sections.find((s) => s.id === sectionId)!;
+      expect(section.rows[0].values).toMatchObject({
+        "رقم الطلب": copiedIdentity.orderNumber,
+        "تاريخ الطلب": "2026-12-01",
+        "نوع الطلب": "عينة",
+      });
+      const html = renderOperationsReportHtml(report);
+      expect(html).toContain(copiedIdentity.orderNumber);
+      expect(html).not.toContain(hiddenOrder.data.name);
+      expect(html).not.toContain(hiddenOrder.data.instructions);
+      expect(html).not.toContain("private-order-event");
+      expect(html).not.toContain("private-batch");
+    },
+  );
+
+  it("الحركة ذات المصدر المحجوب لا تستعيد الهوية التي حجبها الخادم أو المستند الخاص", () => {
+    const state = EMPTY_OP_STATE();
+    const hidden = record("stage", "private-storage", {
+      stage: "storage",
+      secret: "سر التخزين",
+    });
+    state.records.push(hidden);
+    state.events.push(
+      event(hidden, "hidden-transfer", "stock.transfer", `${day}T08:00:00Z`),
+    );
+    state.movements.push({
+      ...movement("copied-movement", `${day}T08:00:00Z`, 6, "in", hidden.id),
+      ...copiedIdentity,
+    });
+    const authorized = visibleState(state, {
+      id: 4,
+      name: "مندوب",
+      role: "user",
+      department: "sales",
+      isActive: 1,
+    });
+    expect(authorized.records).toEqual([]);
+    const report = buildOperationsReport(authorized, day, day);
+    expect(report.metrics.stockInPairs).toBe(6);
+    expect(
+      report.sections.find((s) => s.id === "stock")!.rows[0].values,
+    ).toMatchObject({
+      "رقم الطلب": null,
+      "تاريخ الطلب": null,
+      "نوع الطلب": null,
+    });
+    expect(
+      report.metricCards.find((m) => m.id === "closingStockPairs")!.sources[0],
+    ).toMatchObject({
+      recordId: "",
+      actorId: 0,
+      movementId: "copied-movement",
+    });
+    const html = renderOperationsReportHtml(report, "stock");
+    expect(html).not.toContain(copiedIdentity.orderNumber);
+    expect(html).not.toContain("hidden-transfer");
+    expect(html).not.toContain(hidden.id);
+    expect(html).not.toContain(hidden.data.secret);
+  });
+
+  it("حركة مخولة ذات هوية منسوخة تعرض رقم الطلب وتاريخه مع parent غير مخول", () => {
+    const state = EMPTY_OP_STATE();
+    const parent = record(
+      "production_order",
+      copiedIdentity.orderId,
+      { secret: "طلب خاص غير مخول" },
+      { status: "draft", ownerId: 9 },
+    );
+    const storage = record(
+      "stage",
+      "authorized-storage",
+      { stage: "storage" },
+      { ownerId: 4 },
+    );
+    state.records.push(parent, storage);
+    state.movements.push({
+      ...movement(
+        "authorized-movement",
+        `${day}T08:00:00Z`,
+        6,
+        "in",
+        storage.id,
+      ),
+      ...copiedIdentity,
+    });
+    const authorized = visibleState(state, {
+      id: 4,
+      name: "عامل مستودع",
+      role: "user",
+      department: "storage",
+      isActive: 1,
+    });
+    expect(authorized.records.map((r) => r.id)).toEqual([storage.id]);
+    const report = buildOperationsReport(authorized, day, day);
+    expect(
+      report.sections.find((s) => s.id === "stock")!.rows[0].values,
+    ).toMatchObject({
+      "رقم الطلب": copiedIdentity.orderNumber,
+      "تاريخ الطلب": "2026-12-01",
+      "نوع الطلب": "عينة",
+    });
+    expect(
+      report.metricCards.find((m) => m.id === "closingStockPairs")!.sources[0],
+    ).toMatchObject({
+      ...copiedIdentity,
+      recordId: storage.id,
+      movementId: "authorized-movement",
+      date: day,
+    });
+    expect(report.metrics.stockInPairs).toBe(6);
+    const html = renderOperationsReportHtml(report, "stock");
+    expect(html).toContain(copiedIdentity.orderNumber);
+    expect(html).not.toContain(parent.data.secret);
+  });
+
+  it("يحفظ تجميع المخزون مع هويتين ويربط كل حركة بطلبها دون مضاعفة الرصيد", () => {
+    const state = EMPTY_OP_STATE();
+    state.movements.push(
+      {
+        ...movement("first-order-in", `${day}T08:00:00Z`, 6, "in", ""),
+        ...copiedIdentity,
+      },
+      {
+        ...movement("second-order-in", `${day}T09:00:00Z`, 3, "in", ""),
+        ...copiedIdentity,
+        orderId: "other",
+        orderNumber: "طلب آخر",
+        orderDate: "2026-12-02T08:00:00Z",
+        orderKind: "product",
+      },
+    );
+    const report = buildOperationsReport(state, day, day);
+    const rows = report.sections.find((s) => s.id === "stock")!.rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].values).toMatchObject({
+      "رقم الطلب": `${copiedIdentity.orderNumber}، طلب آخر`,
+      "تاريخ الطلب": "2026-12-01، 2026-12-02",
+      "ختامي (زوج)": 9,
+    });
+    expect(rows[0].sources.map((s) => [s.movementId, s.orderNumber])).toEqual([
+      ["first-order-in", copiedIdentity.orderNumber],
+      ["second-order-in", "طلب آخر"],
+    ]);
+    expect(report.metrics.closingStockPairs).toBe(9);
+  });
+
+  it("غياب الهوية الأصلية أو المنسوخة لا يختلق رقم طلب أو تاريخًا من updatedAt", () => {
+    const state = machines();
+    state.records.at(-1)!.data.orderId = "missing-order";
+    const report = buildOperationsReport(state, day, day);
+    const values = report.sections.find((s) => s.id === "production")!.rows[0]
+      .values;
+    expect(values["رقم الطلب"]).toBeNull();
+    expect(values["تاريخ الطلب"]).toBeNull();
+    expect(values["أمر الإنتاج"]).toBeNull();
+    expect(report.metrics.productionPairs).toBe(29);
+    state.records.at(-1)!.data = {
+      ...state.records.at(-1)!.data,
+      ...copiedIdentity,
+      orderDate: "not-a-date",
+    };
+    expect(
+      buildOperationsReport(state, day, day).sections.find(
+        (s) => s.id === "production",
+      )!.rows[0].values["تاريخ الطلب"],
+    ).toBeNull();
+  });
+
+  it("التخزين وطباعة الملصق يعرضان هوية الطلب دون اعتبار إعادة الطباعة دخولًا أو إنتاجًا إضافيًا", () => {
+    const state = EMPTY_OP_STATE();
+    const storage = record("stage", "storage", {
+      ...copiedIdentity,
+      stage: "storage",
+      remainingFirstPairs: 0,
+    });
+    const label = record("label", "label", {
+      ...copiedIdentity,
+      stageId: storage.id,
+      packPairs: 6,
+      labelBarcode: "LABEL-6",
+      price: 10,
+      grade: "first",
+    });
+    state.records.push(storage, label);
+    const transfer = event(
+      storage,
+      "transfer",
+      "stock.transfer",
+      `${day}T08:00:00Z`,
+      storage.data,
+    );
+    const m = {
+      ...movement("warehouse-in", transfer.at, 6, "in", storage.id),
+      ...copiedIdentity,
+      key: `${transfer.key}#movement-1`,
+    };
+    state.movements.push(m);
+    state.events.push(
+      transfer,
+      event(
+        label,
+        "label-create",
+        "label.create",
+        `${day}T07:00:00Z`,
+        label.data,
+      ),
+      event(
+        label,
+        "label-print",
+        "label.print",
+        `${day}T09:00:00Z`,
+        label.data,
+      ),
+      event(
+        label,
+        "label-reprint",
+        "label.print",
+        `${day}T10:00:00Z`,
+        label.data,
+      ),
+      event(
+        label,
+        "outside-label-print",
+        "label.print",
+        "2026-12-16T08:00:00Z",
+        label.data,
+      ),
+    );
+    const report = buildOperationsReport(state, day, day);
+    const rows = report.sections.find((s) => s.id === "stages")!.rows;
+    expect(rows).toHaveLength(4);
+    expect(
+      rows.every((r) => r.values["رقم الطلب"] === copiedIdentity.orderNumber),
+    ).toBe(true);
+    expect(rows.find((r) => r.id === transfer.id)!.values["المخزن (زوج)"]).toBe(
+      6,
+    );
+    expect(
+      rows
+        .filter((r) => r.values.الإجراء === "طباعة ملصق")
+        .every((r) => r.values["المخزن (زوج)"] === 0),
+    ).toBe(true);
+    expect(report.metrics).toMatchObject({
+      stockInPairs: 6,
+      productionPairs: 0,
+      stageReceivedPairs: 0,
+      stageDeliveredPairs: 0,
+    });
+    const html = renderOperationsReportHtml(report, "stages");
+    expect(html).toContain("LABEL-6");
+    expect(html).toContain("دخول المستودع");
+    expect(html).not.toContain("outside-label-print");
   });
 });
 
