@@ -16,7 +16,8 @@ const production: OpActor = { id: 2, name: "مدير إنتاج مستقل", rol
 const now = new Date("2026-12-17T13:00:00.000Z");
 const command = (overrides = {}): OpCommand => ({ key: "submit-order-test", action: "order.submit", data: {
   name: "عينة جورب", size: "M", color: "أبيض", pairs: 36, type: "رياضي", source: "warehouse",
-  orderKind: "sample", instructions: "اختبار العينة وفق المقاس واللون المحددين", dueAt: "2026-12-22", durationHours: 48, signature, attachments: [], planId: null, ...overrides,
+  customer: { name: "عميل اختبار", phone: "0500000000" },
+  orderKind: "sample", instructions: "اختبار العينة وفق المقاس واللون المحددين", dueAt: "2026-12-22T11:30:00.000Z", signature, attachments: [{ key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" }], planId: null, ...overrides,
 } });
 
 describe("production order save and handoff", () => {
@@ -68,6 +69,9 @@ describe.skipIf(!isolated)("order handoff on private isolated MySQL", () => {
     await pool.query("INSERT INTO users(id,openId,name,username,email,password,role,department,isActive) VALUES (1,'handoff-admin','أدمن مستقل','handoff-admin','admin@example.invalid','TEST_ONLY','admin',NULL,1),(2,'handoff-director','مدير إنتاج مستقل','handoff-director','director@example.invalid','TEST_ONLY','manager','production',1),(3,'handoff-store','مستودع مستقل','handoff-store','store@example.invalid','TEST_ONLY','user','warehouse',1),(4,'handoff-sales','مندوب مستقل','handoff-sales','sales@example.invalid','TEST_ONLY','user','sales',1),(5,'handoff-disabled','مدير معطل','handoff-disabled','disabled@example.invalid','TEST_ONLY','manager','production',0)");
     db = drizzle(pool) as unknown as OperationsDatabase;
     await ensureOperationsSchema(db);
+    await pool.query("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))");
+    const file = command().data.attachments[0];
+    await pool.query("INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (?,?,?,?,0)", [file.key, admin.id, file.name, file.mime]);
   }, 60000);
   beforeEach(async () => {
     for (const table of ["op_documents", "op_events", "op_movements"]) await pool.query(`DELETE FROM ${table}`);

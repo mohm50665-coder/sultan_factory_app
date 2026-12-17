@@ -9,6 +9,12 @@ import {
 } from "../../shared/operations-model";
 import type { OpRecord } from "../../shared/operations-model";
 import {
+  orderReceiptAt,
+  orderReceiptParts,
+} from "../../shared/operations-order-input";
+import { DateField } from "../date-field";
+import { TimeField } from "../time-field";
+import {
   Attachments,
   Button,
   Card,
@@ -22,21 +28,18 @@ import {
 } from "../operations-ui";
 import {
   directorStaff,
-  dueDate,
   Header,
-  inputDate,
   integer,
   PanelProps,
   RecordPrint,
   requireSignature,
   requireText,
   styles,
-  time,
   useAction,
   workerOptions,
 } from "./common";
 import { YarnPanel } from "./yarn";
-import { OrderWarehouseProgress } from "./order-details";
+import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
 
 const customerFields = [
   ["name", "اسم العميل"],
@@ -55,8 +58,8 @@ const blank = () => ({
   type: PRODUCT_TYPES[0],
   source: "warehouse",
   customer: Object.fromEntries(customerFields.map(([field]) => [field, ""])),
-  dueAt: "",
-  durationHours: "",
+  receiptDate: "",
+  receiptTime: "",
   signature: "",
   attachments: [] as any[],
   assigneeId: "",
@@ -76,20 +79,22 @@ function OrderForm({
   close?: () => void;
   onSaved?: (record: OpRecord) => void;
 }) {
-  const [form, setForm] = useState(() =>
-    record
-      ? {
-          ...blank(),
-          ...record.data,
-          customer: { ...blank().customer, ...record.data.customer },
-          dueAt: inputDate(record.data.dueAt),
-          durationHours: String(record.data.durationHours ?? ""),
-          assigneeId: String(record.assigneeId ?? ""),
-          planId: String(record.data.planId ?? ""),
-          signature: "",
-        }
-      : blank(),
-  );
+  const [form, setForm] = useState(() => {
+    if (!record) return blank();
+    // Legacy duration is not a receipt time and must never return in a new payload.
+    const { durationHours: _duration, dueAt, ...data } = record.data;
+    const receipt = orderReceiptParts(dueAt);
+    return {
+      ...blank(),
+      ...data,
+      customer: { ...blank().customer, ...record.data.customer },
+      receiptDate: receipt.date,
+      receiptTime: receipt.time,
+      assigneeId: String(record.assigneeId ?? ""),
+      planId: String(record.data.planId ?? ""),
+      signature: "",
+    };
+  });
   const editBase = useRef(record);
   const { user } = useAuth();
   const goals = snapshot.records.filter((goal) => {
@@ -130,21 +135,9 @@ function OrderForm({
     requireText(form.color, "اللون");
     if (!integer(form.pairs) || form.pairs <= 0)
       throw new Error("عدد الأزواج يجب أن يكون عددًا صحيحًا موجبًا");
-    if (
-      !Number.isFinite(Number(form.durationHours)) ||
-      Number(form.durationHours) <= 0
-    )
-      throw new Error("مدة التنفيذ بالساعات مطلوبة وأكبر من صفر");
-    if (form.source === "custom" || form.type === "تصنيع خاص")
-      requireText(form.customer.name, "اسم صاحب الطلب الخاص");
-    requireSignature(form.signature);
-    const hasCustomer = Object.values(form.customer).some((value) =>
-      String(value ?? "").trim(),
-    );
-    if (hasCustomer || form.source !== "warehouse") {
-      requireText(form.customer.name, "اسم العميل");
-      requireText(form.customer.phone, "جوال العميل");
-    }
+    const dueAt = orderReceiptAt(form.receiptDate, form.receiptTime);
+    requireText(form.customer.name, "اسم العميل");
+    requireText(form.customer.phone, "جوال العميل");
     if (form.source === "custom") {
       customerFields
         .filter(([field]) => !["name", "phone"].includes(field))
@@ -152,17 +145,22 @@ function OrderForm({
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.customer.email))
         throw new Error("أدخل بريدًا إلكترونيًا صالحًا للعميل");
     }
+    if (!Array.isArray(form.attachments) || !form.attachments.length)
+      throw new Error(
+        "التصميم أو صورة المنتج إلزامي؛ أرفق صورة من الجهاز أو الكاميرا أو ملف PDF قبل الحفظ",
+      );
+    requireSignature(form.signature);
     if (form.planId && !goals.some((goal) => goal.id === form.planId))
       throw new Error(
         "الهدف المختار غير متاح أو لا يطابق المنتج والنوع والمسؤول؛ اختر هدفًا مطابقًا أو ألغ الربط",
       );
+    const { receiptDate: _date, receiptTime: _time, ...payload } = form;
     return {
-      ...form,
+      ...payload,
       planId: form.planId || null,
-      customer: hasCustomer ? form.customer : undefined,
+      customer: form.customer,
       name: form.name.trim(),
-      dueAt: dueDate(form.dueAt),
-      durationHours: Number(form.durationHours),
+      dueAt,
       ...(form.assigneeId
         ? { assigneeId: Number(form.assigneeId) }
         : { assigneeId: undefined }),
@@ -236,25 +234,40 @@ function OrderForm({
       <Text style={styles.muted}>
         {pairsText(form.pairs)} · الأسعار والفواتير ليست جزءًا من أمر الإنتاج.
       </Text>
+      <Text style={styles.title}>موعد الاستلام المطلوب — بتوقيت الرياض</Text>
       <Row>
-        <Field
-          label="موعد التسليم — بتوقيت الرياض"
-          type="datetime-local"
-          value={form.dueAt}
-          onChange={(value) => update("dueAt", value)}
-        />
-        <Field
-          label="مدة التنفيذ بالساعات"
-          value={form.durationHours}
-          keyboardType="numeric"
-          onChange={(value) => update("durationHours", value)}
-        />
+        <View
+          style={{
+            flexGrow: 1,
+            flexBasis: 160,
+            minWidth: 130,
+            maxWidth: "100%",
+          }}
+        >
+          <DateField
+            label="تاريخ الاستلام المطلوب"
+            value={form.receiptDate}
+            onChange={(value) => update("receiptDate", value)}
+            defaultToToday={false}
+          />
+        </View>
+        <View
+          style={{
+            flexGrow: 1,
+            flexBasis: 160,
+            minWidth: 130,
+            maxWidth: "100%",
+          }}
+        >
+          <TimeField
+            label="وقت الاستلام المطلوب"
+            value={form.receiptTime}
+            onChange={(value) => update("receiptTime", value)}
+          />
+        </View>
       </Row>
       <Text style={styles.title}>
-        صاحب الطلب{" "}
-        {form.source === "custom" || form.type === "تصنيع خاص"
-          ? "الخاص"
-          : "(عند توفره)"}
+        بيانات العميل طالب الإنتاج — الاسم والجوال إلزاميان
       </Text>
       <Row>
         {customerFields.map(([field, label]) => (
@@ -319,6 +332,7 @@ function OrderForm({
         value={form.signature}
         onChange={(value) => update("signature", value)}
       />
+      <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
       <Attachments
         value={form.attachments}
         onChange={(value) => update("attachments", value)}
@@ -395,9 +409,8 @@ function OrderCard(
             {record.data.type}
           </Text>
           <Text style={styles.text}>
-            {pairsText(Number(record.data.pairs ?? 0))} · التسليم:{" "}
-            {time(record.data.dueAt)} · المدة:{" "}
-            {record.data.durationHours ?? "—"} ساعة
+            {pairsText(Number(record.data.pairs ?? 0))} · موعد الاستلام المطلوب:{" "}
+            {orderReceiptTime(record.data.dueAt)} · بتوقيت الرياض
           </Text>
           <OrderWarehouseProgress record={record} />
           {record.data.customer?.name ? (

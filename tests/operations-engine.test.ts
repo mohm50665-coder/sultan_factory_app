@@ -85,10 +85,11 @@ function orderData(type = "رياضي", count = 1000) {
     pairs: count,
     type,
     source: "warehouse",
-    dueAt: "2026-12-20",
+    customer: { name: "عميل اختبار", phone: "0500000000" },
+    dueAt: "2026-12-20T11:30:00.000Z",
     durationHours: 48,
     signature,
-    attachments: [],
+    attachments: [{ key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" }],
   };
 }
 function setupBatch(
@@ -372,7 +373,7 @@ describe("operations engine", () => {
     ).toBe(28);
     h.run(
       "sales.toProduction",
-      { index: 0, pairs: 13, dueAt: "2026-12-20", type: "رياضي" },
+      { index: 0, pairs: 13, dueAt: "2026-12-20T11:30:00.000Z", type: "رياضي", attachments: orderData().attachments },
       sale,
       salesman,
     );
@@ -384,7 +385,7 @@ describe("operations engine", () => {
     expect(() =>
       h.run(
         "sales.toProduction",
-        { index: 0, pairs: 1, dueAt: "2026-12-20", type: "رياضي" },
+        { index: 0, pairs: 1, dueAt: "2026-12-20T11:30:00.000Z", type: "رياضي", attachments: orderData().attachments },
         sale,
         salesman,
       ),
@@ -962,7 +963,7 @@ describe("operations engine", () => {
   it("enforces customer source requirements and current director read oversight", () => {
     const h = harness();
     expect(() =>
-      h.run("order.save", { ...orderData(), source: "representative" }),
+      h.run("order.save", { ...orderData(), source: "representative", customer: undefined }),
     ).toThrow();
     expect(() =>
       h.run("order.save", {
@@ -1174,7 +1175,7 @@ function shortagePath(h: ReturnType<typeof harness>) {
   h.run("sales.approve", { signature }, sale, marketing);
   h.run(
     "sales.toProduction",
-    { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20" },
+    { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: orderData().attachments },
     sale,
     salesman,
   );
@@ -1567,7 +1568,7 @@ describe("confirmed correction and identity acceptance", () => {
         mode: "replace",
         reason: "زيادة المستقبل",
         signature,
-        replacement: { pairs: 1100, dueAt: "2026-12-25" },
+        replacement: { pairs: 1100, dueAt: "2026-12-25T11:30:00.000Z" },
       },
       order,
     );

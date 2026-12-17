@@ -48,6 +48,8 @@ const admin = actors[0],
   store = actors[2],
   salesman = actors[3],
   marketing = actors[4];
+const orderAttachment = { key: "private/operations/2/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
+const salesAttachment = { key: "private/operations/4/sales-order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
 const isolated =
   process.env.MANUS_WEBDEV_TEST_ACTIVE === "1" &&
   Boolean(process.env.DATABASE_URL);
@@ -111,6 +113,9 @@ describe.skipIf(!isolated)(
         ),
       );
       await ensureOperationsSchema(db);
+      await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))"));
+      for (const [file, ownerId] of [[orderAttachment, production.id], [salesAttachment, salesman.id]] as const)
+        await db.execute(sql`INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (${file.key},${ownerId},${file.name},${file.mime},0)`);
     }, 60_000);
     afterAll(async () => {
       await pool?.end();
@@ -136,10 +141,11 @@ describe.skipIf(!isolated)(
               type,
               source: "warehouse",
               pairs: 1000,
-              dueAt: "2026-12-20",
+              customer: { name: "عميل اختبار", phone: "0500000000" },
+              dueAt: "2026-12-20T11:30:00.000Z",
               durationHours: 48,
               signature: sig,
-              attachments: [],
+              attachments: [orderAttachment],
             },
             undefined,
             production,
@@ -397,7 +403,7 @@ describe.skipIf(!isolated)(
       expect(dispatched.record!.data.invoicedAmount).toBe(120);
       await run(
         "sales.toProduction",
-        { index: 0, pairs: 13, type: "رياضي", dueAt: "2026-12-20" },
+        { index: 0, pairs: 13, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: [salesAttachment] },
         record,
         salesman,
       );
@@ -608,7 +614,7 @@ describe.skipIf(!isolated)(
       ).rejects.toThrow();
       await run(
         "sales.toProduction",
-        { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20" },
+        { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: [salesAttachment] },
         record,
         salesman,
       );
@@ -859,12 +865,7 @@ describe.skipIf(!isolated)(
     it("persists collection reversal with immutable originals and worker goal reads without planning writes", async () => {
       await db.execute(
         sql.raw(
-          "CREATE TABLE op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL)",
-        ),
-      );
-      await db.execute(
-        sql.raw(
-          "INSERT INTO op_files VALUES ('private/operations/4/persist-receipt.pdf',4)",
+          "INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES ('private/operations/4/persist-receipt.pdf',4,'إيصال اختبار.pdf','application/pdf',0)",
         ),
       );
       const collection = (
@@ -972,9 +973,11 @@ describe.skipIf(!isolated)(
             type: "رياضي",
             source: "warehouse",
             pairs: 50,
-            dueAt: "2026-12-20",
+            customer: { name: "عميل اختبار", phone: "0500000000" },
+            dueAt: "2026-12-20T11:30:00.000Z",
             durationHours: 48,
             signature: sig,
+            attachments: [orderAttachment],
           },
           undefined,
           production,

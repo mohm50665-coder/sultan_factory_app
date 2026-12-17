@@ -12,6 +12,7 @@ import {
   STAGE_NAMES,
 } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
+import { orderReceiptParts } from "../../shared/operations-order-input";
 import { Button, Notice, Row, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
 
@@ -316,9 +317,21 @@ export function RecordPrint({
         "نوع الطلب": orderKindLabel(identity.orderKind),
       }
     : {};
+  const printableData = { ...record.data };
+  if (record.kind === "production_order") {
+    delete printableData.durationHours;
+    delete printableData.dueAt;
+    const receipt = orderReceiptParts(record.data.dueAt);
+    printableData["موعد الاستلام المطلوب"] = receipt.date
+      ? `${receipt.date} ${receipt.time || "— لم يحدد الوقت"} — بتوقيت الرياض`
+      : "غير مسجل";
+    printableData["العميل طالب الإنتاج"] =
+      record.data.customer?.name ?? "غير مسجل";
+    printableData["جوال العميل"] = record.data.customer?.phone ?? "غير مسجل";
+  }
   const detail = [
     {
-      ...record.data,
+      ...printableData,
       ...tracking,
       المرجع: record.reference,
       الحالة:

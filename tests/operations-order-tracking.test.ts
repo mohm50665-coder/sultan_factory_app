@@ -38,6 +38,7 @@ const worker = (id: number, department: string): OpActor => ({
   isActive: 1,
 });
 const initialTime = new Date("2026-12-17T13:00:00.000Z");
+const orderAttachment = { key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
 function fixture(count = 36, orderKind = "product", type = "رياضي") {
   let state = EMPTY_OP_STATE(),
     index = 0;
@@ -75,10 +76,10 @@ function fixture(count = 36, orderKind = "product", type = "رياضي") {
     type,
     orderKind,
     source: "warehouse",
-    dueAt: "2026-12-22",
-    durationHours: 48,
+    customer: { name: "عميل اختبار", phone: "0500000000" },
+    dueAt: "2026-12-22T11:30:00.000Z",
     signature,
-    attachments: [],
+    attachments: [orderAttachment],
   });
   const machine = run("machine.save", { name: "RB1" }),
     shift = run("shift.save", { name: "صباحية" });
@@ -476,6 +477,8 @@ describe.skipIf(!isolated)(
         );
       db = drizzle(pool) as unknown as OperationsDatabase;
       await ensureOperationsSchema(db);
+      await pool.query("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))");
+      await pool.query("INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (?,?,?,?,0)", [orderAttachment.key, admin.id, orderAttachment.name, orderAttachment.mime]);
     }, 60000);
     beforeEach(async () => {
       for (const table of ["op_documents", "op_events", "op_movements"])
@@ -520,7 +523,7 @@ describe.skipIf(!isolated)(
           order = after.records.find((r) => r.id === orderId)!;
         expect(order).toMatchObject({
           status: "completed",
-          data: { storedPairs: 18, remainingPairs: 0 },
+          data: { storedPairs: 18, remainingPairs: 0, attachments: [orderAttachment] },
         });
         expect(order.data.completedAt).toBe(
           after.records.find((r) => r.id === stageId)?.data.transferredAt,

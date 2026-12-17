@@ -12,6 +12,7 @@ import {
   productionOrderIdentity,
   type ProductionOrderIdentity,
 } from "./operations-order-tracking";
+import { orderReceiptParts } from "./operations-order-input";
 
 export type ReportFilters = {
   machineId?: string;
@@ -134,6 +135,16 @@ const number = (value: unknown): number => {
 };
 const nonnegative = (value: unknown) => Math.max(0, number(value));
 const text = (value: unknown) => (value == null ? "" : String(value));
+function orderRequesterValues(data: OpData): ReportRow["values"] {
+  const { date, time } = orderReceiptParts(data.dueAt);
+  return {
+    "العميل طالب الإنتاج": text(data.customer?.name) || null,
+    "جوال العميل": text(data.customer?.phone) || null,
+    "موعد الاستلام المطلوب": date
+      ? `${date}${time ? ` ${time} — بتوقيت الرياض` : ""}`
+      : null,
+  };
+}
 /** Date-only values are business dates, timestamps are converted to Riyadh. Invalid dates never leak into a period. */
 export function operationsBusinessDate(value: unknown): string | null {
   if (typeof value !== "string" || !value) return null;
@@ -766,6 +777,7 @@ export function buildOperationsReport(
               المنتج: text(e.snapshot.name),
               المقاس: text(e.snapshot.size),
               اللون: text(e.snapshot.color),
+              ...orderRequesterValues(e.snapshot),
               "تعليمات التنفيذ": text(e.snapshot.instructions),
               "المطلوب (زوج)": nonnegative(e.snapshot.pairs),
               الإجراء: e.action,
@@ -803,6 +815,7 @@ export function buildOperationsReport(
             المنتج: text(r.data.name),
             المقاس: text(r.data.size),
             اللون: text(r.data.color),
+            ...orderRequesterValues(r.data),
             "تعليمات التنفيذ": text(r.data.instructions),
             "المطلوب (زوج)": nonnegative(r.data.pairs),
             الإجراء: r.status === "completed" ? "منتهي" : r.status,
@@ -826,6 +839,9 @@ export function buildOperationsReport(
       "المنتج",
       "المقاس",
       "اللون",
+      "العميل طالب الإنتاج",
+      "جوال العميل",
+      "موعد الاستلام المطلوب",
       "تعليمات التنفيذ",
       "المطلوب (زوج)",
       "المخزن (زوج)",

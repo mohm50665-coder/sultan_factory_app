@@ -2,6 +2,7 @@ import {
   productionOrderIdentity,
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
+import { validateOrderReceiptAt } from "./operations-order-input";
 import {
   OP_MODULES,
   PRODUCT_TYPES,
@@ -384,6 +385,15 @@ function customer(data: OpData) {
   );
   data.customer.name = text(data.customer.name, "العميل");
   data.customer.phone = text(data.customer.phone, "الهاتف", 50);
+}
+function requestedReceiptAt(value: unknown): string {
+  try {
+    return validateOrderReceiptAt(value);
+  } catch (error) {
+    return fail(
+      error instanceof Error ? error.message : "موعد الاستلام المطلوب غير صالح",
+    );
+  }
 }
 function grade(value: unknown): "first" | "second" {
   check(value === "first" || value === "second", "النخب غير صالح");
@@ -1083,18 +1093,13 @@ export function applyCommand(
       ["warehouse", "representative", "custom"].includes(data.source),
       "مصدر الطلب غير صالح",
     );
-    date(data.dueAt, "الموعد");
-    number(data.durationHours, "مدة التنفيذ");
+    data.dueAt = requestedReceiptAt(data.dueAt);
+    if (data.durationHours !== undefined)
+      number(data.durationHours, "مدة التنفيذ القديمة");
     validateOperationsSignature(data.signature);
-    attachments(data);
+    attachments(data, true);
     linkPlan(data);
-    if (
-      data.source !== "warehouse" ||
-      data.customer?.name ||
-      data.customer?.phone
-    )
-      customer(data);
-    else delete data.customer;
+    customer(data);
     if (data.source === "custom") {
       for (const field of [
         "commercialName",
@@ -1775,11 +1780,16 @@ export function applyCommand(
       count + already <= deficit,
       "طلب الإنتاج يتجاوز النقص الفعلي أو مكرر",
     );
-    date(d.dueAt, "الموعد");
+    const dueAt = requestedReceiptAt(d.dueAt);
     check(PRODUCT_TYPES.includes(d.type), "نوع المنتج غير صالح");
     const sourceSignature = validateOperationsSignature(
       d.signature ?? record!.data.signature,
     );
+    const design = {
+      attachments: d.attachments ?? record!.data.attachments ?? [],
+    };
+    attachments(design, true);
+    customer(record!.data);
     touch(record!);
     create(
       "production_order",
@@ -1791,10 +1801,9 @@ export function applyCommand(
         type: d.type,
         source: "representative",
         customer: record!.data.customer,
-        dueAt: d.dueAt,
-        durationHours: 48,
+        dueAt,
         signature: sourceSignature,
-        attachments: [],
+        attachments: design.attachments,
         salesOrderId: record!.id,
         salesLineIndex: index,
         targetIdentity: fields(line, [

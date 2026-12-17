@@ -18,6 +18,9 @@ async function main() {
     throw new Error("Refusing factory writes");
   const connection = await mysql.createConnection(uri),
     password = await hashPassword("Sultan-Test-Only-2026!");
+  const orderAttachment = { key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
+  // Metadata only in the isolated op_files table created by operations-test-seed; no storage upload or real file.
+  await connection.query("INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (?,?,?,?,0)", [orderAttachment.key, 1, orderAttachment.name, orderAttachment.mime]);
   await connection.query(
     "INSERT INTO users(id,openId,name,username,email,password,role,department,isActive) VALUES (2,'tracking-director','مدير اختبار التتبع','tracking-director','director@example.invalid',?,'manager','production',1)",
     [password],
@@ -72,10 +75,10 @@ async function main() {
     orderKind: "sample",
     type: "رياضي",
     source: "warehouse",
-    dueAt: "2026-12-22",
-    durationHours: 48,
+    customer: { name: "عميل اختبار", phone: "0500000000" },
+    dueAt: "2026-12-22T11:30:00.000Z",
     signature,
-    attachments: [],
+    attachments: [orderAttachment],
   });
   const machine = await run("machine.save", { name: "RB1" }),
     shift = await run("shift.save", { name: "صباحية" });

@@ -2,8 +2,12 @@ import React, { useState } from "react";
 import { Text, View } from "react-native";
 import type { OpRecord } from "@/shared/operations-model";
 import { PRODUCT_TYPES, pairsText } from "@/shared/operations-model";
+import { orderReceiptAt } from "../../shared/operations-order-input";
+import { DateField } from "../date-field";
+import { TimeField } from "../time-field";
 import {
   Field,
+  Attachments,
   Button,
   Select,
   Quantity,
@@ -88,6 +92,8 @@ export function MissingProduction({
   const [open, setOpen] = useState(false);
   const [pairs, setPairs] = useState(shortage);
   const [dueAt, setDueAt] = useState("");
+  const [receiptTime, setReceiptTime] = useState("");
+  const [design, setDesign] = useState<any[]>(record.data.attachments ?? []);
   const [type, setType] = useState(PRODUCT_TYPES[0]);
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
@@ -96,17 +102,26 @@ export function MissingProduction({
       !positivePairs(pairs) ||
       pairs > shortage ||
       !validDate(dueAt) ||
+      !receiptTime ||
+      !design.length ||
       !signature
     ) {
       setError(
-        "حدد كمية صحيحة لا تتجاوز الناقص وتاريخ موعد إنتاج صحيحًا وتوقيعًا.",
+        "حدد الكمية وتاريخ ووقت الاستلام المطلوب، وأرفق التصميم أو صورة المنتج والتوقيع.",
       );
       return;
     }
     setError("");
     await commands.execute(
       "sales.toProduction",
-      { index, pairs, dueAt: `${dueAt}T23:59:59+03:00`, type, signature },
+      {
+        index,
+        pairs,
+        dueAt: orderReceiptAt(dueAt, receiptTime),
+        type,
+        signature,
+        attachments: design,
+      },
       record,
       () => setOpen(false),
     );
@@ -120,12 +135,16 @@ export function MissingProduction({
             value={pairs}
             onChange={setPairs}
           />
-          <Field
-            label="موعد الإنتاج المطلوب"
+          <DateField
+            label="تاريخ الاستلام المطلوب"
             value={dueAt}
             onChange={setDueAt}
-            type="date"
-            placeholder="YYYY-MM-DD"
+            defaultToToday={false}
+          />
+          <TimeField
+            label="وقت الاستلام المطلوب — بتوقيت الرياض"
+            value={receiptTime}
+            onChange={setReceiptTime}
           />
           <Select
             label="نوع المنتج"
@@ -134,6 +153,8 @@ export function MissingProduction({
             options={PRODUCT_TYPES.map((t) => ({ label: t, value: t }))}
           />
           <Signature value={signature} onChange={setSignature} />
+          <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
+          <Attachments value={design} onChange={setDesign} />
           {error ? <Notice text={error} tone="error" /> : null}
           <Row>
             <Button

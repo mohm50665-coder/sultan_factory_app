@@ -3,9 +3,16 @@ import { Linking, Text, View } from "react-native";
 import type { OpRecord, OpSnapshot } from "../../shared/operations-model";
 import { orderKindLabel, pairsText } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
+import { orderReceiptParts } from "../../shared/operations-order-input";
 import { openOperationsFile } from "../../lib/operations-client";
 import { Button, Row } from "../operations-ui";
 import { Header, styles, time } from "./common";
+
+export function orderReceiptTime(value: unknown) {
+  const receipt = orderReceiptParts(value);
+  if (receipt.date && receipt.time) return `${receipt.date} ${receipt.time}`;
+  return receipt.date ? `${receipt.date} · لم يحدد الوقت` : "غير محدد";
+}
 
 export function OrderWarehouseProgress({ record }: { record: OpRecord }) {
   const data = record.data;
@@ -57,8 +64,7 @@ export function OrderDetails({
         {sources[data.source] ?? data.source}
       </Text>
       <Text style={styles.text}>
-        التسليم: {time(data.dueAt)} · مدة التنفيذ: {data.durationHours ?? "—"}{" "}
-        ساعة
+        موعد الاستلام المطلوب: {orderReceiptTime(data.dueAt)} · بتوقيت الرياض
       </Text>
       <OrderWarehouseProgress record={record} />
       {customer ? (
@@ -86,6 +92,7 @@ export function OrderDetails({
         توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · الإرسال:{" "}
         {time(data.sentAt)} · عدد الإرسالات: {data.sendCount ?? 0}
       </Text>
+      <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
       {data.attachments?.length ? (
         <Row>
           {data.attachments.map((file: any, index: number) => (
