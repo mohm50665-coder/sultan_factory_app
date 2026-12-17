@@ -85,11 +85,18 @@ function orderData(type = "رياضي", count = 1000) {
     pairs: count,
     type,
     source: "warehouse",
+    yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
     customer: { name: "عميل اختبار", phone: "0500000000" },
     dueAt: "2026-12-20T11:30:00.000Z",
     durationHours: 48,
     signature,
-    attachments: [{ key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" }],
+    attachments: [
+      {
+        key: "private/operations/1/order-design.pdf",
+        name: "تصميم اختبار.pdf",
+        mime: "application/pdf",
+      },
+    ],
   };
 }
 function setupBatch(
@@ -373,7 +380,13 @@ describe("operations engine", () => {
     ).toBe(28);
     h.run(
       "sales.toProduction",
-      { index: 0, pairs: 13, dueAt: "2026-12-20T11:30:00.000Z", type: "رياضي", attachments: orderData().attachments },
+      {
+        index: 0,
+        pairs: 13,
+        dueAt: "2026-12-20T11:30:00.000Z",
+        type: "رياضي",
+        attachments: orderData().attachments,
+      },
       sale,
       salesman,
     );
@@ -385,7 +398,13 @@ describe("operations engine", () => {
     expect(() =>
       h.run(
         "sales.toProduction",
-        { index: 0, pairs: 1, dueAt: "2026-12-20T11:30:00.000Z", type: "رياضي", attachments: orderData().attachments },
+        {
+          index: 0,
+          pairs: 1,
+          dueAt: "2026-12-20T11:30:00.000Z",
+          type: "رياضي",
+          attachments: orderData().attachments,
+        },
         sale,
         salesman,
       ),
@@ -963,7 +982,11 @@ describe("operations engine", () => {
   it("enforces customer source requirements and current director read oversight", () => {
     const h = harness();
     expect(() =>
-      h.run("order.save", { ...orderData(), source: "representative", customer: undefined }),
+      h.run("order.save", {
+        ...orderData(),
+        source: "representative",
+        customer: undefined,
+      }),
     ).toThrow();
     expect(() =>
       h.run("order.save", {
@@ -978,14 +1001,14 @@ describe("operations engine", () => {
       customer: {
         name: "شركة",
         phone: "0",
-        commercialName: "شركة",
-        registration: "123",
-        taxNumber: "123",
-        email: "a@example.com",
         responsible: "مسؤول",
       },
     });
-    expect(r.data.customer.registration).toBe("123");
+    expect(r.data.customer).toEqual({
+      name: "شركة",
+      responsible: "مسؤول",
+      phone: "0",
+    });
     const { stage } = fullPath(h);
     expect(
       visibleState(h.state, production).records.some((r) => r.id === stage.id),
@@ -1175,7 +1198,13 @@ function shortagePath(h: ReturnType<typeof harness>) {
   h.run("sales.approve", { signature }, sale, marketing);
   h.run(
     "sales.toProduction",
-    { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: orderData().attachments },
+    {
+      index: 0,
+      pairs: 6,
+      type: "رياضي",
+      dueAt: "2026-12-20T11:30:00.000Z",
+      attachments: orderData().attachments,
+    },
     sale,
     salesman,
   );

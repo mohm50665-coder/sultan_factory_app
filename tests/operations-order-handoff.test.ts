@@ -17,6 +17,7 @@ const now = new Date("2026-12-17T13:00:00.000Z");
 const command = (overrides = {}): OpCommand => ({ key: "submit-order-test", action: "order.submit", data: {
   name: "عينة جورب", size: "M", color: "أبيض", pairs: 36, type: "رياضي", source: "warehouse",
   customer: { name: "عميل اختبار", phone: "0500000000" },
+  yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
   orderKind: "sample", instructions: "اختبار العينة وفق المقاس واللون المحددين", dueAt: "2026-12-22T11:30:00.000Z", signature, attachments: [{ key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" }], planId: null, ...overrides,
 } });
 

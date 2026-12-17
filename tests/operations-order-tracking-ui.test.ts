@@ -8,6 +8,8 @@ import { describe, expect, it, vi } from "vitest";
 import * as operationsModel from "../shared/operations-model";
 import * as orderTracking from "../shared/operations-order-tracking";
 import * as orderInput from "../shared/operations-order-input";
+import * as orderQuantity from "../shared/operations-order-quantity";
+import * as orderComposition from "../shared/operations-order-composition";
 import * as reportDateInput from "../shared/report-date-input";
 import type { OpRecord, OpSnapshot } from "../shared/operations-model";
 
@@ -181,6 +183,8 @@ function harness() {
     "../../shared/operations-model": operationsModel,
     "../../shared/operations-order-tracking": orderTracking,
     "../../shared/operations-order-input": orderInput,
+    "../../shared/operations-order-quantity": orderQuantity,
+    "../../shared/operations-order-composition": orderComposition,
     "../shared/report-date-input": reportDateInput,
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
     "../../lib/auth-context": {
@@ -232,7 +236,15 @@ function harness() {
         crypto: { randomUUID: () => "ui-test-key" },
         require: (dependency: string) => {
           if (dependency in dependencies) return dependencies[dependency];
-          if (["./common", "./storage", "./order-details"].includes(dependency))
+          if (
+            [
+              "./common",
+              "./storage",
+              "./order-details",
+              "./order-quantity",
+              "./order-composition",
+            ].includes(dependency)
+          )
             return load(dependency.slice(2));
           throw new Error(`Unexpected production UI dependency: ${dependency}`);
         },
@@ -401,6 +413,80 @@ describe("production order tracking in actual UI components", () => {
       button(output, "فتح المرفق: مرفق اختبار").props.disabled,
     ).toBeUndefined();
   });
+  it.each(["OrderCard", "OrderDetails"])(
+    "%s shows only the three customer values in order and hides legacy fields",
+    (name) => {
+      const ui = harness();
+      const order = record({
+        data: {
+          ...record().data,
+          customer: {
+            name: "عميل محفوظ",
+            responsible: "مسؤول محفوظ",
+            phone: "0500000001",
+            email: "legacy-email@example.invalid",
+            registration: "legacy-registration",
+            taxNumber: "legacy-tax",
+            commercialName: "legacy-commercial",
+          },
+        },
+      });
+      const content = text(
+        ui.render(
+          ui.load(name === "OrderCard" ? "orders" : "order-details")[name],
+          {
+            record: order,
+            snapshot: snapshot([order]),
+            run: vi.fn(),
+            busy: false,
+          },
+        ),
+      );
+      expect(content).toContain(
+        "اسم العميل: عميل محفوظ · الشخص المسؤول: مسؤول محفوظ · رقم الجوال: 0500000001",
+      );
+      for (const legacy of [
+        "legacy-email",
+        "legacy-registration",
+        "legacy-tax",
+        "legacy-commercial",
+        "الاسم التجاري",
+        "السجل التجاري",
+        "الرقم الضريبي",
+        "البريد الإلكتروني",
+      ])
+        expect(content).not.toContain(legacy);
+    },
+  );
+  it.each(["OrderCard", "OrderDetails"])(
+    "%s shows a stored responsible even when a legacy customer has no name, without inventing an absent responsible",
+    (name) => {
+      for (const responsible of [undefined, "مسؤول قديم"]) {
+        const ui = harness();
+        const order = record({
+          data: {
+            ...record().data,
+            customer: { phone: "0500000001", responsible },
+          },
+        });
+        const content = text(
+          ui.render(
+            ui.load(name === "OrderCard" ? "orders" : "order-details")[name],
+            {
+              record: order,
+              snapshot: snapshot([order]),
+              run: vi.fn(),
+              busy: false,
+            },
+          ),
+        );
+        expect(content).toContain("رقم الجوال: 0500000001");
+        if (responsible)
+          expect(content).toContain(`الشخص المسؤول: ${responsible}`);
+        else expect(content).not.toContain("الشخص المسؤول:");
+      }
+    },
+  );
   it("shows server-stored warehouse progress and completion time without recalculating the remaining quantity", () => {
     const ui = harness();
     const order = record({
@@ -702,12 +788,14 @@ function formHarness(order?: OpRecord) {
   };
   const fill = () => {
     change("Field", "اسم المنتج", "جوارب اختبار");
-    change("Field", "المقاس", "M");
-    change("Field", "اللون", "أبيض");
-    change("Quantity", "الكمية بالأزواج", 36);
+    change("Select", "المقاس", "M");
+    change("Field", "اسم اللون", "أبيض");
+    change("Field", "زوج", "36");
+    change("Select", "نوع الخيط 1", "قطن ممشط");
+    change("Field", "النسبة المئوية 1", "100");
     selectReceipt();
     change("Field", "اسم العميل", "عميل اختبار");
-    change("Field", "الجوال", "0500000000");
+    change("Field", "رقم الجوال", "0500000000");
     change("Signature", undefined, "signed");
     change("Attachments", undefined, [
       {
@@ -732,10 +820,292 @@ function formHarness(order?: OpRecord) {
       )
       .map((element) => element.props.text)
       .join("\n");
-  return { ...ui, run, render, change, selectReceipt, fill, save, errors };
+  const composition = (rows: { name: string; percentage: any }[]) => {
+    const count = () =>
+      render().filter(
+        (element) =>
+          element.type === "Select" &&
+          element.props.label.startsWith("نوع الخيط "),
+      ).length;
+    while (count() < rows.length)
+      button(render(), "إضافة نوع خيط").props.onPress();
+    while (count() > rows.length)
+      button(render(), `حذف نوع الخيط ${count()}`).props.onPress();
+    rows.forEach((row, index) => {
+      change("Select", `نوع الخيط ${index + 1}`, row.name);
+      change("Field", `النسبة المئوية ${index + 1}`, row.percentage);
+    });
+  };
+  return {
+    ...ui,
+    run,
+    render,
+    change,
+    selectReceipt,
+    fill,
+    save,
+    errors,
+    composition,
+  };
 }
 
+describe("production order-only linked dozen and total-pairs inputs", () => {
+  it.each([
+    ["1.1", "13"],
+    ["1.11", "23"],
+    ["1.10", "22"],
+    ["2", "24"],
+    ["3", "36"],
+    ["١٫١١", "23"],
+  ])(
+    "links dozen input %s to %s total pairs and submits only that integer",
+    async (dozens, pairs) => {
+      const form = formHarness();
+      form.fill();
+      form.change("Field", "درزن", dozens);
+      const output = form.render();
+      expect(control(output, "Field", "درزن").props.value).toBe(dozens);
+      expect(control(output, "Field", "زوج").props.value).toBe(pairs);
+      expect(output.some((element) => element.type === "Quantity")).toBe(false);
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data.pairs).toBe(Number(pairs));
+      expect(control(form.render(), "Field", "درزن").props.value).toBe("0");
+      expect(control(form.render(), "Field", "زوج").props.value).toBe("0");
+    },
+  );
+  it.each([
+    ["13", "1.1"],
+    ["23", "1.11"],
+    ["24", "2"],
+    ["١٣", "1.1"],
+  ])(
+    "links total-pairs input %s back to dozen notation %s",
+    (pairs, dozens) => {
+      const form = formHarness();
+      form.change("Field", "زوج", pairs);
+      expect(control(form.render(), "Field", "درزن").props.value).toBe(dozens);
+      expect(control(form.render(), "Field", "زوج").props.value).toBe(pairs);
+    },
+  );
+  it("keeps the in-progress 1. draft when its controlled total is still 12, then accepts the remainder", () => {
+    const form = formHarness();
+    form.change("Field", "درزن", "1");
+    form.change("Field", "درزن", "1.");
+    expect(control(form.render(), "Field", "درزن").props.value).toBe("1.");
+    expect(control(form.render(), "Field", "زوج").props.value).toBe("12");
+    form.change("Field", "اسم المنتج", "تحديث مستقل");
+    expect(control(form.render(), "Field", "درزن").props.value).toBe("1.");
+    form.change("Field", "درزن", "1.11");
+    expect(control(form.render(), "Field", "زوج").props.value).toBe("23");
+  });
+  it.each([
+    ["درزن", "1.12"],
+    ["درزن", "1.111"],
+    ["درزن", "-1"],
+    ["زوج", "1.5"],
+    ["زوج", "-1"],
+    ["زوج", "invalid"],
+  ])(
+    "retains invalid %s draft %s with a clear error and never submits NaN",
+    async (label, input) => {
+      const form = formHarness();
+      form.fill();
+      form.change("Field", label, input);
+      expect(control(form.render(), "Field", label).props.value).toBe(input);
+      expect(form.errors()).not.toBe("");
+      await form.save();
+      expect(form.run).not.toHaveBeenCalled();
+      expect(form.errors()).toContain(
+        "عدد الأزواج يجب أن يكون عددًا صحيحًا موجبًا",
+      );
+      expect(control(form.render(), "Field", label).props.value).toBe(input);
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      form.change("Field", "زوج", "23");
+      expect(control(form.render(), "Field", "درزن").props.value).toBe("1.11");
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data.pairs).toBe(23);
+    },
+  );
+  it("initializes an existing order from its total pairs and follows external reset values", () => {
+    const ui = harness();
+    const props = { value: 23, onChange: vi.fn() };
+    const render = () =>
+      ui.render(ui.load("order-quantity").OrderQuantity, props);
+    expect(control(render(), "Field", "درزن").props.value).toBe("1.11");
+    expect(control(render(), "Field", "زوج").props.value).toBe("23");
+    props.value = 0;
+    expect(control(render(), "Field", "درزن").props.value).toBe("0");
+    expect(control(render(), "Field", "زوج").props.value).toBe("0");
+    props.value = 13;
+    expect(control(render(), "Field", "درزن").props.value).toBe("1.1");
+    expect(control(render(), "Field", "زوج").props.value).toBe("13");
+  });
+});
+
+describe("production order size and separate color fields in the actual UI", () => {
+  it("offers the exact ordered, unique size list in Select without guessing a new order's size", async () => {
+    const form = formHarness();
+    const output = form.render();
+    const size = control(output, "Select", "المقاس");
+    const sizes = [
+      "FREE SIZE",
+      "M",
+      "S",
+      "FLAT",
+      "XXS",
+      "XS",
+      "L",
+      "XL",
+      "طويل فوق الركبة",
+      "طويل تحت الركبة",
+      "طويل فوق الركبة مقصوص",
+      "طويل تحت الركبة مقصوص",
+      "رياضي تمارين (FREE SIZE)",
+    ];
+    expect(size.props.value).toBe("");
+    expect(size.props.options).toEqual(
+      sizes.map((value) => ({ label: value, value })),
+    );
+    expect(
+      new Set(size.props.options.map((option: any) => option.value)).size,
+    ).toBe(sizes.length);
+    expect(
+      output.some(
+        (element) =>
+          element.type === "Field" && element.props.label === "المقاس",
+      ),
+    ).toBe(false);
+    expect(control(output, "Field", "اسم اللون").props.value).toBe("");
+    expect(control(output, "Field", "رقم اللون").props.value).toBe("");
+    form.fill();
+    form.change("Select", "المقاس", "");
+    await form.save();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.errors()).toContain("المقاس مطلوب");
+  });
+  it.each(["", "0012", "0", "AB-0012"])(
+    "submits optional color number %j as text without losing leading zeros or letters",
+    async (colorNumber) => {
+      const form = formHarness();
+      form.fill();
+      form.change("Field", "رقم اللون", colorNumber);
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data).toMatchObject({
+        size: "M",
+        color: "أبيض",
+        colorNumber,
+      });
+      expect(control(form.render(), "Select", "المقاس").props.value).toBe("");
+      expect(control(form.render(), "Field", "رقم اللون").props.value).toBe("");
+    },
+  );
+  it("keeps the color name required without imposing a new color-number requirement", async () => {
+    const form = formHarness();
+    form.fill();
+    form.change("Field", "اسم اللون", "  ");
+    form.change("Field", "رقم اللون", "0012");
+    await form.save();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.errors()).toContain("اسم اللون مطلوب");
+    expect(control(form.render(), "Field", "رقم اللون").props.value).toBe(
+      "0012",
+    );
+  });
+  it("preserves an existing text color number and allows a newly selected size before resubmission", async () => {
+    const order = record({ data: { ...record().data, colorNumber: "00A12" } });
+    const form = formHarness(order);
+    expect(control(form.render(), "Field", "اسم اللون").props.value).toBe(
+      "أبيض",
+    );
+    expect(control(form.render(), "Field", "رقم اللون").props.value).toBe(
+      "00A12",
+    );
+    form.fill();
+    form.change("Select", "المقاس", "FREE SIZE");
+    form.change("Field", "اسم اللون", "أسود");
+    await form.save();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      id: order.id,
+      version: order.version,
+      action: "order.submit",
+      data: { size: "FREE SIZE", color: "أسود", colorNumber: "00A12" },
+    });
+    expect(order.data).toMatchObject({
+      size: "40",
+      color: "أبيض",
+      colorNumber: "00A12",
+    });
+  });
+  it.each([undefined, "", "0012", "0", "AB-0012"])(
+    "shows the separate color name/number on cards and details for %j without inventing a legacy number",
+    (colorNumber) => {
+      for (const [module, name] of [
+        ["orders", "OrderCard"],
+        ["order-details", "OrderDetails"],
+      ]) {
+        const ui = harness();
+        const order = record({
+          data: {
+            ...record().data,
+            ...(colorNumber !== undefined ? { colorNumber } : {}),
+          },
+        });
+        const content = text(
+          ui.render(ui.load(module)[name], {
+            record: order,
+            snapshot: snapshot([order]),
+            run: vi.fn(),
+            busy: false,
+          }),
+        );
+        expect(content).toContain("اسم اللون: أبيض");
+        if (colorNumber) expect(content).toContain(`رقم اللون: ${colorNumber}`);
+        else expect(content).not.toContain("رقم اللون:");
+      }
+    },
+  );
+});
+
 describe("production order receipt/customer/design in the actual order form", () => {
+  it.each(["warehouse", "representative", "custom"])(
+    "shows only the three ordered customer fields for %s with a phone keyboard",
+    (source) => {
+      const form = formHarness();
+      form.change("Select", "مصدر الطلب", source);
+      const fields = form
+        .render()
+        .filter((element) => element.type === "Field");
+      const firstCustomer = fields.findIndex(
+        (element) => element.props.label === "اسم العميل",
+      );
+      expect(
+        fields
+          .slice(firstCustomer, firstCustomer + 3)
+          .map((element) => element.props.label),
+      ).toEqual(["اسم العميل", "الشخص المسؤول", "رقم الجوال"]);
+      for (const label of ["اسم العميل", "الشخص المسؤول", "رقم الجوال"])
+        expect(control(form.render(), "Field", label).props.value).toBe("");
+      expect(
+        control(form.render(), "Field", "رقم الجوال").props.keyboardType,
+      ).toBe("phone-pad");
+      expect(
+        fields.some((element) =>
+          [
+            "الجوال",
+            "الاسم التجاري",
+            "السجل التجاري",
+            "الرقم الضريبي",
+            "البريد الإلكتروني",
+            "المسؤول عن الطلب",
+          ].includes(element.props.label),
+        ),
+      ).toBe(false);
+    },
+  );
   it("starts with empty separate real date/time inputs, no guessed date, no duration field and clear requirements", () => {
     const form = formHarness();
     const output = form.render();
@@ -789,6 +1159,7 @@ describe("production order receipt/customer/design in the actual order form", ()
   it("submits the selected Riyadh receipt as dueAt once, with customer and PDF, without form-only fields or duration", async () => {
     const form = formHarness();
     form.fill();
+    form.change("Field", "الشخص المسؤول", "مسؤول العميل");
     form.change("Select", "نوع أمر الإنتاج", "sample");
     form.change("Field", "تعليمات ومواصفات التنفيذ", "تعليمات العينة");
     await form.save();
@@ -798,13 +1169,15 @@ describe("production order receipt/customer/design in the actual order form", ()
       action: "order.submit",
       data: {
         dueAt: "2026-12-22T11:30:00.000Z",
+        size: "M",
+        color: "أبيض",
+        colorNumber: "",
         orderKind: "sample",
         pairs: 36,
         customer: {
           name: "عميل اختبار",
+          responsible: "مسؤول العميل",
           phone: "0500000000",
-          registration: "",
-          taxNumber: "",
         },
         planId: null,
         instructions: "تعليمات العينة",
@@ -814,27 +1187,31 @@ describe("production order receipt/customer/design in the actual order form", ()
     expect(command.data).not.toHaveProperty("durationHours");
     expect(command.data).not.toHaveProperty("receiptDate");
     expect(command.data).not.toHaveProperty("receiptTime");
+    expect(Object.keys(command.data.customer)).toEqual([
+      "name",
+      "responsible",
+      "phone",
+    ]);
   });
   it.each(["warehouse", "representative", "custom"])(
-    "requires only the baseline customer name and phone for %s before any save",
+    "requires the baseline customer name and phone for %s before any save",
     async (source) => {
-      for (const missing of ["اسم العميل", "الجوال"]) {
+      for (const missing of ["اسم العميل", "رقم الجوال"]) {
         const form = formHarness();
         form.fill();
         form.change("Select", "مصدر الطلب", source);
+        form.change("Field", "الشخص المسؤول", "مسؤول العميل");
         form.change("Field", missing, "  ");
         await form.save();
         expect(form.run).not.toHaveBeenCalled();
-        expect(form.errors()).toContain(
-          missing === "الجوال" ? "جوال العميل مطلوب" : "اسم العميل مطلوب",
-        );
+        expect(form.errors()).toContain(`${missing} مطلوب`);
         expect(picker(form.render(), "date").props.value).toBe("2026-12-22");
         expect(control(form.render(), "Signature").props.value).toBe("signed");
       }
     },
   );
   it.each(["warehouse", "representative"])(
-    "does not impose commercial registration/tax/email on a %s request",
+    "keeps responsible optional and submits only three customer keys for a %s request",
     async (source) => {
       const form = formHarness();
       form.fill();
@@ -842,63 +1219,41 @@ describe("production order receipt/customer/design in the actual order form", ()
       form.change("Select", "نوع المنتج", "تصنيع خاص");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
-      expect(form.run.mock.calls[0][0].data.customer).toMatchObject({
+      expect(form.run.mock.calls[0][0].data.customer).toEqual({
         name: "عميل اختبار",
+        responsible: "",
         phone: "0500000000",
-        registration: "",
-        taxNumber: "",
       });
     },
   );
-  it.each([
-    "الاسم التجاري",
-    "السجل التجاري",
-    "الرقم الضريبي",
-    "البريد الإلكتروني",
-    "المسؤول عن الطلب",
-  ])(
-    "retains the existing custom-source requirement for %s",
-    async (missing) => {
+  it.each(["", "  "])(
+    "requires the custom-source responsible when its value is %j and retains unsaved inputs",
+    async (responsible) => {
       const form = formHarness();
       form.fill();
       form.change("Select", "مصدر الطلب", "custom");
-      for (const label of [
-        "الاسم التجاري",
-        "السجل التجاري",
-        "الرقم الضريبي",
-        "البريد الإلكتروني",
-        "المسؤول عن الطلب",
-      ])
-        form.change(
-          "Field",
-          label,
-          label === "البريد الإلكتروني" ? "customer@example.invalid" : "اختبار",
-        );
-      form.change("Field", missing, "");
+      form.change("Field", "الشخص المسؤول", responsible);
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
-      expect(form.errors()).toContain(`${missing} مطلوب`);
+      expect(form.errors()).toContain("الشخص المسؤول مطلوب");
+      expect(control(form.render(), "Field", "اسم العميل").props.value).toBe(
+        "عميل اختبار",
+      );
+      expect(control(form.render(), "Field", "رقم الجوال").props.value).toBe(
+        "0500000000",
+      );
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      expect(control(form.render(), "Attachments").props.value).toHaveLength(1);
+      form.change("Field", "الشخص المسؤول", "مسؤول العميل");
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data.customer).toEqual({
+        name: "عميل اختبار",
+        responsible: "مسؤول العميل",
+        phone: "0500000000",
+      });
     },
   );
-  it("still rejects malformed custom email and accepts all original custom customer fields", async () => {
-    const form = formHarness();
-    form.fill();
-    form.change("Select", "مصدر الطلب", "custom");
-    for (const label of [
-      "الاسم التجاري",
-      "السجل التجاري",
-      "الرقم الضريبي",
-      "البريد الإلكتروني",
-      "المسؤول عن الطلب",
-    ])
-      form.change("Field", label, "اختبار");
-    await form.save();
-    expect(form.run).not.toHaveBeenCalled();
-    expect(form.errors()).toContain("بريدًا إلكترونيًا صالحًا");
-    form.change("Field", "البريد الإلكتروني", "customer@example.invalid");
-    await form.save();
-    expect(form.run).toHaveBeenCalledOnce();
-  });
   it.each(["date", "time"] as const)(
     "requires an explicitly selected %s, retaining all unsaved data",
     async (missing) => {
@@ -941,14 +1296,128 @@ describe("production order receipt/customer/design in the actual order form", ()
       expect(form.run.mock.calls[0][0].data.attachments[0].mime).toBe(mime);
     },
   );
-  it("edits an old record with Riyadh parts while dropping legacy duration and preserving identity/version/options", async () => {
+  it.each(["warehouse", "representative", "custom"])(
+    "edits an old %s record while dropping extra customer fields and duration and preserving identity/version/options",
+    async (source) => {
+      const order = record({
+        data: {
+          ...record().data,
+          source,
+          dueAt: "2026-12-22T21:15:00.000Z",
+          yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+          durationHours: 48,
+          customer: {
+            name: "عميل محفوظ",
+            responsible: "مسؤول محفوظ",
+            phone: "0500000001",
+            email: "legacy-invalid-email",
+            registration: "legacy-registration",
+            taxNumber: "legacy-tax",
+            commercialName: "legacy-commercial",
+            unexpected: "legacy-extra",
+          },
+          attachments: [
+            {
+              key: "private/operations/old/design.pdf",
+              name: "old.pdf",
+              mime: "application/pdf",
+            },
+          ],
+          instructions: "تعليمات محفوظة",
+          storedPairs: 0,
+          remainingPairs: 12,
+          planId: null,
+        },
+      });
+      const form = formHarness(order);
+      expect(picker(form.render(), "date").props.value).toBe("2026-12-23");
+      expect(picker(form.render(), "time").props.value).toBe("00:15");
+      expect(control(form.render(), "Signature").props.value).toBe("");
+      const size = control(form.render(), "Select", "المقاس");
+      expect(size.props.value).toBe("40");
+      expect(size.props.options).toContainEqual({
+        label: "40 (مقاس محفوظ سابقًا)",
+        value: "40",
+      });
+      expect(control(form.render(), "Field", "اسم اللون").props.value).toBe(
+        "أبيض",
+      );
+      expect(control(form.render(), "Field", "رقم اللون").props.value).toBe("");
+      expect(control(form.render(), "Field", "اسم العميل").props.value).toBe(
+        "عميل محفوظ",
+      );
+      expect(control(form.render(), "Field", "الشخص المسؤول").props.value).toBe(
+        "مسؤول محفوظ",
+      );
+      expect(control(form.render(), "Field", "رقم الجوال").props.value).toBe(
+        "0500000001",
+      );
+      form.change("Field", "الشخص المسؤول", "مسؤول محدث");
+      form.change("Signature", undefined, "new-signature");
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      const command = form.run.mock.calls[0][0];
+      expect(command).toMatchObject({
+        id: order.id,
+        version: order.version,
+        action: "order.submit",
+        data: {
+          source,
+          size: "40",
+          color: "أبيض",
+          colorNumber: "",
+          dueAt: order.data.dueAt,
+          orderKind: "sample",
+          storedPairs: 0,
+          remainingPairs: 12,
+          instructions: "تعليمات محفوظة",
+          assigneeId: 2,
+          planId: null,
+          customer: {
+            name: "عميل محفوظ",
+            responsible: "مسؤول محدث",
+            phone: "0500000001",
+          },
+          attachments: order.data.attachments,
+        },
+      });
+      expect(command.data.customer).toEqual({
+        name: "عميل محفوظ",
+        responsible: "مسؤول محدث",
+        phone: "0500000001",
+      });
+      expect(Object.keys(command.data.customer)).toEqual([
+        "name",
+        "responsible",
+        "phone",
+      ]);
+      expect(order.data.customer).toMatchObject({
+        responsible: "مسؤول محفوظ",
+        email: "legacy-invalid-email",
+        registration: "legacy-registration",
+        taxNumber: "legacy-tax",
+        commercialName: "legacy-commercial",
+        unexpected: "legacy-extra",
+      });
+      expect(command.data).not.toHaveProperty("durationHours");
+      expect(order.reference).toBe("PO-001");
+      expect(order.createdAt).toBe(orderDate);
+      expect(order.data.durationHours).toBe(48);
+      expect(order.data.size).toBe("40");
+      expect(order.data).not.toHaveProperty("colorNumber");
+    },
+  );
+  it("blocks editing a legacy custom order without its responsible and retains the draft", async () => {
     const order = record({
       data: {
         ...record().data,
-        source: "representative",
-        dueAt: "2026-12-22T21:15:00.000Z",
-        durationHours: 48,
-        customer: { name: "عميل محفوظ", phone: "0500000001" },
+        source: "custom",
+        dueAt: "2026-12-22T11:30:00.000Z",
+        customer: {
+          name: "عميل قديم",
+          phone: "0500000001",
+          email: "invalid-legacy-email",
+        },
         attachments: [
           {
             key: "private/operations/old/design.pdf",
@@ -956,41 +1425,19 @@ describe("production order receipt/customer/design in the actual order form", ()
             mime: "application/pdf",
           },
         ],
-        instructions: "تعليمات محفوظة",
-        storedPairs: 0,
-        remainingPairs: 12,
-        planId: null,
       },
     });
     const form = formHarness(order);
-    expect(picker(form.render(), "date").props.value).toBe("2026-12-23");
-    expect(picker(form.render(), "time").props.value).toBe("00:15");
-    expect(control(form.render(), "Signature").props.value).toBe("");
     form.change("Signature", undefined, "new-signature");
     await form.save();
-    expect(form.run).toHaveBeenCalledOnce();
-    const command = form.run.mock.calls[0][0];
-    expect(command).toMatchObject({
-      id: order.id,
-      version: order.version,
-      action: "order.submit",
-      data: {
-        source: "representative",
-        dueAt: order.data.dueAt,
-        orderKind: "sample",
-        storedPairs: 0,
-        remainingPairs: 12,
-        instructions: "تعليمات محفوظة",
-        assigneeId: 2,
-        planId: null,
-        customer: { name: "عميل محفوظ", phone: "0500000001" },
-        attachments: order.data.attachments,
-      },
-    });
-    expect(command.data).not.toHaveProperty("durationHours");
-    expect(order.reference).toBe("PO-001");
-    expect(order.createdAt).toBe(orderDate);
-    expect(order.data.durationHours).toBe(48);
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.errors()).toContain("الشخص المسؤول مطلوب");
+    expect(control(form.render(), "Field", "اسم العميل").props.value).toBe(
+      "عميل قديم",
+    );
+    expect(control(form.render(), "Signature").props.value).toBe(
+      "new-signature",
+    );
   });
   it("keeps a date-only legacy order's date but never invents its missing time from duration", async () => {
     const order = record({
@@ -1003,7 +1450,7 @@ describe("production order receipt/customer/design in the actual order form", ()
     expect(form.run).not.toHaveBeenCalled();
     expect(form.errors()).toContain("وقتًا صالحًا لموعد الاستلام المطلوب");
   });
-  it.each(["اسم العميل", "الجوال", "attachments"])(
+  it.each(["اسم العميل", "رقم الجوال", "attachments"])(
     "requires missing %s when editing a legacy warehouse record too",
     async (missing) => {
       const order = record({
@@ -1023,9 +1470,7 @@ describe("production order receipt/customer/design in the actual order form", ()
       expect(form.errors()).toContain(
         missing === "attachments"
           ? "التصميم أو صورة المنتج إلزامي"
-          : missing === "الجوال"
-            ? "جوال العميل مطلوب"
-            : "اسم العميل مطلوب",
+          : `${missing} مطلوب`,
       );
     },
   );
@@ -1090,6 +1535,377 @@ describe("legacy receipt display without guessed time", () => {
         );
         expect(content).not.toContain("مدة التنفيذ");
         expect(content).not.toContain("48 ساعة");
+      }
+    },
+  );
+});
+
+describe("production order yarn composition in actual components", () => {
+  const yarnTypes = [
+    "قطن ممشط",
+    "بامبو",
+    "نايلون",
+    "اسبان",
+    "اسباندكس 70/40",
+    "اسباندكس 70/20",
+    "مطاط 110",
+  ];
+
+  it("starts with an unguessed dropdown and manual decimal percentage immediately after product type", () => {
+    const form = formHarness();
+    const output = form.render();
+    const typeIndex = output.findIndex(
+      (element) =>
+        element.type === "Select" && element.props.label === "نوع المنتج",
+    );
+    const yarnIndex = output.findIndex(
+      (element) =>
+        element.type === "Select" && element.props.label === "نوع الخيط 1",
+    );
+    const sourceIndex = output.findIndex(
+      (element) =>
+        element.type === "Select" && element.props.label === "مصدر الطلب",
+    );
+    expect(yarnIndex).toBeGreaterThan(typeIndex);
+    expect(yarnIndex).toBeLessThan(sourceIndex);
+    expect(control(output, "Select", "نوع الخيط 1").props.value).toBe("");
+    expect(control(output, "Select", "نوع الخيط 1").props.options).toEqual(
+      yarnTypes.map((name) => ({ label: name, value: name })),
+    );
+    expect(control(output, "Field", "النسبة المئوية 1").props.value).toBe("");
+    expect(
+      control(output, "Field", "النسبة المئوية 1").props.keyboardType,
+    ).toBe("decimal-pad");
+    expect(text(output)).toContain("مجموع النسب: 0%");
+    expect(text(output)).toContain("100% بالضبط");
+    expect(text(output)).toContain("المواصفات الفنية: غير مسجلة");
+    expect(button(output, "حذف نوع الخيط 1").props.disabled).toBe(true);
+  });
+
+  it("uses controlled rows, filters already-selected names, permits seven rows and preserves values when removing", () => {
+    const ui = harness();
+    const onChange = vi.fn();
+    const props = {
+      value: [
+        { name: "قطن ممشط", percentage: "80" },
+      ] as orderComposition.OrderYarnComponent[],
+      onChange,
+    };
+    const render = () =>
+      ui.render(ui.load("order-composition").OrderComposition, props);
+    const add = () => {
+      button(render(), "إضافة نوع خيط").props.onPress();
+      props.value = onChange.mock.calls.at(-1)![0];
+    };
+    add();
+    expect(props.value).toEqual([
+      { name: "قطن ممشط", percentage: "80" },
+      { name: "", percentage: "" },
+    ]);
+    expect(
+      control(render(), "Select", "نوع الخيط 2").props.options,
+    ).not.toContainEqual({ label: "قطن ممشط", value: "قطن ممشط" });
+    expect(
+      control(render(), "Select", "نوع الخيط 1").props.options,
+    ).toContainEqual({ label: "قطن ممشط", value: "قطن ممشط" });
+    while (props.value.length < 7) add();
+    expect(button(render(), "إضافة نوع خيط").props.disabled).toBe(true);
+    const calls = onChange.mock.calls.length;
+    button(render(), "إضافة نوع خيط").props.onPress();
+    expect(onChange).toHaveBeenCalledTimes(calls);
+    button(render(), "حذف نوع الخيط 2").props.onPress();
+    props.value = onChange.mock.calls.at(-1)![0];
+    expect(props.value).toHaveLength(6);
+    expect(props.value[0]).toEqual({ name: "قطن ممشط", percentage: "80" });
+    expect(button(render(), "إضافة نوع خيط").props.disabled).toBe(false);
+  });
+
+  it("updates amount and read-only technical summary without deriving grams or changing the quantity", () => {
+    const form = formHarness();
+    form.fill();
+    form.composition([
+      { name: "قطن ممشط", percentage: "80" },
+      { name: "نايلون", percentage: "15" },
+      { name: "اسباندكس 70/40", percentage: "5" },
+    ]);
+    expect(text(form.render())).toContain("مجموع النسب: 100%");
+    expect(text(form.render())).toContain(
+      "المواصفات الفنية: قطن ممشط 80% + نايلون 15% + اسباندكس 70/40 5%",
+    );
+    form.change("Field", "النسبة المئوية 1", "79");
+    expect(text(form.render())).toContain("مجموع النسب: 99%");
+    expect(text(form.render())).toContain(
+      "المواصفات الفنية: قطن ممشط 79% + نايلون 15% + اسباندكس 70/40 5%",
+    );
+    const output = form.render();
+    expect(
+      output.some(
+        (element) =>
+          element.type === "Field" &&
+          element.props.label === "المواصفات الفنية",
+      ),
+    ).toBe(false);
+    const summary = output.find(
+      (element) =>
+        element.type === "Text" &&
+        element.props.accessibilityLabel === "المواصفات الفنية",
+    )!;
+    expect(summary).toBeDefined();
+    expect(summary.props.onChange).toBeUndefined();
+    expect(control(output, "Field", "زوج").props.value).toBe("36");
+    expect(control(output, "Field", "درزن").props.value).toBe("3");
+    expect(text(output)).not.toContain("جرام");
+  });
+
+  it.each([
+    ["99", "79"],
+    ["101", "81"],
+    ["99.99", "79.99"],
+    ["100.01", "80.01"],
+  ])(
+    "blocks sum %s before API and keeps the signature and draft",
+    async (total, cotton) => {
+      const form = formHarness();
+      form.fill();
+      form.composition([
+        { name: "قطن ممشط", percentage: cotton },
+        { name: "نايلون", percentage: "15" },
+        { name: "اسباندكس 70/40", percentage: "5" },
+      ]);
+      expect(text(form.render())).toContain(`مجموع النسب: ${total}%`);
+      await form.save();
+      expect(form.run).not.toHaveBeenCalled();
+      expect(form.errors()).toContain("100% بالضبط");
+      expect(
+        control(form.render(), "Field", "النسبة المئوية 1").props.value,
+      ).toBe(cotton);
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      expect(control(form.render(), "Field", "اسم المنتج").props.value).toBe(
+        "جوارب اختبار",
+      );
+      expect(control(form.render(), "Attachments").props.value).toHaveLength(1);
+      form.change("Field", "النسبة المئوية 1", "80");
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([
+        { name: "قطن ممشط", percentage: 80 },
+        { name: "نايلون", percentage: 15 },
+        { name: "اسباندكس 70/40", percentage: 5 },
+      ]);
+    },
+  );
+
+  it.each([
+    "",
+    "0",
+    "٠",
+    "-1",
+    "101",
+    "NaN",
+    "Infinity",
+    "1.001",
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  ])(
+    "rejects invalid percentage %s with no API and retains the original input",
+    async (percentage) => {
+      const form = formHarness();
+      form.fill();
+      form.composition([{ name: "قطن ممشط", percentage }]);
+      await form.save();
+      expect(form.run).not.toHaveBeenCalled();
+      expect(form.errors()).not.toBe("");
+      expect(
+        control(form.render(), "Field", "النسبة المئوية 1").props.value,
+      ).toBe(percentage);
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      if (
+        ["NaN", "Infinity", "1.001", "-1", "101"].includes(String(percentage))
+      )
+        expect(text(form.render())).toContain("مجموع النسب: غير صالح");
+    },
+  );
+
+  it.each(["", "خيط غير معروف", "قطن ممشط"])(
+    "blocks missing, unknown or duplicate dropdown name %j even if a callback is tampered",
+    async (name) => {
+      const form = formHarness();
+      form.fill();
+      form.composition([
+        { name: "قطن ممشط", percentage: "80" },
+        { name, percentage: "20" },
+      ]);
+      await form.save();
+      expect(form.run).not.toHaveBeenCalled();
+      expect(form.errors()).toContain(
+        name === "قطن ممشط" ? "مكرر" : "نوع الخيط",
+      );
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+    },
+  );
+
+  it.each([
+    ["33.33", "33.33", "33.34"],
+    ["٣٣٫٣٣", "٣٣٫٣٣", "٣٣٫٣٤"],
+    ["۳۳٫۳۳", "۳۳٫۳۳", "۳۳٫۳۴"],
+  ])(
+    "normalizes exact 100%% with fractional/Arabic inputs %s + %s + %s",
+    async (first, second, third) => {
+      const form = formHarness();
+      form.fill();
+      form.composition([
+        { name: "قطن ممشط", percentage: first },
+        { name: "بامبو", percentage: second },
+        { name: "نايلون", percentage: third },
+      ]);
+      expect(text(form.render())).toContain("مجموع النسب: 100%");
+      expect(text(form.render())).toContain(
+        "المواصفات الفنية: قطن ممشط 33.33% + بامبو 33.33% + نايلون 33.34%",
+      );
+      await form.save();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([
+        { name: "قطن ممشط", percentage: 33.33 },
+        { name: "بامبو", percentage: 33.33 },
+        { name: "نايلون", percentage: 33.34 },
+      ]);
+      expect(form.run.mock.calls[0][0].data.pairs).toBe(36);
+      expect(control(form.render(), "Select", "نوع الخيط 1").props.value).toBe(
+        "",
+      );
+      expect(
+        control(form.render(), "Field", "النسبة المئوية 1").props.value,
+      ).toBe("");
+    },
+  );
+
+  it("prefills stored composition on edit, updates only the draft and submits normalized percentages", async () => {
+    const yarnComposition = [
+      { name: "بامبو", percentage: 90.5 },
+      { name: "مطاط 110", percentage: 9.5 },
+    ];
+    const order = record({
+      data: {
+        ...record().data,
+        yarnComposition,
+        source: "warehouse",
+        dueAt: "2026-12-22T11:30:00.000Z",
+        customer: { name: "عميل محفوظ", phone: "0500000001" },
+        attachments: [
+          {
+            key: "private/operations/edit/design.pdf",
+            name: "edit.pdf",
+            mime: "application/pdf",
+          },
+        ],
+      },
+    });
+    const form = formHarness(order);
+    expect(control(form.render(), "Select", "نوع الخيط 1").props.value).toBe(
+      "بامبو",
+    );
+    expect(
+      control(form.render(), "Field", "النسبة المئوية 1").props.value,
+    ).toBe(90.5);
+    expect(control(form.render(), "Select", "نوع الخيط 2").props.value).toBe(
+      "مطاط 110",
+    );
+    expect(
+      control(form.render(), "Field", "النسبة المئوية 2").props.value,
+    ).toBe(9.5);
+    form.change("Field", "النسبة المئوية 1", "٩٠٫٢٥");
+    form.change("Field", "النسبة المئوية 2", "٩٫٧٥");
+    form.change("Signature", undefined, "new-signature");
+    await form.save();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      id: order.id,
+      version: order.version,
+      data: {
+        yarnComposition: [
+          { name: "بامبو", percentage: 90.25 },
+          { name: "مطاط 110", percentage: 9.75 },
+        ],
+        pairs: 12,
+      },
+    });
+    expect(order.data.yarnComposition).toEqual(yarnComposition);
+    expect(order.data.yarnComposition[0].percentage).toBe(90.5);
+  });
+
+  it("requires manual composition entry when resaving a legacy order without fabricating a 100% default", async () => {
+    const order = record({
+      data: {
+        ...record().data,
+        source: "warehouse",
+        dueAt: "2026-12-22T11:30:00.000Z",
+        customer: { name: "عميل قديم", phone: "0500000001" },
+        attachments: [
+          {
+            key: "private/operations/old/design.pdf",
+            name: "old.pdf",
+            mime: "application/pdf",
+          },
+        ],
+        technicalSpecifications: "وصف قديم لا يحدد النسب",
+      },
+    });
+    const form = formHarness(order);
+    form.change("Signature", undefined, "new-signature");
+    expect(control(form.render(), "Select", "نوع الخيط 1").props.value).toBe(
+      "",
+    );
+    expect(
+      control(form.render(), "Field", "النسبة المئوية 1").props.value,
+    ).toBe("");
+    await form.save();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.errors()).toContain("نوع الخيط");
+    expect(control(form.render(), "Signature").props.value).toBe(
+      "new-signature",
+    );
+    form.composition([{ name: "اسبان", percentage: "100" }]);
+    await form.save();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([
+      { name: "اسبان", percentage: 100 },
+    ]);
+    expect(order.data).not.toHaveProperty("yarnComposition");
+  });
+
+  it.each(["OrderCard", "OrderDetails"])(
+    "%s derives stored composition and shows غير مسجلة for legacy data instead of trusting an old text",
+    (name) => {
+      for (const yarnComposition of [
+        undefined,
+        [
+          { name: "قطن ممشط", percentage: 80 },
+          { name: "نايلون", percentage: 20 },
+        ],
+      ]) {
+        const ui = harness();
+        const order = record({
+          data: {
+            ...record().data,
+            yarnComposition,
+            technicalSpecifications: "وصف مختلق غير موثوق",
+          },
+        });
+        const output = ui.render(
+          ui.load(name === "OrderCard" ? "orders" : "order-details")[name],
+          {
+            record: order,
+            snapshot: snapshot([order]),
+            run: vi.fn(),
+            busy: false,
+          },
+        );
+        expect(text(output)).toContain(
+          yarnComposition
+            ? "المواصفات الفنية: قطن ممشط 80% + نايلون 20%"
+            : "المواصفات الفنية: غير مسجلة",
+        );
+        expect(text(output)).not.toContain("وصف مختلق");
       }
     },
   );

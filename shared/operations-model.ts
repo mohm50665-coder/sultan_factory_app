@@ -73,6 +73,7 @@ export interface OpMovement {
   name: string;
   size: string;
   color: string;
+  colorNumber?: string;
   grade: "first" | "second";
   pairs: number;
   type: "in" | "sale" | "return" | "correction_in" | "correction_out";

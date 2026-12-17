@@ -13,6 +13,7 @@ import {
 } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import { orderReceiptParts } from "../../shared/operations-order-input";
+import { orderTechnicalSpecifications } from "../../shared/operations-order-composition";
 import { Button, Notice, Row, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
 
@@ -321,12 +322,23 @@ export function RecordPrint({
   if (record.kind === "production_order") {
     delete printableData.durationHours;
     delete printableData.dueAt;
+    delete printableData.color;
+    delete printableData.colorNumber;
+    delete printableData.customer;
+    delete printableData.yarnComposition;
+    delete printableData.technicalSpecifications;
+    printableData["المواصفات الفنية"] =
+      orderTechnicalSpecifications(record.data.yarnComposition) || "غير مسجلة";
+    printableData["اسم اللون"] = record.data.color;
+    printableData["رقم اللون"] = record.data.colorNumber || "غير مسجل";
     const receipt = orderReceiptParts(record.data.dueAt);
     printableData["موعد الاستلام المطلوب"] = receipt.date
       ? `${receipt.date} ${receipt.time || "— لم يحدد الوقت"} — بتوقيت الرياض`
       : "غير مسجل";
     printableData["العميل طالب الإنتاج"] =
       record.data.customer?.name ?? "غير مسجل";
+    printableData["الشخص المسؤول"] =
+      record.data.customer?.responsible || "غير مسجل";
     printableData["جوال العميل"] = record.data.customer?.phone ?? "غير مسجل";
   }
   const detail = [

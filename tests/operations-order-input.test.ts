@@ -6,6 +6,8 @@ import {
   type OpData,
 } from "../shared/operations-model";
 import {
+  ORDER_SIZE_OPTIONS,
+  orderSizeOptions,
   orderReceiptAt,
   orderReceiptParts,
   validateOrderReceiptAt,
@@ -34,6 +36,7 @@ function data(overrides: OpData = {}): OpData {
     type: "رياضي",
     source: "warehouse",
     orderKind: "sample",
+    yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
     customer: { name: "عميل طالب الإنتاج", phone: "0500000000" },
     dueAt: orderReceiptAt("2026-12-22", "14:30"),
     signature,
@@ -145,6 +148,81 @@ describe("production order required customer and design", () => {
     ).toThrow();
     expect(state).toEqual(EMPTY_OP_STATE());
   });
+  it.each(["order.save", "order.submit"])(
+    "accepts three-field custom customer without commercial or email requirements: %s",
+    (action) => {
+      const chosen = {
+        name: "شركة العميل",
+        responsible: "مسؤول العميل",
+        phone: "0500000000",
+      };
+      const result = save({ source: "custom", customer: chosen }, action);
+      expect(result.record?.data.customer).toEqual(chosen);
+      expect(result.state.events[0].snapshot.customer).toEqual(chosen);
+      const orders = buildOperationsReport(
+        result.state,
+        "2026-12-17",
+        "2026-12-17",
+      ).sections.find((section) => section.id === "orders")!;
+      expect(orders.columns).toContain("الشخص المسؤول");
+      expect(orders.rows[0].values["الشخص المسؤول"]).toBe(chosen.responsible);
+    },
+  );
+  it.each(["warehouse", "representative", "custom"])(
+    "stores only requested customer fields for %s",
+    (source) => {
+      const chosen = {
+        name: "عميل",
+        responsible: "مسؤول",
+        phone: "0500000000",
+      };
+      const result = save({
+        source,
+        customer: {
+          ...chosen,
+          commercialName: "محذوف",
+          registration: "123",
+          taxNumber: "456",
+          email: "not-an-email",
+        },
+      });
+      expect(result.record?.data.customer).toEqual(chosen);
+    },
+  );
+  it("keeps historical audit data while pruning removed customer fields on an explicit edit", () => {
+    const original = save();
+    const legacy = {
+      ...data().customer,
+      responsible: "مسؤول قديم",
+      registration: "قديم",
+      email: "old@example.com",
+    };
+    original.state.records.find(
+      (record) => record.id === original.record!.id,
+    )!.data.customer = { ...legacy };
+    original.state.events[0].snapshot.customer = { ...legacy };
+    const updated = applyCommand(
+      original.state,
+      {
+        key: "customer-edit",
+        action: "order.submit",
+        id: original.record!.id,
+        version: original.record!.version,
+        data: { signature },
+      },
+      actor,
+      now,
+      { productionReceiverId: 2 },
+    );
+    expect(updated.record?.data.customer).toEqual({
+      name: legacy.name,
+      responsible: legacy.responsible,
+      phone: legacy.phone,
+    });
+    expect(updated.state.events[0].snapshot.customer).toEqual(legacy);
+    expect(updated.record?.reference).toBe(original.record?.reference);
+    expect(updated.record?.createdAt).toBe(original.record?.createdAt);
+  });
   it("preserves legacy duration only for backward-compatible callers, not as a required field", () => {
     expect(save({ durationHours: 48 }).record?.data.durationHours).toBe(48);
     const original = save().record!;
@@ -192,7 +270,11 @@ describe("production order required customer and design", () => {
 });
 
 describe("sales shortage production receipt and design", () => {
-  function shortage(attachments: unknown = [], overrides: OpData = {}) {
+  function shortage(
+    attachments: unknown = [],
+    overrides: OpData = {},
+    sourceCustomer: OpData = data().customer,
+  ) {
     const state = EMPTY_OP_STATE();
     state.records.push({
       id: "sales-input-test",
@@ -205,7 +287,7 @@ describe("sales shortage production receipt and design", () => {
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
       data: {
-        customer: data().customer,
+        customer: sourceCustomer,
         attachments,
         signature,
         lines: [
@@ -257,6 +339,28 @@ describe("sales shortage production receipt and design", () => {
     expect(order.data.durationHours).toBeUndefined();
     expect(result.state.movements).toEqual([]);
   });
+  it("restricts only the generated production order and leaves the sales customer unchanged", () => {
+    const chosen = {
+      ...data().customer,
+      responsible: "مسؤول",
+      registration: "123",
+      taxNumber: "456",
+      email: "customer@example.com",
+    };
+    const result = shortage([design], {}, chosen);
+    expect(
+      result.state.records.find((record) => record.kind === "production_order")
+        ?.data.customer,
+    ).toEqual({
+      name: chosen.name,
+      responsible: chosen.responsible,
+      phone: chosen.phone,
+    });
+    expect(
+      result.state.records.find((record) => record.kind === "sales_order")?.data
+        .customer,
+    ).toEqual(chosen);
+  });
   it("accepts a newly uploaded design for the shortage", () => {
     const result = shortage([], { attachments: [design] });
     expect(
@@ -270,4 +374,202 @@ describe("sales shortage production receipt and design", () => {
     ));
   it("does not accept an explicitly removed design even when the sales order had one", () =>
     expect(() => shortage([design], { attachments: [] })).toThrow("المرفقات"));
+});
+
+describe("order composition server validation", () => {
+  it.each(["order.save", "order.submit"])(
+    "stores normalized proportions and derives specifications for %s",
+    (action) => {
+      const result = save(
+        {
+          yarnComposition: [
+            { name: "قطن ممشط", percentage: "٨٠" },
+            { name: "نايلون", percentage: "١٥" },
+            { name: "اسباندكس 70/40", percentage: "٥" },
+          ],
+          technicalSpecifications: "FORGED",
+        },
+        action,
+      );
+      expect(result.record?.data.yarnComposition).toEqual([
+        { name: "قطن ممشط", percentage: 80 },
+        { name: "نايلون", percentage: 15 },
+        { name: "اسباندكس 70/40", percentage: 5 },
+      ]);
+      expect(result.record?.data.technicalSpecifications).toBe(
+        "قطن ممشط 80% + نايلون 15% + اسباندكس 70/40 5%",
+      );
+      const orders = buildOperationsReport(
+        result.state,
+        "2026-12-17",
+        "2026-12-17",
+      ).sections.find((section) => section.id === "orders")!;
+      expect(orders.rows[0].values["المواصفات الفنية"]).toBe(
+        result.record?.data.technicalSpecifications,
+      );
+    },
+  );
+  it.each([
+    undefined,
+    [],
+    [{ name: "قطن ممشط", percentage: 99 }],
+    [
+      { name: "قطن ممشط", percentage: 100 },
+      { name: "نايلون", percentage: 1 },
+    ],
+    [
+      { name: "قطن ممشط", percentage: 50 },
+      { name: "قطن ممشط", percentage: 50 },
+    ],
+  ])(
+    "rejects API composition omission or invalid total without any write: %j",
+    (yarnComposition) => {
+      const state = EMPTY_OP_STATE();
+      expect(() =>
+        applyCommand(
+          state,
+          {
+            key: "invalid-composition",
+            action: "order.submit",
+            data: data({ yarnComposition }),
+          },
+          actor,
+          now,
+          { productionReceiverId: 2 },
+        ),
+      ).toThrow();
+      expect(state).toEqual(EMPTY_OP_STATE());
+    },
+  );
+  it("requires explicit composition when saving a legacy order, never inventing it from actual production weights", () => {
+    const original = save();
+    const stored = original.state.records.find(
+      (record) => record.id === original.record!.id,
+    )!;
+    delete stored.data.yarnComposition;
+    delete stored.data.technicalSpecifications;
+    const command = {
+      key: "legacy-composition",
+      action: "order.submit",
+      id: stored.id,
+      version: stored.version,
+      data: { signature },
+    };
+    expect(() =>
+      applyCommand(original.state, command, actor, now, {
+        productionReceiverId: 2,
+      }),
+    ).toThrow("100%");
+    const updated = applyCommand(
+      original.state,
+      {
+        ...command,
+        data: {
+          signature,
+          yarnComposition: [{ name: "بامبو", percentage: 100 }],
+        },
+      },
+      actor,
+      now,
+      { productionReceiverId: 2 },
+    );
+    expect(updated.record?.data.technicalSpecifications).toBe("بامبو 100%");
+    expect(updated.record?.reference).toBe(stored.reference);
+    expect(updated.record?.createdAt).toBe(stored.createdAt);
+    expect(
+      original.state.records.find((record) => record.id === stored.id)?.data
+        .yarnComposition,
+    ).toBeUndefined();
+  });
+});
+
+describe("order size choices and separate color number", () => {
+  it("uses the corrected FREE SIZE spelling and all requested choices once", () => {
+    expect(ORDER_SIZE_OPTIONS).toEqual([
+      "FREE SIZE",
+      "M",
+      "S",
+      "FLAT",
+      "XXS",
+      "XS",
+      "L",
+      "XL",
+      "طويل فوق الركبة",
+      "طويل تحت الركبة",
+      "طويل فوق الركبة مقصوص",
+      "طويل تحت الركبة مقصوص",
+      "رياضي تمارين (FREE SIZE)",
+    ]);
+    expect(new Set(ORDER_SIZE_OPTIONS).size).toBe(ORDER_SIZE_OPTIONS.length);
+    expect(orderSizeOptions()).toHaveLength(ORDER_SIZE_OPTIONS.length);
+    expect(orderSizeOptions("M")).toHaveLength(ORDER_SIZE_OPTIONS.length);
+    expect(orderSizeOptions("مقاس قديم").at(-1)).toEqual({
+      label: "مقاس قديم (مقاس محفوظ سابقًا)",
+      value: "مقاس قديم",
+    });
+  });
+  it.each(ORDER_SIZE_OPTIONS)(
+    "saves the selected size %s with an independent textual color code",
+    (size) => {
+      const result = save({ size, color: "كحلي", colorNumber: "0012-A" });
+      expect(result.record?.data).toMatchObject({
+        size,
+        color: "كحلي",
+        colorNumber: "0012-A",
+      });
+      expect(result.state.events[0].snapshot.colorNumber).toBe("0012-A");
+      expect(result.state.movements).toEqual([]);
+    },
+  );
+  it("permits a safe pre-production edit without changing the original number or prior event", () => {
+    const original = save({
+      color: "كحلي",
+      colorNumber: "0012",
+      size: "FREE SIZE",
+    });
+    const record = original.record!;
+    const changed = applyCommand(
+      original.state,
+      {
+        key: "edit-order-color",
+        action: "order.submit",
+        id: record.id,
+        version: record.version,
+        data: data({ color: "أبيض", colorNumber: "0003", size: "XS" }),
+      },
+      actor,
+      now,
+      { productionReceiverId: 2 },
+    );
+    expect(changed.record?.data).toMatchObject({
+      color: "أبيض",
+      colorNumber: "0003",
+      size: "XS",
+    });
+    expect(changed.record?.reference).toBe(record.reference);
+    expect(changed.record?.createdAt).toBe(record.createdAt);
+    expect(changed.state.events[0].snapshot.colorNumber).toBe("0012");
+  });
+  it.each([12, {}, null, "x".repeat(101)])(
+    "rejects a malformed color code rather than losing its original text: %j",
+    (colorNumber) => expect(() => save({ colorNumber })).toThrow("رقم اللون"),
+  );
+  it("does not invent a color number for legacy-compatible callers", () => {
+    expect(save().record?.data.colorNumber).toBeUndefined();
+    expect(save({ colorNumber: "" }).record?.data.colorNumber).toBe("");
+  });
+  it("prints separate color name and number in the order report from its actual event", () => {
+    const result = save({ color: "كحلي", colorNumber: "0012" });
+    const orders = buildOperationsReport(
+      result.state,
+      "2026-12-17",
+      "2026-12-17",
+    ).sections.find((section) => section.id === "orders")!;
+    expect(orders.columns).toContain("اسم اللون");
+    expect(orders.columns).toContain("رقم اللون");
+    expect(orders.rows[0].values).toMatchObject({
+      "اسم اللون": "كحلي",
+      "رقم اللون": "0012",
+    });
+  });
 });

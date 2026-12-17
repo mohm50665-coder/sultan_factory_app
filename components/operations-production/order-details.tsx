@@ -4,6 +4,7 @@ import type { OpRecord, OpSnapshot } from "../../shared/operations-model";
 import { orderKindLabel, pairsText } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import { orderReceiptParts } from "../../shared/operations-order-input";
+import { orderTechnicalSpecifications } from "../../shared/operations-order-composition";
 import { openOperationsFile } from "../../lib/operations-client";
 import { Button, Row } from "../operations-ui";
 import { Header, styles, time } from "./common";
@@ -57,8 +58,16 @@ export function OrderDetails({
       <Header record={record} snapshot={snapshot} />
       <Text style={styles.text}>
         نوع الأمر: {orderKindLabel(identity?.orderKind ?? data.orderKind)} ·{" "}
-        {data.name} · {data.size} · {data.color} · {data.type}
+        {data.name} · {data.size} · {data.type}
       </Text>
+      <Text style={styles.text}>
+        المواصفات الفنية:{" "}
+        {orderTechnicalSpecifications(data.yarnComposition) || "غير مسجلة"}
+      </Text>
+      <Text style={styles.text}>اسم اللون: {data.color}</Text>
+      {data.colorNumber != null && data.colorNumber !== "" ? (
+        <Text style={styles.text}>رقم اللون: {data.colorNumber}</Text>
+      ) : null}
       <Text style={styles.text}>
         {pairsText(Number(data.pairs ?? 0))} · المصدر:{" "}
         {sources[data.source] ?? data.source}
@@ -74,13 +83,9 @@ export function OrderDetails({
       {customer ? (
         <Text style={styles.text}>
           {[
-            ["name", "العميل"],
-            ["phone", "الجوال"],
-            ["commercialName", "الاسم التجاري"],
-            ["registration", "السجل التجاري"],
-            ["taxNumber", "الرقم الضريبي"],
-            ["email", "البريد الإلكتروني"],
-            ["responsible", "المسؤول عن الطلب"],
+            ["name", "اسم العميل"],
+            ["responsible", "الشخص المسؤول"],
+            ["phone", "رقم الجوال"],
           ]
             .filter(([field]) => customer[field])
             .map(([field, label]) => `${label}: ${customer[field]}`)

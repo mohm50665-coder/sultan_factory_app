@@ -103,10 +103,41 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     page.get_by_role("button", name="نوع أمر الإنتاج", exact=True).click()
     page.get_by_role("button", name="عينة", exact=True).click()
     page.get_by_label("اسم المنتج", exact=True).fill("عينة اختبار المسار")
-    page.get_by_label("المقاس", exact=True).fill("M")
-    page.get_by_label("اللون", exact=True).fill("أبيض")
+    expect(page.get_by_role("button", name="المقاس", exact=True)).to_contain_text("اختر من القائمة")
+    page.get_by_role("button", name="المقاس", exact=True).click()
+    page.get_by_role("button", name="FREE SIZE", exact=True).click()
+    expect(page.get_by_role("button", name="المقاس", exact=True)).to_contain_text("FREE SIZE")
+    page.get_by_role("button", name="المقاس", exact=True).click()
+    page.get_by_role("button", name="M", exact=True).click()
+    page.get_by_label("اسم اللون", exact=True).fill("أبيض")
+    page.get_by_label("رقم اللون", exact=True).fill("0012")
+    page.get_by_label("درزن", exact=True).fill("1.11")
+    expect(page.get_by_label("زوج", exact=True)).to_have_value("23")
+    page.get_by_label("زوج", exact=True).fill("13")
+    expect(page.get_by_label("درزن", exact=True)).to_have_value("1.1")
+    page.get_by_label("زوج", exact=True).fill("24")
+    expect(page.get_by_label("درزن", exact=True)).to_have_value("2")
     page.get_by_label("درزن", exact=True).fill("3")
-    page.get_by_label("زوج", exact=True).fill("0")
+    expect(page.get_by_label("زوج", exact=True)).to_have_value("36")
+    expected_composition = [
+        {"name": "قطن ممشط", "percentage": 80},
+        {"name": "نايلون", "percentage": 15},
+        {"name": "اسباندكس 70/40", "percentage": 5},
+    ]
+    technical_summary = "المواصفات الفنية: قطن ممشط 80% + نايلون 15% + اسباندكس 70/40 5%"
+    expect(page.get_by_role("button", name="نوع الخيط 1", exact=True)).to_contain_text("اختر من القائمة")
+    expect(page.get_by_label("النسبة المئوية 1", exact=True)).to_have_value("")
+    for index, component in enumerate(expected_composition, 1):
+        if index > 1:
+            page.get_by_role("button", name="إضافة نوع خيط", exact=True).click()
+        page.get_by_role("button", name=f"نوع الخيط {index}", exact=True).click()
+        page.get_by_role("button", name=component["name"], exact=True).click()
+        expect(page.get_by_role("button", name=f"نوع الخيط {index}", exact=True)).to_contain_text(component["name"])
+        expect(page.get_by_role("button", name="إغلاق", exact=True)).to_have_count(0)
+        page.get_by_label(f"النسبة المئوية {index}", exact=True).fill(str(component["percentage"]))
+    expect(page.get_by_text("مجموع النسب: 100%", exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(page.locator('input[aria-label="المواصفات الفنية"], textarea[aria-label="المواصفات الفنية"]')).to_have_count(0)
     receipt_date = page.get_by_label("تاريخ الاستلام المطلوب", exact=True)
     receipt_time = page.get_by_label("وقت الاستلام المطلوب", exact=True)
     expect(receipt_date).to_have_attribute("type", "date")
@@ -116,8 +147,13 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     expect(page.get_by_label("مدة التنفيذ بالساعات", exact=True)).to_have_count(0)
     receipt_date.fill("2026-12-22")
     receipt_time.fill("14:30")
+    page.get_by_role("button", name="مصدر الطلب", exact=True).click()
+    page.get_by_role("button", name="تصنيع خاص / عميل", exact=True).click()
     page.get_by_label("اسم العميل", exact=True).fill("عميل عينة اختبار")
-    page.get_by_label("الجوال", exact=True).fill("0500000000")
+    page.get_by_label("الشخص المسؤول", exact=True).fill("مسؤول عميل العينة")
+    page.get_by_label("رقم الجوال", exact=True).fill("0500000000")
+    for removed_label in ("الجوال", "الاسم التجاري", "السجل التجاري", "الرقم الضريبي", "البريد الإلكتروني", "المسؤول عن الطلب"):
+        expect(page.get_by_label(removed_label, exact=True)).to_have_count(0)
     page.get_by_label("تعليمات ومواصفات التنفيذ", exact=True).fill("تعليمات العينة كاملة لمدير الإنتاج")
     page.get_by_role("button", name="رسم التوقيع", exact=True).click()
     pad = page.get_by_text("وقّع هنا بإصبعك أو مؤشر الفأرة", exact=True).locator("..")
@@ -140,18 +176,44 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     selected.value.set_files(str(pdf))
     expect(page.get_by_role("button", name=pdf.name, exact=True)).to_be_visible(timeout=30000)
     assert len(uploads) == 1 and uploads[0]["mime"] == "application/pdf"
+    page.get_by_label("النسبة المئوية 1", exact=True).fill("79")
+    expect(page.get_by_text("مجموع النسب: 99%", exact=True)).to_be_visible()
+    page.get_by_role("button", name="حفظ وإرسال أمر الإنتاج", exact=True).click()
+    expect(page.get_by_text("مجموع نسب الخيوط يجب أن يساوي 100% بالضبط", exact=True)).to_be_visible()
+    assert not submit_requests, "A 99% composition must be rejected before order.submit"
+    expect(page.get_by_label("النسبة المئوية 1", exact=True)).to_have_value("79")
+    expect(page.get_by_label("اسم المنتج", exact=True)).to_have_value("عينة اختبار المسار")
+    expect(page.get_by_text("التوقيع الإلكتروني · محفوظ مع الإجراء", exact=False)).to_be_visible()
+    page.get_by_label("النسبة المئوية 1", exact=True).fill("80")
+    expect(page.get_by_text("مجموع النسب: 100%", exact=True)).to_be_visible()
     page.get_by_role("button", name="حفظ وإرسال أمر الإنتاج", exact=True).click()
     expect(page.get_by_text("طلب المواد الخام اختياري", exact=False)).to_be_visible(timeout=30000)
     assert len(submits) == 1 and len(submit_requests) == 1
     sent_data = submit_requests[0]["data"]
     assert "durationHours" not in sent_data and "receiptDate" not in sent_data and "receiptTime" not in sent_data
     assert sent_data["dueAt"] == "2026-12-22T11:30:00.000Z"
+    assert sent_data["size"] == "M" and sent_data["color"] == "أبيض" and sent_data["colorNumber"] == "0012"
+    assert sent_data["yarnComposition"] == expected_composition
+    expected_customer = {"name": "عميل عينة اختبار", "responsible": "مسؤول عميل العينة", "phone": "0500000000"}
+    assert list(sent_data["customer"]) == ["name", "responsible", "phone"]
+    assert sent_data["customer"] == expected_customer
     saved = submits[0]
     assert saved["status"] == "sent" and saved["assigneeId"] == 2 and saved["data"]["orderKind"] == "sample"
     assert saved["data"]["pairs"] == 36
-    assert saved["data"]["customer"]["name"] == "عميل عينة اختبار" and saved["data"]["customer"]["phone"] == "0500000000"
+    assert saved["reference"] and saved["data"]["orderNumber"] == saved["reference"]
+    assert saved["data"]["orderDate"] == saved["createdAt"]
+    assert saved["data"]["sentAt"] == saved["updatedAt"] and saved["data"]["sendCount"] == 1
+    assert saved["data"]["size"] == "M" and saved["data"]["color"] == "أبيض" and saved["data"]["colorNumber"] == "0012"
+    assert saved["data"]["yarnComposition"] == expected_composition
+    assert saved["data"]["technicalSpecifications"] == technical_summary.removeprefix("المواصفات الفنية: ")
+    assert set(saved["data"]["customer"]) == {"name", "responsible", "phone"}
+    assert saved["data"]["customer"] == expected_customer
     assert saved["data"]["dueAt"] == sent_data["dueAt"]
     assert saved["data"]["attachments"][0]["key"] == uploads[0]["key"]
+    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    page.get_by_role("button", name="أوامر الإنتاج", exact=True).click()
+    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    page.get_by_role("button", name="عهدة الإنتاج والمواد الخام", exact=True).click()
     expect(page.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True)).to_be_visible()
     Path(".webdev/validation").mkdir(parents=True, exist_ok=True)
     page.screenshot(path=".webdev/validation/order-sample-saved-to-production.png", full_page=True)
@@ -165,6 +227,11 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     expect(director.get_by_text("تعليمات العينة كاملة لمدير الإنتاج", exact=False)).to_be_visible()
     expect(director.get_by_text("موعد الاستلام المطلوب:", exact=False)).to_be_visible()
     expect(director.get_by_text("عميل عينة اختبار", exact=False)).to_be_visible()
+    expect(director.get_by_text("الشخص المسؤول: مسؤول عميل العينة", exact=False)).to_be_visible()
+    expect(director.get_by_text("رقم الجوال: 0500000000", exact=False)).to_be_visible()
+    expect(director.get_by_text("اسم اللون: أبيض", exact=True)).to_be_visible()
+    expect(director.get_by_text("رقم اللون: 0012", exact=True)).to_be_visible()
+    expect(director.get_by_text(technical_summary, exact=True)).to_be_visible()
     expect(director.get_by_role("button", name=f"فتح المرفق: {pdf.name}", exact=True)).to_be_visible()
     director.get_by_role("button", name=f"طلب مواد خام للأمر {saved['reference']}", exact=True).click()
     expect(director.get_by_role("button", name="أمر الإنتاج المرتبط", exact=True)).to_contain_text(saved["reference"])
@@ -176,5 +243,5 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     director.get_by_role("button", name="الوردية", exact=True).first.click()
     director.get_by_role("button", name="صباحية", exact=True).click()
     assert not errors, json.dumps(errors)
-    print(json.dumps({"actualManagedPreview": True, "allApiRequestsIsolated": True, "externalStorageIsolated": True, "rtlIconOrderThreeSizes": True, "emptySeparateReceiptPickers": True, "riyadhReceiptDateTime": sent_data["dueAt"], "requiredCustomerSaved": True, "missingDesignBlockedBeforeApi": True, "pdfUploadedThroughAttachments": len(uploads), "durationAbsentFromPayload": True, "sampleSaveAndSendOnce": True, "fullDetailsInDirectorInbox": True, "optionalMaterialsPrefilled": True, "directExecutionOrderPrefilled": True, "runtimeErrors": 0, "factoryWrites": 0}, ensure_ascii=False))
+    print(json.dumps({"actualManagedPreview": True, "allApiRequestsIsolated": True, "externalStorageIsolated": True, "rtlIconOrderThreeSizes": True, "emptySeparateReceiptPickers": True, "riyadhReceiptDateTime": sent_data["dueAt"], "requiredCustomerSaved": True, "customerKeysExactlyThree": True, "customerResponsibleInDirectorInbox": True, "missingDesignBlockedBeforeApi": True, "composition99BlockedBeforeApi": True, "composition100Saved": expected_composition, "derivedTechnicalSummaryReadOnly": True, "savedTechnicalSummaryOnCardAndDetails": True, "technicalSummaryInDirectorInbox": True, "pdfUploadedThroughAttachments": len(uploads), "durationAbsentFromPayload": True, "sampleSaveAndSendOnce": True, "fullDetailsInDirectorInbox": True, "optionalMaterialsPrefilled": True, "directExecutionOrderPrefilled": True, "runtimeErrors": 0, "factoryWrites": 0}, ensure_ascii=False))
     browser.close()

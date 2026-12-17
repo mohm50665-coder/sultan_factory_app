@@ -978,6 +978,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
       "private-order",
       {
         ...copiedIdentity,
+        yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
         orderNumber: "رقم مزور",
         orderDate: `${day}T10:00:00Z`,
         pairs: 29,
@@ -1056,6 +1057,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
       "production_order",
       "partial-order",
       {
+        yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
         pairs: 12,
         storedPairs: 6,
         remainingPairs: 6,
@@ -1065,7 +1067,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
     const legacy = record(
       "production_order",
       "legacy-order",
-      { pairs: 12 },
+      { pairs: 12, yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] },
       {
         status: "sent",
         createdAt: `${day}T08:00:00Z`,
@@ -1164,6 +1166,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
         {
           name: "اسم خاص غير مخول",
           instructions: "تعليمات خاصة غير مخولة",
+          yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
         },
         { status: "draft", ownerId: 9 },
       );
@@ -1307,7 +1310,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
     const parent = record(
       "production_order",
       copiedIdentity.orderId,
-      { secret: "طلب خاص غير مخول" },
+      { secret: "طلب خاص غير مخول", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] },
       { status: "draft", ownerId: 9 },
     );
     const storage = record(
@@ -1809,7 +1812,7 @@ describe("الأهداف — لا قيمة متحققة يدوية", () => {
     const state = machines();
     const b = state.records.at(-1)!;
     b.data.orderId = "o";
-    state.records.push(record("production_order", "o", { planId: "g" }));
+    state.records.push(record("production_order", "o", { planId: "g", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] }));
     state.events.push(
       event(b, "finish", "batch.finish", b.data.endedAt, { ...b.data }, 2),
     );

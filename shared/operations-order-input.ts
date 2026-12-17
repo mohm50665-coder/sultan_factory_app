@@ -1,3 +1,36 @@
+export const ORDER_SIZE_OPTIONS = [
+  "FREE SIZE",
+  "M",
+  "S",
+  "FLAT",
+  "XXS",
+  "XS",
+  "L",
+  "XL",
+  "طويل فوق الركبة",
+  "طويل تحت الركبة",
+  "طويل فوق الركبة مقصوص",
+  "طويل تحت الركبة مقصوص",
+  "رياضي تمارين (FREE SIZE)",
+] as const;
+
+/** Old saved sizes stay editable without rewriting their historical identity. */
+export function orderSizeOptions(
+  current?: unknown,
+): { label: string; value: string }[] {
+  const options = ORDER_SIZE_OPTIONS.map((value) => ({
+    label: String(value),
+    value: String(value),
+  }));
+  if (
+    typeof current === "string" &&
+    current &&
+    !options.some((option) => option.value === current)
+  )
+    options.push({ label: `${current} (مقاس محفوظ سابقًا)`, value: current });
+  return options;
+}
+
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const CLOCK = /^([01]\d|2[0-3]):[0-5]\d$/;
 function validDay(value: string): boolean {

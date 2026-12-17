@@ -4,6 +4,10 @@ import {
 } from "./operations-order-tracking";
 import { validateOrderReceiptAt } from "./operations-order-input";
 import {
+  validateOrderComposition,
+  orderTechnicalSpecifications,
+} from "./operations-order-composition";
+import {
   OP_MODULES,
   PRODUCT_TYPES,
   STAGE_NAMES,
@@ -386,6 +390,23 @@ function customer(data: OpData) {
   data.customer.name = text(data.customer.name, "العميل");
   data.customer.phone = text(data.customer.phone, "الهاتف", 50);
 }
+function productionOrderCustomer(data: OpData) {
+  customer(data);
+  data.customer = fields(data.customer, ["name", "responsible", "phone"]);
+  if (data.customer.responsible !== undefined) {
+    check(
+      typeof data.customer.responsible === "string" &&
+        data.customer.responsible.length <= 200,
+      "الشخص المسؤول يجب أن يكون نصًا لا يتجاوز 200 حرف",
+    );
+    data.customer.responsible = data.customer.responsible.trim();
+  }
+  if (data.source === "custom")
+    data.customer.responsible = text(
+      data.customer.responsible,
+      "الشخص المسؤول",
+    );
+}
 function requestedReceiptAt(value: unknown): string {
   try {
     return validateOrderReceiptAt(value);
@@ -727,6 +748,7 @@ export function applyCommand(
         ? (productionOrderIdentity(state.records, get(batchId, "batch")) ?? {})
         : {}),
       ...fields(data, [
+        "colorNumber",
         "salesOrderId",
         "salesLineIndex",
         "invoiceId",
@@ -753,6 +775,7 @@ export function applyCommand(
         name: batch.data.name,
         size: batch.data.size,
         color: batch.data.color,
+        ...fields(batch.data, ["colorNumber"]),
         type: batch.data.type,
         image: batch.data.image,
         planId: batch.data.planId,
@@ -1060,6 +1083,8 @@ export function applyCommand(
         "name",
         "size",
         "color",
+        "colorNumber",
+        "yarnComposition",
         "pairs",
         "type",
         "source",
@@ -1087,6 +1112,25 @@ export function applyCommand(
       data.instructions = data.instructions.trim();
     }
     product(data);
+    if (data.colorNumber !== undefined) {
+      check(
+        typeof data.colorNumber === "string" && data.colorNumber.length <= 100,
+        "رقم اللون يجب أن يكون نصًا لا يتجاوز 100 حرف",
+      );
+      data.colorNumber = data.colorNumber.trim();
+    }
+    try {
+      data.yarnComposition = validateOrderComposition(data.yarnComposition);
+      data.technicalSpecifications = orderTechnicalSpecifications(
+        data.yarnComposition,
+      );
+    } catch (error) {
+      fail(
+        error instanceof Error
+          ? error.message
+          : "تركيب الخيوط غير صالح؛ المجموع المطلوب 100%",
+      );
+    }
     pairs(data.pairs);
     check(data.pairs > 0, "كمية الأمر مطلوبة");
     check(
@@ -1099,21 +1143,7 @@ export function applyCommand(
     validateOperationsSignature(data.signature);
     attachments(data, true);
     linkPlan(data);
-    customer(data);
-    if (data.source === "custom") {
-      for (const field of [
-        "commercialName",
-        "registration",
-        "taxNumber",
-        "email",
-        "responsible",
-      ])
-        text(data.customer[field], field);
-      check(
-        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.customer.email),
-        "البريد الإلكتروني غير صالح",
-      );
-    }
+    productionOrderCustomer(data);
     record = save("production_order", data);
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
@@ -1324,6 +1354,7 @@ export function applyCommand(
         shiftId: d.shiftId,
         orderId: order.id,
         ...fields(order.data, [
+          "colorNumber",
           "salesOrderId",
           "salesLineIndex",
           "targetIdentity",
@@ -1531,6 +1562,7 @@ export function applyCommand(
           name: record!.data.name,
           size: record!.data.size,
           color: record!.data.color,
+          ...fields(record!.data, ["colorNumber"]),
           type: record!.data.type,
           packPairs: d.packPairs,
           price: d.price,
@@ -1800,7 +1832,11 @@ export function applyCommand(
         pairs: count,
         type: d.type,
         source: "representative",
-        customer: record!.data.customer,
+        customer: fields(record!.data.customer, [
+          "name",
+          "responsible",
+          "phone",
+        ]),
         dueAt,
         signature: sourceSignature,
         attachments: design.attachments,

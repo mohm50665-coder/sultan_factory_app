@@ -38,8 +38,17 @@ const worker = (id: number, department: string): OpActor => ({
   isActive: 1,
 });
 const initialTime = new Date("2026-12-17T13:00:00.000Z");
-const orderAttachment = { key: "private/operations/1/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
-function fixture(count = 36, orderKind = "product", type = "رياضي") {
+const orderAttachment = {
+  key: "private/operations/1/order-design.pdf",
+  name: "تصميم اختبار.pdf",
+  mime: "application/pdf",
+};
+function fixture(
+  count = 36,
+  orderKind = "product",
+  type = "رياضي",
+  colorNumber?: string,
+) {
   let state = EMPTY_OP_STATE(),
     index = 0;
   const history: OpCommand[] = [];
@@ -72,10 +81,12 @@ function fixture(count = 36, orderKind = "product", type = "رياضي") {
     name: "منتج تتبع",
     size: "M",
     color: "أبيض",
+    ...(colorNumber !== undefined ? { colorNumber } : {}),
     pairs: count,
     type,
     orderKind,
     source: "warehouse",
+    yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
     customer: { name: "عميل اختبار", phone: "0500000000" },
     dueAt: "2026-12-22T11:30:00.000Z",
     signature,
@@ -96,6 +107,7 @@ function fixture(count = 36, orderKind = "product", type = "رياضي") {
       orderNumber: "FORGED",
       orderDate: "2000-01-01",
       orderKind: "FORGED",
+      colorNumber: "FORGED-CLIENT-COLOR",
     });
     run(
       "batch.finish",
@@ -278,6 +290,38 @@ describe("production order number, date and warehouse completion", () => {
       );
       expect(() =>
         h.run("order.submit", { ...completed.data }, completed),
+      ).toThrow("حالة السجل");
+    },
+  );
+  it.each(["رياضي", "مانع انزلاق"])(
+    "copies color number only from the source order through %s and stock entry",
+    (type) => {
+      const h = fixture(12, "product", type, "0012");
+      const { batch, stage } = h.batch(12);
+      expect(batch.data.colorNumber).toBe("0012");
+      for (const record of h.state.records.filter((r) =>
+        ["batch", "stage"].includes(r.kind),
+      )) {
+        expect(record.data.color).toBe("أبيض");
+        expect(record.data.colorNumber).toBe("0012");
+      }
+      const label = h.label(stage);
+      expect(label.data.colorNumber).toBe("0012");
+      h.transfer(stage, [label]);
+      expect(h.state.movements[0]).toMatchObject({
+        color: "أبيض",
+        colorNumber: "0012",
+        pairs: 12,
+      });
+      const replay = applyCommand(h.state, h.history.at(-1)!, admin);
+      expect(replay.state.movements).toHaveLength(1);
+      expect(replay.state).toEqual(h.state);
+      expect(() =>
+        h.run(
+          "order.submit",
+          { ...h.current(h.order).data, colorNumber: "9999" },
+          h.current(h.order),
+        ),
       ).toThrow("حالة السجل");
     },
   );
@@ -477,8 +521,18 @@ describe.skipIf(!isolated)(
         );
       db = drizzle(pool) as unknown as OperationsDatabase;
       await ensureOperationsSchema(db);
-      await pool.query("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))");
-      await pool.query("INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (?,?,?,?,0)", [orderAttachment.key, admin.id, orderAttachment.name, orderAttachment.mime]);
+      await pool.query(
+        "CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))",
+      );
+      await pool.query(
+        "INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (?,?,?,?,0)",
+        [
+          orderAttachment.key,
+          admin.id,
+          orderAttachment.name,
+          orderAttachment.mime,
+        ],
+      );
     }, 60000);
     beforeEach(async () => {
       for (const table of ["op_documents", "op_events", "op_movements"])
@@ -503,7 +557,7 @@ describe.skipIf(!isolated)(
       }
     }
     async function replayUntilTransfer(type = "رياضي") {
-      const h = fixture(18, "sample", type),
+      const h = fixture(18, "sample", type, "0012"),
         { stage } = h.batch(12, 6);
       h.transfer(stage, [h.label(stage), h.label(stage, "second", 6)]);
       const last = h.history.at(-1)!;
@@ -523,8 +577,18 @@ describe.skipIf(!isolated)(
           order = after.records.find((r) => r.id === orderId)!;
         expect(order).toMatchObject({
           status: "completed",
-          data: { storedPairs: 18, remainingPairs: 0, attachments: [orderAttachment] },
+          data: {
+            storedPairs: 18,
+            remainingPairs: 0,
+            attachments: [orderAttachment],
+            yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+            technicalSpecifications: "قطن ممشط 100%",
+          },
         });
+        for (const record of after.records.filter((r) =>
+          ["production_order", "batch", "stage", "label"].includes(r.kind),
+        ))
+          expect(record.data.colorNumber).toBe("0012");
         expect(order.data.completedAt).toBe(
           after.records.find((r) => r.id === stageId)?.data.transferredAt,
         );
@@ -538,6 +602,7 @@ describe.skipIf(!isolated)(
             orderId,
             orderNumber: order.reference,
             orderDate: order.createdAt,
+            colorNumber: "0012",
           });
         const retry = await runOperationsCommand(last, admin, db);
         expect(retry.idempotent).toBe(true);

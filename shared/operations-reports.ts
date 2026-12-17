@@ -13,6 +13,7 @@ import {
   type ProductionOrderIdentity,
 } from "./operations-order-tracking";
 import { orderReceiptParts } from "./operations-order-input";
+import { orderTechnicalSpecifications } from "./operations-order-composition";
 
 export type ReportFilters = {
   machineId?: string;
@@ -139,7 +140,10 @@ function orderRequesterValues(data: OpData): ReportRow["values"] {
   const { date, time } = orderReceiptParts(data.dueAt);
   return {
     "العميل طالب الإنتاج": text(data.customer?.name) || null,
+    "الشخص المسؤول": text(data.customer?.responsible) || null,
     "جوال العميل": text(data.customer?.phone) || null,
+    "المواصفات الفنية":
+      orderTechnicalSpecifications(data.yarnComposition) || null,
     "موعد الاستلام المطلوب": date
       ? `${date}${time ? ` ${time} — بتوقيت الرياض` : ""}`
       : null,
@@ -777,6 +781,8 @@ export function buildOperationsReport(
               المنتج: text(e.snapshot.name),
               المقاس: text(e.snapshot.size),
               اللون: text(e.snapshot.color),
+              "اسم اللون": text(e.snapshot.color),
+              "رقم اللون": text(e.snapshot.colorNumber) || null,
               ...orderRequesterValues(e.snapshot),
               "تعليمات التنفيذ": text(e.snapshot.instructions),
               "المطلوب (زوج)": nonnegative(e.snapshot.pairs),
@@ -815,6 +821,8 @@ export function buildOperationsReport(
             المنتج: text(r.data.name),
             المقاس: text(r.data.size),
             اللون: text(r.data.color),
+            "اسم اللون": text(r.data.color),
+            "رقم اللون": text(r.data.colorNumber) || null,
             ...orderRequesterValues(r.data),
             "تعليمات التنفيذ": text(r.data.instructions),
             "المطلوب (زوج)": nonnegative(r.data.pairs),
@@ -838,8 +846,11 @@ export function buildOperationsReport(
       "نوع الأمر",
       "المنتج",
       "المقاس",
-      "اللون",
+      "اسم اللون",
+      "رقم اللون",
+      "المواصفات الفنية",
       "العميل طالب الإنتاج",
+      "الشخص المسؤول",
       "جوال العميل",
       "موعد الاستلام المطلوب",
       "تعليمات التنفيذ",

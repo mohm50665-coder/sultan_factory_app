@@ -11,7 +11,13 @@ import type { OpRecord } from "../../shared/operations-model";
 import {
   orderReceiptAt,
   orderReceiptParts,
+  orderSizeOptions,
 } from "../../shared/operations-order-input";
+import {
+  orderTechnicalSpecifications,
+  validateOrderComposition,
+} from "../../shared/operations-order-composition";
+import type { OrderYarnComponent } from "../../shared/operations-order-composition";
 import { DateField } from "../date-field";
 import { TimeField } from "../time-field";
 import {
@@ -21,7 +27,6 @@ import {
   Empty,
   Field,
   Notice,
-  Quantity,
   Row,
   Select,
   Signature,
@@ -41,22 +46,22 @@ import {
 } from "./common";
 import { YarnPanel } from "./yarn";
 import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
+import { OrderQuantity } from "./order-quantity";
+import { OrderComposition } from "./order-composition";
 
 const customerFields = [
   ["name", "اسم العميل"],
-  ["phone", "الجوال"],
-  ["commercialName", "الاسم التجاري"],
-  ["registration", "السجل التجاري"],
-  ["taxNumber", "الرقم الضريبي"],
-  ["email", "البريد الإلكتروني"],
-  ["responsible", "المسؤول عن الطلب"],
+  ["responsible", "الشخص المسؤول"],
+  ["phone", "رقم الجوال"],
 ] as const;
 const blank = () => ({
   name: "",
   size: "",
   color: "",
+  colorNumber: "",
   pairs: 0,
   type: PRODUCT_TYPES[0],
+  yarnComposition: [{ name: "", percentage: "" }] as OrderYarnComponent[],
   source: "warehouse",
   customer: Object.fromEntries(customerFields.map(([field]) => [field, ""])),
   receiptDate: "",
@@ -88,7 +93,18 @@ function OrderForm({
     return {
       ...blank(),
       ...data,
-      customer: { ...blank().customer, ...record.data.customer },
+      yarnComposition:
+        Array.isArray(data.yarnComposition) && data.yarnComposition.length
+          ? data.yarnComposition.map((component: OrderYarnComponent) => ({
+              ...component,
+            }))
+          : blank().yarnComposition,
+      customer: Object.fromEntries(
+        customerFields.map(([field]) => [
+          field,
+          record.data.customer?.[field] ?? "",
+        ]),
+      ),
       receiptDate: receipt.date,
       receiptTime: receipt.time,
       assigneeId: String(record.assigneeId ?? ""),
@@ -133,19 +149,14 @@ function OrderForm({
   const validate = () => {
     requireText(form.name, "اسم المنتج");
     requireText(form.size, "المقاس");
-    requireText(form.color, "اللون");
+    requireText(form.color, "اسم اللون");
     if (!integer(form.pairs) || form.pairs <= 0)
       throw new Error("عدد الأزواج يجب أن يكون عددًا صحيحًا موجبًا");
     const dueAt = orderReceiptAt(form.receiptDate, form.receiptTime);
     requireText(form.customer.name, "اسم العميل");
-    requireText(form.customer.phone, "جوال العميل");
-    if (form.source === "custom") {
-      customerFields
-        .filter(([field]) => !["name", "phone"].includes(field))
-        .forEach(([field, label]) => requireText(form.customer[field], label));
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.customer.email))
-        throw new Error("أدخل بريدًا إلكترونيًا صالحًا للعميل");
-    }
+    requireText(form.customer.phone, "رقم الجوال");
+    if (form.source === "custom")
+      requireText(form.customer.responsible, "الشخص المسؤول");
     if (!Array.isArray(form.attachments) || !form.attachments.length)
       throw new Error(
         "التصميم أو صورة المنتج إلزامي؛ أرفق صورة من الجهاز أو الكاميرا أو ملف PDF قبل الحفظ",
@@ -155,11 +166,17 @@ function OrderForm({
       throw new Error(
         "الهدف المختار غير متاح أو لا يطابق المنتج والنوع والمسؤول؛ اختر هدفًا مطابقًا أو ألغ الربط",
       );
+    const yarnComposition = validateOrderComposition(form.yarnComposition);
     const { receiptDate: _date, receiptTime: _time, ...payload } = form;
     return {
       ...payload,
+      yarnComposition,
       planId: form.planId || null,
-      customer: form.customer,
+      customer: {
+        name: form.customer.name,
+        responsible: form.customer.responsible,
+        phone: form.customer.phone,
+      },
       name: form.name.trim(),
       dueAt,
       ...(form.assigneeId
@@ -198,20 +215,25 @@ function OrderForm({
           value={form.name}
           onChange={(value) => update("name", value)}
         />
-        <Field
+        <Select
           label="المقاس"
           value={form.size}
           onChange={(value) => update("size", value)}
+          options={orderSizeOptions(form.size)}
         />
         <Field
-          label="اللون"
+          label="اسم اللون"
           value={form.color}
           onChange={(value) => update("color", value)}
         />
+        <Field
+          label="رقم اللون"
+          value={form.colorNumber}
+          onChange={(value) => update("colorNumber", value)}
+        />
       </Row>
       <Row>
-        <Quantity
-          label="الكمية بالأزواج"
+        <OrderQuantity
           value={form.pairs}
           onChange={(value) => update("pairs", value)}
         />
@@ -221,19 +243,24 @@ function OrderForm({
           onChange={(value) => update("type", value)}
           options={PRODUCT_TYPES.map((value) => ({ label: value, value }))}
         />
-        <Select
-          label="مصدر الطلب"
-          value={form.source}
-          onChange={(value) => update("source", value)}
-          options={[
-            { label: "المستودع", value: "warehouse" },
-            { label: "المندوب", value: "representative" },
-            { label: "تصنيع خاص / عميل", value: "custom" },
-          ]}
-        />
       </Row>
+      <OrderComposition
+        value={form.yarnComposition}
+        onChange={(value) => update("yarnComposition", value)}
+      />
+      <Select
+        label="مصدر الطلب"
+        value={form.source}
+        onChange={(value) => update("source", value)}
+        options={[
+          { label: "المستودع", value: "warehouse" },
+          { label: "المندوب", value: "representative" },
+          { label: "تصنيع خاص / عميل", value: "custom" },
+        ]}
+      />
       <Text style={styles.muted}>
-        {pairsText(form.pairs)} · الأسعار والفواتير ليست جزءًا من أمر الإنتاج.
+        {integer(form.pairs) ? pairsText(form.pairs) : "أدخل كمية صحيحة"} ·
+        الأسعار والفواتير ليست جزءًا من أمر الإنتاج.
       </Text>
       <Text style={styles.title}>موعد الاستلام المطلوب — بتوقيت الرياض</Text>
       <Row>
@@ -282,13 +309,7 @@ function OrderForm({
             key={field}
             label={label}
             value={form.customer[field] ?? ""}
-            keyboardType={
-              field === "phone"
-                ? "phone-pad"
-                : field === "email"
-                  ? "email-address"
-                  : "default"
-            }
+            keyboardType={field === "phone" ? "phone-pad" : "default"}
             onChange={(value) =>
               update("customer", { ...form.customer, [field]: value })
             }
@@ -412,9 +433,19 @@ function OrderCard(
             نوع الأمر: {orderKindLabel(record.data.orderKind)}
           </Text>
           <Text style={styles.text}>
-            {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
-            {record.data.type}
+            {record.data.name} · {record.data.size} · {record.data.type}
           </Text>
+          <Text style={styles.text}>
+            المواصفات الفنية:{" "}
+            {orderTechnicalSpecifications(record.data.yarnComposition) ||
+              "غير مسجلة"}
+          </Text>
+          <Text style={styles.text}>اسم اللون: {record.data.color}</Text>
+          {record.data.colorNumber != null && record.data.colorNumber !== "" ? (
+            <Text style={styles.text}>
+              رقم اللون: {record.data.colorNumber}
+            </Text>
+          ) : null}
           <Text style={styles.text}>
             {pairsText(Number(record.data.pairs ?? 0))} · موعد الاستلام المطلوب:{" "}
             {orderReceiptTime(record.data.dueAt)} · بتوقيت الرياض
@@ -426,10 +457,15 @@ function OrderCard(
               : "لم يتم التسليم بعد"}
           </Text>
           <OrderWarehouseProgress record={record} />
-          {record.data.customer?.name ? (
+          {record.data.customer ? (
             <Text style={styles.text}>
-              صاحب الطلب: {record.data.customer.name} ·{" "}
-              {record.data.customer.phone}
+              {customerFields
+                .filter(([field]) => record.data.customer[field])
+                .map(
+                  ([field, label]) =>
+                    `${label}: ${record.data.customer[field]}`,
+                )
+                .join(" · ")}
             </Text>
           ) : null}
           {record.data.instructions ? (
