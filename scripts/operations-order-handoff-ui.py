@@ -21,6 +21,7 @@ if not origin.hostname or not origin.hostname.startswith("8328-") or not origin.
     raise SystemExit("Provide the managed Preview origin returned by project config")
 expected_host = origin.hostname.replace("8328-", "3000-", 1)
 submits, submit_requests, uploads, errors, dispatch_errors = [], [], [], [], []
+action_records, action_requests, actor_headers = {}, {}, {}
 
 def route_api(route):
     requested = urlparse(route.request.url)
@@ -30,7 +31,14 @@ def route_api(route):
     response = route.fetch(url=target, headers=headers)
     if requested.path == "/api/trpc/operations.command":
         payload = route.request.post_data_json
-        if payload.get("json", {}).get("action") == "order.submit":
+        current = payload.get("json", {})
+        action = current.get("action", "")
+        body = response.json()
+        action_requests.setdefault(action, []).append(current)
+        actor_headers[action] = headers
+        if body.get("result"):
+            action_records.setdefault(action, []).append(body["result"]["data"]["json"]["record"])
+        if current.get("action") == "order.submit":
             submit_requests.append(payload["json"])
             body = response.json()
             if body.get("result"):
@@ -55,6 +63,18 @@ def login(page, username):
     page.get_by_placeholder("أدخل كلمة المرور").fill("Sultan-Test-Only-2026!")
     page.get_by_text("تسجيل الدخول", exact=True).click()
     expect(page.get_by_role("button", name="أمر إنتاج", exact=True)).to_be_visible(timeout=30000)
+
+def sign(page):
+    page.get_by_role("button", name="رسم التوقيع", exact=True).first.click()
+    pad = page.get_by_text("وقّع هنا بإصبعك أو مؤشر الفأرة", exact=True).locator("..")
+    pad.scroll_into_view_if_needed()
+    box = pad.bounding_box()
+    assert box
+    page.mouse.move(box["x"] + 25, box["y"] + 40)
+    page.mouse.down()
+    page.mouse.move(box["x"] + 130, box["y"] + 65, steps=12)
+    page.mouse.up()
+    page.get_by_text("اعتماد التوقيع", exact=True).click()
 
 def write_test_pdf(path):
     """A tiny valid synthetic PDF, selected by the real device file picker."""
@@ -102,14 +122,13 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     page.get_by_role("button", name="أمر إنتاج جديد", exact=True).click()
     page.get_by_role("button", name="نوع أمر الإنتاج", exact=True).click()
     page.get_by_role("button", name="عينة", exact=True).click()
-    page.get_by_label("اسم المنتج", exact=True).fill("عينة اختبار المسار")
-    expect(page.get_by_role("button", name="المقاس", exact=True)).to_contain_text("اختر من القائمة")
-    page.get_by_role("button", name="المقاس", exact=True).click()
-    page.get_by_role("button", name="FREE SIZE", exact=True).click()
-    expect(page.get_by_role("button", name="المقاس", exact=True)).to_contain_text("FREE SIZE")
-    page.get_by_role("button", name="المقاس", exact=True).click()
-    page.get_by_role("button", name="M", exact=True).click()
-    page.get_by_label("اسم اللون", exact=True).fill("أبيض")
+    page.get_by_label("بحث عن منتج محفوظ", exact=True).fill("عينة")
+    page.get_by_role("button", name="المنتج المحفوظ", exact=True).click()
+    page.get_by_role("button", name="عينة اختبار المسار · M · أبيض · النوع غير مسجل · الإصدار 1", exact=True).click()
+    expect(page.get_by_text("اسم المنتج: عينة اختبار المسار", exact=True)).to_be_visible()
+    expect(page.get_by_text("المقاس: M", exact=True)).to_be_visible()
+    page.get_by_role("button", name="نوع المنتج", exact=True).click()
+    page.get_by_role("button", name="رياضي", exact=True).click()
     page.get_by_label("رقم اللون", exact=True).fill("0012")
     page.get_by_label("درزن", exact=True).fill("1.11")
     expect(page.get_by_label("زوج", exact=True)).to_have_value("23")
@@ -182,13 +201,14 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     expect(page.get_by_text("مجموع نسب الخيوط يجب أن يساوي 100% بالضبط", exact=True)).to_be_visible()
     assert not submit_requests, "A 99% composition must be rejected before order.submit"
     expect(page.get_by_label("النسبة المئوية 1", exact=True)).to_have_value("79")
-    expect(page.get_by_label("اسم المنتج", exact=True)).to_have_value("عينة اختبار المسار")
+    expect(page.get_by_text("اسم المنتج: عينة اختبار المسار", exact=True)).to_be_visible()
     expect(page.get_by_text("التوقيع الإلكتروني · محفوظ مع الإجراء", exact=False)).to_be_visible()
     page.get_by_label("النسبة المئوية 1", exact=True).fill("80")
     expect(page.get_by_text("مجموع النسب: 100%", exact=True)).to_be_visible()
-    page.get_by_role("button", name="حفظ وإرسال أمر الإنتاج", exact=True).click()
+    with page.expect_response(lambda response: "/api/trpc/operations.command" in response.url, timeout=30000):
+        page.get_by_role("button", name="حفظ وإرسال أمر الإنتاج", exact=True).click()
     expect(page.get_by_text("طلب المواد الخام اختياري", exact=False)).to_be_visible(timeout=30000)
-    assert len(submits) == 1 and len(submit_requests) == 1
+    assert len(submits) == 1 and len(submit_requests) == 1, json.dumps({"submits":len(submits), "requests":len(submit_requests), "dispatchErrors":dispatch_errors},ensure_ascii=False)
     sent_data = submit_requests[0]["data"]
     assert "durationHours" not in sent_data and "receiptDate" not in sent_data and "receiptTime" not in sent_data
     assert sent_data["dueAt"] == "2026-12-22T11:30:00.000Z"
@@ -233,6 +253,15 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     expect(director.get_by_text("رقم اللون: 0012", exact=True)).to_be_visible()
     expect(director.get_by_text(technical_summary, exact=True)).to_be_visible()
     expect(director.get_by_role("button", name=f"فتح المرفق: {pdf.name}", exact=True)).to_be_visible()
+    expect(director.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True)).to_be_disabled()
+    director.get_by_role("button", name="استلام أمر الإنتاج", exact=True).click()
+    sign(director)
+    director.get_by_role("button", name="تأكيد استلام أمر الإنتاج", exact=True).click()
+    expect(director.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True)).to_be_enabled(timeout=20000)
+    received = action_records["order.receive"][0]
+    assert received["data"]["receivedBy"] == 2 and received["data"]["receivedAt"]
+    assert received["data"]["receivedSendCount"] == received["data"]["sendCount"] == 1
+    assert saved["data"]["productSnapshot"]["legacyProductId"] == 101
     director.get_by_role("button", name=f"طلب مواد خام للأمر {saved['reference']}", exact=True).click()
     expect(director.get_by_role("button", name="أمر الإنتاج المرتبط", exact=True)).to_contain_text(saved["reference"])
     director.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True).click()
@@ -242,6 +271,74 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     director.get_by_role("button", name="RB1", exact=True).click()
     director.get_by_role("button", name="الوردية", exact=True).first.click()
     director.get_by_role("button", name="صباحية", exact=True).click()
+    sign(director)
+    director.get_by_role("button", name="بدء المنتجات المحددة الآن", exact=True).click()
+    expect(director.get_by_role("button", name="حفظ الكميات وإنهاء التشغيل الآن", exact=True)).to_be_visible(timeout=20000)
+    director.get_by_role("button", name="إخفاء البدء", exact=True).click()
+    weights = director.get_by_label("وزن المكون بالجرام", exact=True)
+    rates = director.get_by_label("سعر الكيلو للمكون (ر.س — اختياري)", exact=True)
+    assert weights.count() == 3
+    for index, (grams, price) in enumerate((("8", "20"), ("1.5", "30"), ("0.5", "40"))):
+        expect(weights.nth(index)).to_have_value(grams)
+        rates.nth(index).fill(price)
+    director.get_by_label("تكلفة تصنيع الزوج (ر.س — اختياري)", exact=True).fill("0.3")
+    director.get_by_label("الهدر بالجرام", exact=True).fill("0")
+    director.get_by_label("زوج", exact=True).nth(0).fill("12")
+    sign(director)
+    director.get_by_role("button", name="حفظ الكميات وإنهاء التشغيل الآن", exact=True).click()
+    expect(director.get_by_role("button", name="تعديل الكميات والمكونات قبل الإرسال", exact=True)).to_be_visible(timeout=20000)
+    finished = action_records["batch.finish"][0]
+    profile = finished["data"]["technicalProfile"]
+    assert profile["pairWeightGrams"] == 10
+    assert abs(profile["yarnCostPerPair"] - 0.225) < 1e-9 and abs(profile["totalCostPerPair"] - 0.525) < 1e-9
+    historical = json.loads(json.dumps(saved["data"]["productSnapshot"]))
+    page.goto(preview + "/operations/orders")
+    page.get_by_role("button", name="أمر إنتاج جديد", exact=True).click()
+    page.get_by_label("بحث عن منتج محفوظ", exact=True).fill("عينة")
+    page.get_by_role("button", name="المنتج المحفوظ", exact=True).click()
+    page.get_by_role("button", name="عينة اختبار المسار · M · أبيض (0012) · رياضي · الإصدار 2", exact=True).click()
+    expect(page.get_by_text("اسم المنتج: عينة اختبار المسار", exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    page.get_by_label("زوج", exact=True).fill("12")
+    page.get_by_label("تاريخ الاستلام المطلوب", exact=True).fill("2026-12-23")
+    page.get_by_label("وقت الاستلام المطلوب", exact=True).fill("15:30")
+    page.get_by_label("اسم العميل", exact=True).fill("عميل تشغيل ثانٍ")
+    page.get_by_label("رقم الجوال", exact=True).fill("0500000001")
+    with page.expect_file_chooser() as selected:
+        page.get_by_role("button", name="من الجهاز", exact=True).click()
+    selected.value.set_files(str(pdf))
+    expect(page.get_by_role("button", name=pdf.name, exact=True)).to_be_visible(timeout=20000)
+    sign(page)
+    with page.expect_response(lambda response: "/api/trpc/operations.command" in response.url, timeout=30000):
+        page.get_by_role("button", name="حفظ وإرسال أمر الإنتاج", exact=True).click()
+    expect(page.get_by_text("طلب المواد الخام اختياري", exact=False)).to_be_visible(timeout=20000)
+    assert len(submits) == 2
+    second_order = submits[1]
+    assert second_order["data"]["productId"] == saved["data"]["productId"]
+    assert second_order["data"]["productSnapshot"]["technicalProfile"]["totalCostPerPair"] == profile["totalCostPerPair"]
+    assert saved["data"]["productSnapshot"] == historical
+    director.goto(preview + "/operations/production")
+    director.get_by_role("button", name="عهدة الإنتاج والمواد الخام", exact=True).click()
+    cards = director.get_by_text(f"أمر محوّل للإنتاج — {second_order['reference']}", exact=True).locator("..")
+    # Open only the second order's signed receipt; previously received order has no receipt opener.
+    director.get_by_role("button", name="استلام أمر الإنتاج", exact=True).click()
+    sign(director)
+    director.get_by_role("button", name="تأكيد استلام أمر الإنتاج", exact=True).click()
+    expect(director.get_by_role("button", name=f"تنفيذ الأمر {second_order['reference']}", exact=True)).to_be_enabled(timeout=20000)
+    director.get_by_role("button", name=f"تنفيذ الأمر {second_order['reference']}", exact=True).click()
+    director.get_by_role("button", name="الماكينة", exact=True).first.click()
+    director.get_by_role("button", name="RB1", exact=True).click()
+    director.get_by_role("button", name="الوردية", exact=True).first.click()
+    director.get_by_role("button", name="صباحية", exact=True).click()
+    sign(director)
+    director.get_by_role("button", name="بدء المنتجات المحددة الآن", exact=True).click()
+    expect(director.get_by_role("button", name="حفظ الكميات وإنهاء التشغيل الآن", exact=True)).to_be_visible(timeout=20000)
+    director.get_by_role("button", name="إخفاء البدء", exact=True).click()
+    for index, grams in enumerate(("8", "1.5", "0.5")):
+        expect(director.get_by_label("وزن المكون بالجرام", exact=True).nth(index)).to_have_value(grams)
+    expect(director.get_by_label("تكلفة تصنيع الزوج (ر.س — اختياري)", exact=True)).to_have_value("0.3")
+    assert action_records["batch.start"][-1]["data"]["technicalProfile"]["pairWeightGrams"] == 10
+    print(json.dumps({"legacyProductSelected": True, "receiptRequiredAndSigned": True, "weightsSavedAndReused": True, "costPerPair": profile["totalCostPerPair"], "secondOrderSameProduct": True, "historicalSnapshotPreserved": True, "allApiRequestsIsolated": True, "factoryWrites": 0}, ensure_ascii=False))
     assert not errors, json.dumps(errors)
     print(json.dumps({"actualManagedPreview": True, "allApiRequestsIsolated": True, "externalStorageIsolated": True, "rtlIconOrderThreeSizes": True, "emptySeparateReceiptPickers": True, "riyadhReceiptDateTime": sent_data["dueAt"], "requiredCustomerSaved": True, "customerKeysExactlyThree": True, "customerResponsibleInDirectorInbox": True, "missingDesignBlockedBeforeApi": True, "composition99BlockedBeforeApi": True, "composition100Saved": expected_composition, "derivedTechnicalSummaryReadOnly": True, "savedTechnicalSummaryOnCardAndDetails": True, "technicalSummaryInDirectorInbox": True, "pdfUploadedThroughAttachments": len(uploads), "durationAbsentFromPayload": True, "sampleSaveAndSendOnce": True, "fullDetailsInDirectorInbox": True, "optionalMaterialsPrefilled": True, "directExecutionOrderPrefilled": True, "runtimeErrors": 0, "factoryWrites": 0}, ensure_ascii=False))
     browser.close()

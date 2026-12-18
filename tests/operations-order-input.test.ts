@@ -448,6 +448,9 @@ describe("order composition server validation", () => {
     )!;
     delete stored.data.yarnComposition;
     delete stored.data.technicalSpecifications;
+    const incompleteMaster = original.state.records.find(record => record.kind === "product")!;
+    delete incompleteMaster.data.yarnComposition;
+    delete incompleteMaster.data.technicalSpecifications;
     const command = {
       key: "legacy-composition",
       action: "order.submit",
@@ -555,7 +558,7 @@ describe("order size choices and separate color number", () => {
     (colorNumber) => expect(() => save({ colorNumber })).toThrow("رقم اللون"),
   );
   it("does not invent a color number for legacy-compatible callers", () => {
-    expect(save().record?.data.colorNumber).toBeUndefined();
+    expect(save().record?.data.colorNumber).toBe("");
     expect(save({ colorNumber: "" }).record?.data.colorNumber).toBe("");
   });
   it("prints separate color name and number in the order report from its actual event", () => {

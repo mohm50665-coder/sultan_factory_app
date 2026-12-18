@@ -112,6 +112,7 @@ describe.skipIf(!isolated)(
           "INSERT INTO legacy_archive_sentinel VALUES (1,'must remain untouched')",
         ),
       );
+      await db.execute(sql.raw("CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY, barcode VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, size VARCHAR(100), color VARCHAR(100), weightGrams DECIMAL(10,2) DEFAULT 0, yarnDetails JSON, imageUrl TEXT, attachments JSON, isActive INT NOT NULL DEFAULT 1, createdBy INT, createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"));
       await ensureOperationsSchema(db);
       await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))"));
       for (const [file, ownerId] of [[orderAttachment, production.id], [salesAttachment, salesman.id]] as const)
@@ -154,6 +155,7 @@ describe.skipIf(!isolated)(
         ).record!;
       if (!suppliedOrder)
         await run("order.send", { signature: sig }, order, production);
+      await run("order.receive", { signature: sig }, order, production);
       const sentOrder = (
         await getOperationsSnapshot(production, db)
       ).records.find((r) => r.id === order.id)!;

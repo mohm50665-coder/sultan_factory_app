@@ -39,7 +39,12 @@ export function useOperations() {
     try {
       const result = await operationsCall<any>("operations.command", { ...command, key });
       if (result.snapshot) {
-        if (active.current) { setSnapshot(result.snapshot); setError(""); setLoading(false); }
+        if (result.snapshot.productCatalog === undefined && result.snapshot.permissions?.some((permission: string) => ["orders", "production"].includes(permission))) {
+          // Idempotent retries intentionally avoid legacy reads in the command transaction.
+          // Refresh the complete authorized reference list rather than losing saved products.
+          const complete = await reload();
+          result.snapshot = complete;
+        } else if (active.current) { setSnapshot(result.snapshot); setError(""); setLoading(false); }
       } else {
         await reload();
       }

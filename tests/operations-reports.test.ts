@@ -248,7 +248,7 @@ function correctFixture(
 describe("تقرير العمليات — أرقام فعلية بلا اتصال بقاعدة البيانات", () => {
   it("يعرض 29 زوجًا كدرزنين و5 أزواج وجميع المكائن بما فيها الخاملة دون منتج وهمي", () => {
     const report = buildOperationsReport(machines(), day, day);
-    expect(report.sections).toHaveLength(8);
+    expect(report.sections).toHaveLength(9);
     expect(report.allMachines).toHaveLength(2);
     expect(report.allMachines[0]).toMatchObject({
       machineId: "m1",
@@ -1527,7 +1527,7 @@ describe("تقارير التصحيح — أصل تاريخي ثابت ودلت�
       expect(originalPeriod.metrics[metric]).toBe(100);
       expect(correctionPeriod.metrics[metric]).toBe(-100);
       expect(combined.metrics[metric]).toBe(0);
-      expect(correctionPeriod.sections).toHaveLength(8);
+      expect(correctionPeriod.sections).toHaveLength(9);
       const correctionRow = correctionPeriod.sections.find(
         (s) => s.id === "commercial",
       )!.rows[0];

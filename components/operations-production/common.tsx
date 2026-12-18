@@ -14,6 +14,11 @@ import {
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import { orderReceiptParts } from "../../shared/operations-order-input";
 import { orderTechnicalSpecifications } from "../../shared/operations-order-composition";
+import {
+  buildProductionOrderTimeline,
+  currentProductionOrderReceipt,
+  orderTimelineProductValues,
+} from "../../shared/operations-order-timeline";
 import { Button, Notice, Row, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
 
@@ -319,6 +324,45 @@ export function RecordPrint({
       }
     : {};
   const printableData = { ...record.data };
+  const productValues = orderTimelineProductValues(record.data);
+  const savedProduct =
+    record.data.productSnapshot?.data ??
+    record.data.productSnapshot ??
+    record.data;
+  const receipt =
+    record.kind === "production_order"
+      ? currentProductionOrderReceipt(snapshot, record)
+      : null;
+  const stageReceipt =
+    record.kind === "stage"
+      ? snapshot.events
+          .filter(
+            (e) => e.recordId === record.id && e.action === "stage.receive",
+          )
+          .sort((a, b) => a.at.localeCompare(b.at) || a.version - b.version)
+          .at(-1)
+      : undefined;
+  for (const [label, value] of Object.entries(productValues))
+    if (value != null) printableData[label] = value;
+  if (record.data.productSnapshot) {
+    printableData.name = productValues["المنتج"] ?? "غير مسجل";
+    printableData.size = productValues["المقاس"] ?? "غير مسجل";
+    printableData.color = productValues["اسم اللون"] ?? "غير مسجل";
+  }
+  if (record.kind === "production_order" || record.kind === "stage") {
+    for (const field of [
+      "receivedAt",
+      "receivedBy",
+      "receivedByName",
+      "receivedVersion",
+      "receivedSendCount",
+    ])
+      delete printableData[field];
+    printableData["وقت الاستلام الفعلي"] =
+      receipt?.at ?? stageReceipt?.at ?? "لا حدث استلام متاح";
+    printableData["مسؤول الاستلام الفعلي"] =
+      receipt?.actorName ?? stageReceipt?.actorName ?? "غير مسجل";
+  }
   if (record.kind === "production_order") {
     delete printableData.durationHours;
     delete printableData.dueAt;
@@ -328,9 +372,11 @@ export function RecordPrint({
     delete printableData.yarnComposition;
     delete printableData.technicalSpecifications;
     printableData["المواصفات الفنية"] =
-      orderTechnicalSpecifications(record.data.yarnComposition) || "غير مسجلة";
-    printableData["اسم اللون"] = record.data.color;
-    printableData["رقم اللون"] = record.data.colorNumber || "غير مسجل";
+      orderTechnicalSpecifications(
+        savedProduct.yarnComposition ?? record.data.yarnComposition,
+      ) || "غير مسجلة";
+    printableData["اسم اللون"] = productValues["اسم اللون"] ?? "غير مسجل";
+    printableData["رقم اللون"] = productValues["رقم اللون"] ?? "غير مسجل";
     const receipt = orderReceiptParts(record.data.dueAt);
     printableData["موعد الاستلام المطلوب"] = receipt.date
       ? `${receipt.date} ${receipt.time || "— لم يحدد الوقت"} — بتوقيت الرياض`
@@ -376,6 +422,35 @@ export function RecordPrint({
       التوقيع: event.signature ? "موثق" : "—",
       البيانات: event.snapshot,
     }));
+  const timelineHistory =
+    record.kind === "production_order"
+      ? buildProductionOrderTimeline(snapshot, { orderId: record.id }).map(
+          (entry) => ({
+            "رقم الطلب": entry.order?.orderNumber ?? "غير متاح",
+            "تاريخ الطلب": entry.order
+              ? time(entry.order.orderDate)
+              : "غير مسجل",
+            المرجع: entry.reference,
+            "معرّف الدفعة": entry.batchId,
+            الدفعة: entry.batchReference,
+            المرحلة: entry.stageLabel,
+            الإجراء: entry.actionLabel,
+            "رمز الإجراء": entry.action,
+            "الوقت الفعلي": entry.at,
+            الموظف: entry.actorName,
+            الإصدار: entry.version,
+            "عدد الإرسالات": entry.sendCount,
+            "المطلوب (زوج)": entry.requestedPairs,
+            "أول (زوج)": entry.firstPairs,
+            "ثانٍ (زوج)": entry.secondPairs,
+            "المخزن فعليًا (زوج)": entry.storedPairs,
+            "حركات المخزون": entry.movementIds.join("، "),
+            ...entry.productValues,
+            الحدث: entry.eventId,
+            التوقيع: entry.signature ? "موثق" : "غير مسجل",
+          }),
+        )
+      : history;
   return (
     <>
       {action.notices}
@@ -402,7 +477,10 @@ export function RecordPrint({
             void action.perform(
               () =>
                 Promise.resolve(
-                  printRecords(`سجل إجراءات ${record.reference}`, history),
+                  printRecords(
+                    `سجل إجراءات ${record.reference}`,
+                    timelineHistory,
+                  ),
                 ),
               "تم فتح سجل الإجراءات للطباعة.",
             )

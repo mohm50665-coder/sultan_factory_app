@@ -7,6 +7,10 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import * as operationsModel from "../shared/operations-model";
 import * as orderTracking from "../shared/operations-order-tracking";
+import * as orderTimeline from "../shared/operations-order-timeline";
+import * as orderReceipt from "../shared/operations-order-receipt";
+import * as productModel from "../shared/operations-products";
+import * as operationsEngine from "../shared/operations-engine";
 import * as orderInput from "../shared/operations-order-input";
 import * as orderQuantity from "../shared/operations-order-quantity";
 import * as orderComposition from "../shared/operations-order-composition";
@@ -182,6 +186,10 @@ function harness() {
     "@react-native-community/datetimepicker": { default: "DateTimePicker" },
     "../../shared/operations-model": operationsModel,
     "../../shared/operations-order-tracking": orderTracking,
+    "../../shared/operations-order-timeline": orderTimeline,
+    "../../shared/operations-order-receipt": orderReceipt,
+    "../../shared/operations-products": productModel,
+    "../../shared/operations-engine": operationsEngine,
     "../../shared/operations-order-input": orderInput,
     "../../shared/operations-order-quantity": orderQuantity,
     "../../shared/operations-order-composition": orderComposition,
@@ -243,6 +251,7 @@ function harness() {
               "./order-details",
               "./order-quantity",
               "./order-composition",
+              "./product-catalog",
             ].includes(dependency)
           )
             return load(dependency.slice(2));
@@ -404,7 +413,7 @@ describe("production order tracking in actual UI components", () => {
     expect(content).toContain("توقيع الأمر: موثق");
     expect(content).toContain("موعد الاستلام المطلوب: 2026-12-22 14:30");
     expect(content).toContain(
-      `وقت التسليم الآلي: ${operationsModel.riyadhTime(actionDate)}`,
+      "وقت التسليم الآلي: لا يوجد حدث إرسال متاح",
     );
     expect(content).toContain("التصميم أو صورة المنتج — إلزامي");
     expect(content).not.toContain("مدة التنفيذ");

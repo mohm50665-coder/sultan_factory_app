@@ -3,6 +3,18 @@ import {
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
 import { validateOrderReceiptAt } from "./operations-order-input";
+import { orderReceiptIsCurrent } from "./operations-order-receipt";
+import {
+  buildProductCatalog,
+  canManageProducts,
+  compatibleProductProfile,
+  normalizeProductBasics,
+  normalizeTechnicalProfile,
+  PRODUCT_BASIC_FIELDS,
+  PRODUCT_IDENTITY_FIELDS,
+  sameProductIdentity,
+  sameYarnComposition,
+} from "./operations-products";
 import {
   validateOrderComposition,
   orderTechnicalSpecifications,
@@ -162,6 +174,7 @@ export function permissionsFor(actor: OpActor): OpModule[] {
   return OP_MODULES.filter((p) => result.has(p));
 }
 const modules: Record<RecordKind, OpModule> = {
+  product: "orders",
   production_order: "orders",
   yarn_request: "orders",
   purchase_request: "orders",
@@ -194,6 +207,8 @@ function canSee(r: OpRecord, a: OpActor): boolean {
       r.data.originalSnapshot.kind !== "correction" &&
       canSee(r.data.originalSnapshot, a)
     );
+  if (r.kind === "product")
+    return permissionsFor(a).some(p => p === "orders" || p === "production");
   if (!permissionsFor(a).includes(modules[r.kind])) return false;
   if (r.kind === "machine" || r.kind === "shift") return true;
   if (r.ownerId === a.id || r.assigneeId === a.id) return true;
@@ -466,9 +481,12 @@ export function isRecordVoided(state: OpState, id: string): boolean {
   );
 }
 const actionKinds: Record<string, RecordKind> = {
+  "product.save": "product",
+  "product.delete": "product",
   "order.save": "production_order",
   "order.submit": "production_order",
   "order.send": "production_order",
+  "order.receive": "production_order",
   "yarn.save": "yarn_request",
   "yarn.send": "yarn_request",
   "yarn.issue": "yarn_request",
@@ -504,6 +522,17 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "الحساب غير مفعّل",
     "FORBIDDEN",
   );
+  if (action === "order.receive") {
+    check(!!r && r.assigneeId === a.id && (admin(a) || productionManager(a)),
+      "استلام أمر الإنتاج للمدير المعيّن فقط", "FORBIDDEN");
+    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+    return;
+  }
+  if (action.startsWith("product.")) {
+    check(canManageProducts(a), "إدارة المنتجات للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
+    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+    return;
+  }
   if (admin(a)) return;
   check(action !== "record.correct", "التصحيح للأدمن فقط", "FORBIDDEN");
   check(
@@ -574,7 +603,7 @@ export function applyCommand(
   command: OpCommand,
   actor: OpActor,
   now: Date = new Date(),
-  options: { productionReceiverId?: number } = {},
+  options: { productionReceiverId?: number; productCatalog?: OpRecord[] } = {},
 ): { state: OpState; record?: OpRecord; idempotent: boolean } {
   check(command && typeof command === "object", "الأمر غير صالح");
   check(
@@ -615,6 +644,9 @@ export function applyCommand(
   let record = command.id
     ? state.records.find((r) => r.id === command.id)
     : undefined;
+  if (!record && command.id && command.action.startsWith("product."))
+    record = buildProductCatalog(state.records, (options.productCatalog ?? []).filter(r => /^legacy-product-\d+$/.test(r.id)))
+      .find(r => r.id === command.id);
   if (command.id) {
     check(record, "السجل غير موجود", "NOT_FOUND");
     check(
@@ -630,6 +662,8 @@ export function applyCommand(
   } else
     check(
       [
+        "product.save",
+        "product.delete",
         "order.save",
         "order.submit",
         "yarn.save",
@@ -715,6 +749,50 @@ export function applyCommand(
     record.data = clone(data);
     return record;
   };
+  const productCatalog = () => buildProductCatalog(state.records,
+    (options.productCatalog ?? []).filter(r => /^legacy-product-\d+$/.test(r.id)));
+  const selectedProduct = (id: unknown, version: unknown) => {
+    check(typeof id === "string" && !!id, "اختر منتجًا صحيحًا");
+    const selected = productCatalog().find(r => r.id === id);
+    check(selected, "المنتج غير موجود أو محذوف", "NOT_FOUND");
+    check(Number.isSafeInteger(version) && selected.version === version,
+      "تم تعديل المنتج؛ حدّث الصفحة وحاول مجددًا", "CONFLICT");
+    return selected;
+  };
+  const snapshotProduct = (r: OpRecord) => ({ id: r.id, version: r.version, ...clone(r.data) });
+  const saveProductBasics = (basics: OpData, selected?: OpRecord) => {
+    const virtual = !!selected && /^legacy-product-\d+$/.test(selected.id);
+    const matches = !selected || sameProductIdentity(selected.data, basics, virtual);
+    if (!matches) {
+      check(canManageProducts(actor), "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات", "FORBIDDEN");
+      selected = undefined;
+    }
+    if (!selected) {
+      selected = productCatalog().find(r => sameProductIdentity(r.data, basics));
+    }
+    if (!selected) return create("product", {
+      ...basics, signature: d.signature, signedAt: at, signedBy: actor.id,
+    }, "active");
+    if (!canManageProducts(actor) && selected.data.yarnComposition != null)
+      check(sameYarnComposition(selected.data.yarnComposition, basics.yarnComposition),
+        "تغيير تركيبة منتج محفوظ للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
+    const profile = compatibleProductProfile(selected.data, basics.yarnComposition);
+    const data: OpData = { ...selected.data, ...basics, signature: d.signature, signedAt: at, signedBy: actor.id };
+    delete data.technicalProfile;
+    if (profile) data.technicalProfile = profile;
+    if (/^legacy-product-\d+$/.test(selected.id)) return create("product", data, "active");
+    const real = get(selected.id, "product");
+    touch(real);
+    real.data = clone(data);
+    return real;
+  };
+  const invalidateOrderReceipt = (data: OpData) => {
+    for (const field of ["receivedAt", "receivedBy", "receivedByName", "receivedVersion", "receiveSignature", "receivedSendCount"])
+      delete data[field];
+  };
+  const orderHasEffects = (orderId: string) => state.records.some(x =>
+    (x.kind === "batch" && x.data.orderId === orderId) ||
+    (x.kind === "yarn_request" && x.data.productionOrderId === orderId && x.status !== "draft"));
   const movement = (
     r: OpRecord,
     data: OpData,
@@ -1057,17 +1135,34 @@ export function applyCommand(
     }
   };
   const a = command.action;
-  if (a === "order.save" || a === "order.submit") {
+  if (a === "product.save") {
+    signed();
+    if (record) status(record, ["active"]);
+    const selected = record ?? (d.productId ? selectedProduct(d.productId, d.productVersion) : undefined);
+    let basics: OpData;
+    try { basics = normalizeProductBasics({ ...(selected?.data ?? {}), ...fields(d, [...PRODUCT_BASIC_FIELDS]) }); }
+    catch (error) { return fail(error instanceof Error ? error.message : "بيانات المنتج غير صالحة"); }
+    if (!selected) check(!productCatalog().some(r => sameProductIdentity(r.data, basics)),
+      "المنتج موجود بالفعل؛ اختره وعدّل بالإصدار الحالي", "CONFLICT");
+    record = saveProductBasics(basics, selected);
+  } else if (a === "product.delete") {
+    if (!record) {
+      const selected = selectedProduct(d.productId, d.productVersion);
+      check(/^legacy-product-\d+$/.test(selected.id), "معرّف السجل مطلوب لحذف منتج محفوظ");
+      record = selected;
+    }
+    status(record!, ["active"]);
+    signed();
+    const reason = text(d.reason, "سبب حذف المنتج", 2000);
+    if (/^legacy-product-\d+$/.test(record!.id)) record = create("product", record!.data, "active");
+    touch(record!);
+    record!.status = "deleted";
+    Object.assign(record!.data, { deletedAt: at, deletedBy: actor.id, deletionReason: reason, deleteSignature: d.signature });
+  } else if (a === "order.save" || a === "order.submit") {
     if (record) {
       status(record, ["draft", "sent"]);
       check(
-        !state.records.some(
-          (x) =>
-            (x.kind === "batch" && x.data.orderId === record!.id) ||
-            (x.kind === "yarn_request" &&
-              x.data.productionOrderId === record!.id &&
-              x.status !== "draft"),
-        ),
+        !orderHasEffects(record.id),
         "لا يمكن تعديل أمر له آثار إنتاج أو صرف",
         "CONFLICT",
       );
@@ -1077,8 +1172,14 @@ export function applyCommand(
       d.amount === undefined && d.price === undefined,
       "لا مبالغ في أمر الإنتاج الابتدائي",
     );
+    const productId = d.productId === undefined ? record?.data.productId : (d.productId || undefined);
+    const selected = productId !== undefined
+      ? selectedProduct(productId, d.productVersion ?? (d.productId === undefined ? record?.data.productVersion : undefined))
+      : undefined;
+    check(selected || canManageProducts(actor), "إضافة منتج جديد للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
     const data = {
       ...(record?.data ?? {}),
+      ...(selected ? fields(selected.data, [...PRODUCT_BASIC_FIELDS]) : {}),
       ...fields(d, [
         "name",
         "size",
@@ -1144,6 +1245,14 @@ export function applyCommand(
     attachments(data, true);
     linkPlan(data);
     productionOrderCustomer(data);
+    if (record && !canManageProducts(actor))
+      check(sameProductIdentity(record.data, data), "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات", "FORBIDDEN");
+    let basics: OpData;
+    try { basics = normalizeProductBasics(data); }
+    catch (error) { return fail(error instanceof Error ? error.message : "بيانات المنتج غير صالحة"); }
+    const master = saveProductBasics(basics, selected);
+    Object.assign(data, basics, { productId: master.id, productVersion: master.version, productSnapshot: snapshotProduct(master) });
+    invalidateOrderReceipt(data);
     record = save("production_order", data);
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
@@ -1157,14 +1266,44 @@ export function applyCommand(
     }
   } else if (a === "order.send") {
     status(record!, ["draft", "sent"]);
+    check(!orderHasEffects(record!.id), "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف", "CONFLICT");
     signed();
     touch(record!);
+    invalidateOrderReceipt(record!.data);
     record!.data.signature = d.signature;
     record!.data.sentAt = at;
     record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
     record!.status = "sent";
     if (d.assigneeId !== undefined || d.receiverId !== undefined)
       record!.assigneeId = positiveId(d.assigneeId ?? d.receiverId);
+    else if (options.productionReceiverId !== undefined)
+      record!.assigneeId = positiveId(options.productionReceiverId);
+  } else if (a === "order.receive") {
+    status(record!, ["sent"]);
+    signed();
+    check(!orderReceiptIsCurrent(record!), "تم استلام نسخة الإرسال بالفعل", "CONFLICT");
+    check(!state.events.some(event => event.recordId === record!.id && event.action === "order.receive"
+      && event.snapshot.receivedSendCount === record!.data.sendCount),
+      "تم استلام نسخة الإرسال بالفعل؛ أعد إرسال المواصفات المعدلة", "CONFLICT");
+    check(Number.isSafeInteger(record!.data.sendCount) && record!.data.sendCount > 0, "أمر الإنتاج غير مرسل", "CONFLICT");
+    if (!record!.data.productId || /^legacy-product-\d+$/.test(record!.data.productId)) {
+      for (const field of PRODUCT_IDENTITY_FIELDS)
+        if (d[field] !== undefined && record!.data[field] !== undefined)
+          check(d[field] === record!.data[field], "هوية أمر الإنتاج ثابتة عند الاستلام");
+      const existing = productCatalog().find(r => record!.data.productId
+        ? r.id === record!.data.productId : sameProductIdentity(r.data, record!.data));
+      if (existing || d.yarnComposition !== undefined || record!.data.yarnComposition !== undefined) {
+        let basics: OpData;
+        try { basics = normalizeProductBasics({ ...(existing?.data ?? {}), ...record!.data,
+          ...fields(d, ["yarnComposition", "colorNumber", "type"]) }); }
+        catch (error) { return fail(error instanceof Error ? error.message : "استكمل مواصفات المنتج"); }
+        const master = saveProductBasics(basics, existing);
+        Object.assign(record!.data, basics, { productId: master.id, productVersion: master.version, productSnapshot: snapshotProduct(master) });
+      }
+    }
+    touch(record!);
+    Object.assign(record!.data, { receivedAt: at, receivedBy: actor.id, receivedByName: actor.name,
+      receivedVersion: record!.version, receiveSignature: d.signature, receivedSendCount: record!.data.sendCount });
   } else if (a === "yarn.save") {
     if (record) status(record, ["draft"]);
     signed();
@@ -1294,17 +1433,17 @@ export function applyCommand(
     check(!record, "لا يمكن إعادة بدء الدفعة", "CONFLICT");
     const order = get(d.orderId, "production_order");
     status(order, ["sent"]);
+    check(orderReceiptIsCurrent(order), "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة", "CONFLICT");
     get(d.machineId, "machine");
     get(d.shiftId, "shift");
     check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
-    product(d);
-    check(
-      d.name === order.data.name &&
-        d.size === order.data.size &&
-        d.color === order.data.color &&
-        d.type === order.data.type,
-      "بيانات المنتج لا تطابق أمر الإنتاج",
-    );
+    for (const field of [...PRODUCT_IDENTITY_FIELDS, "productId"])
+      if (d[field] !== undefined) check(d[field] === order.data[field], "بيانات المنتج لا تطابق أمر الإنتاج");
+    const currentProduct = state.records.find(r => r.kind === "product" && r.id === order.data.productId);
+    const compatible = currentProduct?.status === "active" && sameProductIdentity(currentProduct.data, order.data)
+      && sameYarnComposition(currentProduct.data.yarnComposition, order.data.yarnComposition);
+    const productSnapshot = compatible ? snapshotProduct(currentProduct!) : clone(order.data.productSnapshot);
+    const technicalProfile = productSnapshot ? compatibleProductProfile(productSnapshot, order.data.yarnComposition) : undefined;
     const running = state.records.filter(
       (x) =>
         x.kind === "batch" &&
@@ -1326,7 +1465,7 @@ export function applyCommand(
         )
         .map((x) => variant(x.data)),
     );
-    variants.add(variant(d));
+    variants.add(variant(order.data));
     check(
       variants.size <= 5,
       "الحد خمسة منتجات مختلفة للماكينة والوردية في اليوم التشغيلي بتوقيت الرياض",
@@ -1353,6 +1492,13 @@ export function applyCommand(
         instructions: order.data.instructions ?? "",
         shiftId: d.shiftId,
         orderId: order.id,
+        productId: order.data.productId,
+        productVersion: productSnapshot?.version ?? order.data.productVersion,
+        productSnapshot,
+        technicalProfile,
+        technicalProductVersion: compatible ? currentProduct!.version : null,
+        yarnComposition: clone(order.data.yarnComposition),
+        technicalSpecifications: order.data.technicalSpecifications,
         ...fields(order.data, [
           "colorNumber",
           "salesOrderId",
@@ -1361,10 +1507,10 @@ export function applyCommand(
         ]),
         planId: d.planId,
         yarnRequestId: d.yarnRequestId,
-        name: d.name,
-        size: d.size,
-        color: d.color,
-        type: d.type,
+        name: order.data.name,
+        size: order.data.size,
+        color: order.data.color,
+        type: order.data.type,
         image: d.image,
         signature: d.signature,
         attachments: d.attachments,
@@ -1388,21 +1534,10 @@ export function applyCommand(
     for (const f of ["firstPairs", "secondPairs", "needles"]) pairs(d[f], f);
     for (const f of ["yarnUsedGrams", "wasteGrams"]) number(d[f], f);
     check(d.firstPairs + d.secondPairs > 0, "كمية الإنتاج مطلوبة");
-    check(
-      Array.isArray(d.components) && d.components.length <= 11,
-      "مكونات الزوج غير صالحة",
-    );
-    const names = new Set<string>();
-    const components = d.components.map((c: OpData) => {
-      const name = text(c.name, "المكوّن", 100);
-      check(!names.has(name), "مكوّن مكرر");
-      names.add(name);
-      return { name, grams: number(c.grams, "وزن المكوّن") };
-    });
-    const weight = components.reduce(
-      (sum: number, c: OpData) => sum + c.grams,
-      0,
-    );
+    let profile: ReturnType<typeof normalizeTechnicalProfile>;
+    try { profile = normalizeTechnicalProfile(d.components, d.manufacturingCostPerPair); }
+    catch (error) { return fail(error instanceof Error ? error.message : "مكونات الزوج غير صالحة"); }
+    const components = profile.components, weight = profile.pairWeightGrams;
     const order = get(record!.data.orderId, "production_order");
     const completed = state.records
       .filter(
@@ -1422,8 +1557,29 @@ export function applyCommand(
       "باركود التتبع ثابت",
     );
     const endedAt = record!.data.endedAt ?? at;
+    check(weight === 0 || !!record!.data.productId, "استكمل مواصفات المنتج في أمر الإنتاج قبل حفظ أوزان الزوج", "CONFLICT");
+    if (weight > 0 && record!.data.productId) {
+      const master = state.records.find(r => r.kind === "product" && r.id === record!.data.productId);
+      if (master?.status === "active" && sameProductIdentity(master.data, record!.data)
+        && sameYarnComposition(master.data.yarnComposition, record!.data.yarnComposition)) {
+        const reviewed = d.reviewedTechnicalProductVersion;
+        const expected = reviewed === undefined ? record!.data.technicalProductVersion : reviewed;
+        check(Number.isSafeInteger(expected) && master.version === expected,
+          "تم تعديل المواصفات الفنية للمنتج؛ راجع أحدث إصدار ووقّع قبل حفظ نتائج الدفعة", "CONFLICT");
+        if (reviewed !== undefined) Object.assign(record!.data, {
+          reviewedTechnicalProductVersion: reviewed, technicalReviewedAt: at, technicalReviewedBy: actor.id,
+        });
+        touch(master);
+        Object.assign(master.data, { technicalProfile: clone(profile), technicalRevision: (master.data.technicalRevision ?? 0) + 1,
+          technicalSavedAt: at, technicalSavedBy: actor.id, technicalSignature: d.signature });
+        // Only this batch advances its optimistic base. Other running batches must not overwrite it.
+        record!.data.technicalProductVersion = master.version;
+      }
+    }
     touch(record!);
     Object.assign(record!.data, {
+      technicalProfile: weight > 0 ? clone(profile) : undefined,
+      costing: fields(profile, ["manufacturingCostPerPair", "yarnCostPerPair", "totalCostPerPair", "currency"]),
       components: components.map((c: OpData) => ({
         ...c,
         percentage: weight ? (c.grams / weight) * 100 : null,
@@ -1823,9 +1979,13 @@ export function applyCommand(
     attachments(design, true);
     customer(record!.data);
     touch(record!);
+    const shortageIdentity = { name: line.name, size: line.size, color: line.color, colorNumber: line.colorNumber ?? "", type: d.type };
+    const shortageProduct = productCatalog().find(r => sameProductIdentity(r.data, shortageIdentity));
     create(
       "production_order",
       {
+        ...(shortageProduct ? { ...fields(shortageProduct.data, [...PRODUCT_BASIC_FIELDS]),
+          productId: shortageProduct.id, productVersion: shortageProduct.version, productSnapshot: snapshotProduct(shortageProduct) } : {}),
         name: line.name,
         size: line.size,
         color: line.color,
@@ -1854,6 +2014,7 @@ export function applyCommand(
         sendCount: 1,
       },
       "sent",
+      options.productionReceiverId ?? null,
     );
   } else if (a === "collection.save") {
     check(

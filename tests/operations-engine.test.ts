@@ -108,7 +108,8 @@ function setupBatch(
   const machine = h.run("machine.save", { name: "M1" }),
     shift = h.run("shift.save", { name: "وردية 1" });
   const order = h.run("order.save", orderData(type), undefined, production);
-  h.run("order.send", { signature }, order, production);
+  h.run("order.send", { signature, assigneeId: production.id }, order, production);
+  h.run("order.receive", { signature }, order, production);
   const batch = h.run(
     "batch.start",
     {
@@ -644,7 +645,8 @@ describe("operations engine", () => {
       machine = h.run("machine.save", { name: "M" }),
       shift = h.run("shift.save", { name: "S" }),
       order = h.run("order.save", orderData());
-    h.run("order.send", { signature }, order);
+    h.run("order.send", { signature, assigneeId: admin.id }, order);
+    h.run("order.receive", { signature }, order);
     const start = () =>
       h.run("batch.start", {
         machineId: machine.id,
@@ -691,7 +693,8 @@ describe("operations engine", () => {
     let sixth: OpRecord | undefined;
     for (let i = 0; i < 6; i++) {
       const order = h.run("order.save", { ...orderData(), name: `منتج-${i}` });
-      h.run("order.send", { signature }, order);
+      h.run("order.send", { signature, assigneeId: admin.id }, order);
+    h.run("order.receive", { signature }, order);
       if (i === 5) {
         sixth = order;
         break;
@@ -746,7 +749,8 @@ describe("operations engine", () => {
       machine = h.run("machine.save", { name: "M" }),
       shift = h.run("shift.save", { name: "S" }),
       order = h.run("order.save", orderData());
-    h.run("order.send", { signature }, order);
+    h.run("order.send", { signature, assigneeId: admin.id }, order);
+    h.run("order.receive", { signature }, order);
     const batch = h.run("batch.start", {
       machineId: machine.id,
       shiftId: shift.id,
@@ -1211,6 +1215,8 @@ function shortagePath(h: ReturnType<typeof harness>) {
   const order = h.state.records.find(
     (r) => r.kind === "production_order" && r.data.salesOrderId === sale.id,
   )!;
+  h.run("order.send", { signature, assigneeId: admin.id }, order);
+  h.run("order.receive", { signature }, order);
   const machine = h.run("machine.save", { name: "SHORTAGE-M" });
   const shift = h.run("shift.save", { name: "SHORTAGE-S" });
   const batch = h.run(

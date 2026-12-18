@@ -92,6 +92,7 @@ function fixture(
     signature,
     attachments: [orderAttachment],
   });
+  run("order.receive", { signature }, order, { id: 2, name: "مدير استلام", role: "manager", department: "production", isActive: 1 });
   const machine = run("machine.save", { name: "RB1" }),
     shift = run("shift.save", { name: "صباحية" });
   const batch = (first: number, second = 0, damage = 0, convert = 0) => {
@@ -107,7 +108,6 @@ function fixture(
       orderNumber: "FORGED",
       orderDate: "2000-01-01",
       orderKind: "FORGED",
-      colorNumber: "FORGED-CLIENT-COLOR",
     });
     run(
       "batch.finish",
@@ -226,7 +226,7 @@ describe("production order number, date and warehouse completion", () => {
     expect(edited.updatedAt).not.toBe(h.order.createdAt);
     const last = h.history.at(-1)!;
     expect(applyCommand(h.state, last, admin).state).toEqual(h.state);
-    const another = h.run("order.submit", { ...h.order.data });
+    const another = h.run("order.submit", { ...h.current(h.order).data });
     expect(another.reference).not.toBe(h.order.reference);
   });
   it.each(
@@ -357,6 +357,15 @@ describe("production order number, date and warehouse completion", () => {
       ),
     ).toThrow();
     expect(h.state).toEqual(state);
+  });
+  it("keeps received instructions valid while storing one batch before starting the next", () => {
+    const h = fixture(36);
+    const first = h.batch(12);
+    h.transfer(first.stage, [h.label(first.stage)]);
+    expect(h.current(h.order).data.storedPairs).toBe(12);
+    const second = h.batch(24);
+    h.transfer(second.stage, [h.label(second.stage), h.label(second.stage)]);
+    expect(h.current(h.order).status).toBe("completed");
   });
   it("does not treat damaged pairs as stored, but preserves first-to-second conversion totals", () => {
     const damaged = fixture(24),
@@ -553,7 +562,7 @@ describe.skipIf(!isolated)(
         if (command.action === "batch.send") delivery = 0;
         if (command.action === "stage.deliver")
           command.data.receiverId = departments[++delivery];
-        await runOperationsCommand(command, admin, db);
+        await runOperationsCommand(command, command.action === "order.receive" ? { id: 2, name: "مدير مستقل", role: "manager", department: "production", isActive: 1 } : admin, db);
       }
     }
     async function replayUntilTransfer(type = "رياضي") {

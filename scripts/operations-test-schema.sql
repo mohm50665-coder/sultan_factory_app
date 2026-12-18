@@ -24,3 +24,19 @@ CREATE TABLE appSettings (
   value TEXT NOT NULL,
   updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 );
+-- Read-only legacy catalog fixture, never loaded into the factory database.
+CREATE TABLE products (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  barcode VARCHAR(32) NOT NULL UNIQUE,
+  name VARCHAR(255) NOT NULL,
+  size VARCHAR(100),
+  color VARCHAR(100),
+  weightGrams DECIMAL(10,2) DEFAULT 0,
+  yarnDetails JSON,
+  imageUrl TEXT,
+  attachments JSON,
+  isActive INT NOT NULL DEFAULT 1,
+  createdBy INT,
+  createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);

@@ -28,8 +28,9 @@ describe("production order save and handoff", () => {
   it("saves and sends one signed version with no invented yarn or movements", () => {
     const result = applyCommand(EMPTY_OP_STATE(), command(), admin, now, { productionReceiverId: 2 });
     expect(result.record).toMatchObject({ ownerId: 1, assigneeId: 2, status: "sent", version: 1, data: { orderKind: "sample", sendCount: 1, sentAt: now.toISOString() } });
-    expect(result.state.records).toHaveLength(1);
-    expect(result.state.events).toHaveLength(1);
+    expect(result.state.records.filter(r => r.kind === "production_order")).toHaveLength(1);
+    expect(result.state.records.filter(r => r.kind === "product")).toHaveLength(1);
+    expect(result.state.events.filter(e => e.recordKind === "production_order")).toHaveLength(1);
     expect(result.state.events[0].signature).toBe(signature);
     expect(result.state.movements).toEqual([]);
   });
@@ -44,7 +45,8 @@ describe("production order save and handoff", () => {
     const edit = { ...command({ pairs: 48 }), key: "submit-order-edit", id: first.record!.id, version: 1 };
     const result = applyCommand(first.state, edit, admin, now, { productionReceiverId: 2 });
     expect(result.record).toMatchObject({ id: first.record!.id, version: 2, status: "sent", data: { pairs: 48, sendCount: 2 } });
-    expect(result.state.records).toHaveLength(1);
+    expect(result.state.records.filter(r => r.kind === "production_order")).toHaveLength(1);
+    expect(result.state.records.filter(r => r.kind === "product")).toHaveLength(1);
   });
   it("rejects invalid type, missing signature or recipient without modifying the input", () => {
     const state = EMPTY_OP_STATE();
@@ -85,8 +87,8 @@ describe.skipIf(!isolated)("order handoff on private isolated MySQL", () => {
     const saved = await runOperationsCommand(command(), admin, db);
     expect(saved.record).toMatchObject({ assigneeId: 2, status: "sent", version: 1 });
     const inbox = await getOperationsSnapshot(production, db);
-    expect(inbox.records).toHaveLength(1);
-    expect(inbox.records[0].data.instructions).toBe(command().data.instructions);
+    expect(inbox.records.filter(r => r.kind === "production_order")).toHaveLength(1);
+    expect(inbox.records.find(r => r.kind === "production_order")!.data.instructions).toBe(command().data.instructions);
     expect(inbox.movements).toEqual([]);
     const [after] = await pool.query("SELECT * FROM users ORDER BY id");
     expect(after).toEqual(accounts);
@@ -114,17 +116,18 @@ describe.skipIf(!isolated)("order handoff on private isolated MySQL", () => {
     const retry = await runOperationsCommand(command(), admin, db);
     expect(retry.idempotent).toBe(true);
     expect(retry.record).toEqual(first.record);
-    expect(retry.snapshot.events).toHaveLength(1);
+    expect(retry.snapshot.events.filter(e => e.recordKind === "production_order")).toHaveLength(1);
   });
   it("starts the sample directly without a yarn request and preserves its order details", async () => {
     const order = (await runOperationsCommand(command(), admin, db)).record!;
     const machine = (await runOperationsCommand({ key: "handoff-machine", action: "machine.save", data: { name: "RB1" } }, admin, db)).record!;
     const shift = (await runOperationsCommand({ key: "handoff-shift", action: "shift.save", data: { name: "صباحية" } }, admin, db)).record!;
+    await runOperationsCommand({ key: "handoff-receive", action: "order.receive", id: order.id, version: order.version, data: { signature } }, production, db);
     const result = await runOperationsCommand({ key: "handoff-start", action: "batch.start", data: { orderId: order.id, machineId: machine.id, shiftId: shift.id, name: order.data.name, size: order.data.size, color: order.data.color, type: order.data.type, signature } }, production, db);
     expect(result.record).toMatchObject({ status: "running", data: { orderId: order.id, orderKind: "sample", instructions: order.data.instructions } });
     expect(result.snapshot.records.some(r => r.kind === "yarn_request")).toBe(false);
     expect(result.snapshot.movements).toEqual([]);
-    await expect(runOperationsCommand({ ...command(), key: "handoff-edit-after-start", id: order.id, version: order.version }, admin, db)).rejects.toThrow("آثار إنتاج أو صرف");
+    await expect(runOperationsCommand({ ...command(), key: "handoff-edit-after-start", id: order.id, version: (await getOperationsSnapshot(admin, db)).records.find(r => r.id === order.id)!.version }, admin, db)).rejects.toThrow("آثار إنتاج أو صرف");
   });
   it("lets the director request materials only when needed, linked to the same order", async () => {
     const order = (await runOperationsCommand(command({ orderKind: "product" }), admin, db)).record!;

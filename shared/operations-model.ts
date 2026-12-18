@@ -13,6 +13,7 @@ export const OP_MODULES = [
 ] as const;
 export type OpModule = (typeof OP_MODULES)[number];
 export type RecordKind =
+  | "product"
   | "production_order"
   | "yarn_request"
   | "purchase_request"
@@ -28,6 +29,19 @@ export type RecordKind =
   | "label"
   | "correction";
 export type OpData = Record<string, any>;
+export interface ProductTechnicalComponent {
+  name: string;
+  grams: number;
+  unitPricePerKg: number | null;
+}
+export interface ProductTechnicalProfile {
+  components: ProductTechnicalComponent[];
+  pairWeightGrams: number;
+  manufacturingCostPerPair: number | null;
+  yarnCostPerPair: number | null;
+  totalCostPerPair: number | null;
+  currency: "SAR";
+}
 export interface OpActor {
   id: number;
   name: string;
@@ -131,6 +145,8 @@ export interface OpState {
   movements: OpMovement[];
 }
 export interface OpSnapshot extends OpState {
+  /** Active unified products, including unmaterialized legacy virtual entries. */
+  productCatalog?: OpRecord[];
   staff: {
     id: number;
     name: string;

@@ -1,6 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "./db";
 import { directoryRestorationCommands } from "../shared/operations-directory";
+import { validateOrderComposition } from "../shared/operations-order-composition";
 import {
   applyCommand,
   operationDepartment,
@@ -49,6 +50,138 @@ function json<T>(value: unknown): T {
   if (Buffer.isBuffer(value)) return JSON.parse(value.toString("utf8")) as T;
   if (value && typeof value === "object") return value as T;
   throw new Error("مستند عمليات تالف");
+}
+
+export interface LegacyOperationProduct {
+  id: number | string;
+  barcode: string;
+  name: string;
+  size: string | null;
+  color: string | null;
+  weightGrams: number | string | null;
+  yarnDetails: unknown;
+  imageUrl: string | null;
+  attachments: unknown;
+  isActive: number | string;
+  createdBy: number | string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+}
+
+/** Only documented gram fields or explicit {name,grams} rows are interpreted. */
+function legacyGramProfile(details: unknown): OpData {
+  const object = details && typeof details === "object" && !Array.isArray(details) ? details as OpData : {};
+  const grams = (value: unknown): number | null => {
+    if ((typeof value !== "number" && typeof value !== "string") || String(value).trim() === "") return null;
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 && number <= 2_147_483_647 ? number : null;
+  };
+  const labels: Record<string, string> = {
+    yarnRubber: "مطاط", yarnSpandex: "إسباندكس", yarnNylon: "نايلون",
+    yarnCotton: "قطن", yarnBamboo: "بامبو", yarnSpan: "إسبان",
+  };
+  const inputs: OpData[] = Array.isArray(details) ? details : Array.isArray(object.components) ? object.components
+    : Object.entries(labels).filter(([key]) => object[key] != null).map(([key, name]) => ({ name, grams: object[key] }));
+  const components: { name: string; grams: number; unitPricePerKg: null }[] = [];
+  const names = new Set<string>();
+  let needsReview = false;
+  for (const input of inputs) {
+    const weight = grams(input?.grams);
+    if (typeof input?.name !== "string" || !input.name.trim() || input.name.length > 100 || weight === null || names.has(input.name.trim())) {
+      needsReview = true;
+      continue;
+    }
+    names.add(input.name.trim());
+    components.push({ name: input.name.trim(), grams: weight, unitPricePerKg: null });
+  }
+  const pairWeightGrams = components.reduce((sum, component) => sum + component.grams, 0);
+  const declared = grams(object.yarnWeightPerPair);
+  if (object.yarnWeightPerPair != null && (declared === null || Math.abs((declared ?? 0) - pairWeightGrams) > 0.005)) needsReview = true;
+  const result: OpData = {
+    technicalProfile: components.length ? { components, pairWeightGrams, manufacturingCostPerPair: null,
+      yarnCostPerPair: null, totalCostPerPair: null, currency: "SAR" } : null,
+    ...(declared !== null ? { legacyDeclaredPairWeightGrams: declared } : {}),
+    ...(needsReview ? { legacyTechnicalProfileNeedsReview: true } : {}),
+  };
+  // Copy only explicitly saved, valid percentages. Never derive a composition from gram weights.
+  const composition = object.yarnComposition ?? object.yarns;
+  if (composition !== undefined) {
+    try { result.yarnComposition = validateOrderComposition(composition); }
+    catch { /* Preserve raw history, but do not promote an invalid composition into active basics. */ }
+  }
+  return result;
+}
+
+/** A virtual reference only: never inserted into op_documents or the legacy table. */
+export function mapLegacyOperationProduct(row: LegacyOperationProduct): OpRecord {
+  const id = Number(row.id);
+  if (!Number.isSafeInteger(id) || id <= 0 || typeof row.barcode !== "string" || typeof row.name !== "string")
+    throw new Error("هوية منتج الدليل القديم تالفة");
+  const timestamp = (value: Date | string) => {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime())) throw new Error("تاريخ منتج الدليل القديم تالف");
+    return date.toISOString();
+  };
+  const weightGrams = row.weightGrams === null ? null : Number(row.weightGrams);
+  if (weightGrams !== null && (!Number.isFinite(weightGrams) || weightGrams < 0))
+    throw new Error("وزن منتج الدليل القديم تالف");
+  // Preserve saved details verbatim. Legacy yarnRubber/yarnCotton/etc are grams, NOT ratios.
+  // No product type, composition percentage, or price is inferred from these values.
+  const yarnDetails = row.yarnDetails == null ? null : json<unknown>(row.yarnDetails);
+  const attachments = row.attachments == null ? [] : json<unknown>(row.attachments);
+  return {
+    id: `legacy-product-${id}`,
+    kind: "product",
+    reference: row.barcode,
+    status: "active",
+    version: 1,
+    ownerId: row.createdBy == null ? 0 : Number(row.createdBy),
+    assigneeId: null,
+    createdAt: timestamp(row.createdAt),
+    updatedAt: timestamp(row.updatedAt),
+    data: {
+      legacyProductId: id,
+      legacyBarcode: row.barcode,
+      name: row.name,
+      size: row.size,
+      color: row.color,
+      weightGrams,
+      yarnDetails,
+      imageUrl: row.imageUrl,
+      attachments,
+      ...legacyGramProfile(yarnDetails),
+    },
+  };
+}
+
+/** Current v2 references always win, including tombstones: deletion must not resurrect legacy rows. */
+export function operationProductCatalog(
+  legacyRows: LegacyOperationProduct[],
+  records: OpRecord[],
+): OpRecord[] {
+  const current = records.filter(record => record.kind === "product");
+  const replaced = new Set(current.map(record => Number(record.data.legacyProductId))
+    .filter(id => Number.isSafeInteger(id) && id > 0));
+  return [
+    ...legacyRows.filter(row => Number(row.isActive) === 1 && !replaced.has(Number(row.id)))
+      .map(mapLegacyOperationProduct),
+    ...current.filter(record => record.status === "active"),
+  ];
+}
+
+export function canReadOperationProductCatalog(actor: OpActor): boolean {
+  const permissions = permissionsFor(actor);
+  return actor.isActive !== 0 && (
+    permissions.some(permission => permission === "orders" || permission === "production") ||
+    (permissions.includes("reports") && ["upper_management", "board_representative", "board_chair", "executive_management"].includes(operationDepartment(actor)))
+  );
+}
+
+async function loadProductCatalog(tx: OperationsDatabase, state: OpState): Promise<OpRecord[]> {
+  // Identity catalog, not stock: include ALL active products, even never produced / zero stock.
+  // Do not swallow missing-table, permission, corrupt-JSON, or connectivity errors.
+  const products = rows(await tx.execute(sql`SELECT id,barcode,name,size,color,weightGrams,yarnDetails,imageUrl,attachments,isActive,createdBy,createdAt,updatedAt FROM products WHERE isActive=1 ORDER BY id`));
+  return operationProductCatalog(products, state.records);
 }
 
 /** Explicit provisioning ONLY: not imported by startup and never automatically called by a read or command.
@@ -175,6 +308,7 @@ function snapshot(
   state: OpState,
   staff: OpActor[],
   actor: OpActor,
+  productCatalog?: OpRecord[],
 ): OpSnapshot {
   return {
     ...visibleState(state, actor),
@@ -187,6 +321,7 @@ function snapshot(
     })),
     permissions: permissionsFor(actor),
     serverTime: new Date().toISOString(),
+    ...(productCatalog !== undefined && canReadOperationProductCatalog(actor) ? { productCatalog } : {}),
   };
 }
 /** Consistent read transaction; missing schema, connectivity and SQL errors always propagate. */
@@ -199,7 +334,10 @@ export async function getOperationsSnapshot(
     async (tx) => {
       const state = await loadState(tx, false);
       const staff = await activeStaff(tx);
-      return snapshot(state, staff, authenticatedActor(staff, actor));
+      const authenticated = authenticatedActor(staff, actor);
+      const productCatalog = canReadOperationProductCatalog(authenticated)
+        ? await loadProductCatalog(tx, state) : undefined;
+      return snapshot(state, staff, authenticated, productCatalog);
     },
     { isolationLevel: "repeatable read" },
   ); // SELECT-only; TiDB rejects START TRANSACTION READ ONLY.
@@ -251,6 +389,17 @@ function validateTargets(
       );
     return target;
   };
+  if (command.action === "order.receive") {
+    if (!record || record.kind !== "production_order")
+      throw new OperationsError("NOT_FOUND", "أمر الإنتاج غير موجود");
+    const target = find(record.assigneeId);
+    const director = (person: OpActor) => person.role === "admin" ||
+      (operationDepartment(person) === "production" && ["manager", "supervisor"].includes(person.role));
+    if (!director(target) || !permissionsFor(target).includes("orders"))
+      throw new OperationsError("BAD_REQUEST", "مستلم أمر الإنتاج ليس مدير إنتاج مفعّلًا ومخوّلًا");
+    if (actor.role !== "admin" && (actor.id !== target.id || !director(actor) || !permissionsFor(actor).includes("orders")))
+      throw new OperationsError("FORBIDDEN", "استلام أمر الإنتاج للمستلم المعيّن والمخوّل فقط");
+  }
   // Validate even irrelevant target fields so callers cannot silently store nonexistent personnel.
   if (d.receiverId !== undefined) {
     const target = find(d.receiverId);
@@ -431,11 +580,14 @@ export async function runOperationsCommand(
       const staff = await activeStaff(tx),
         actor = authenticatedActor(staff, suppliedActor);
       let productionReceiverId: number | undefined;
+      let productCatalog: OpRecord[] | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
       if (!before.events.some((e) => e.key === command.key)) {
         validateTargets(command, before, staff, actor);
         await validatePrivateFiles(tx, command, before, actor);
-        if (command.action === "order.submit") {
+        if (["order.save", "order.submit", "order.receive", "sales.toProduction", "product.save", "product.delete"].includes(command.action) && canReadOperationProductCatalog(actor))
+          productCatalog = await loadProductCatalog(tx, before);
+        if (["order.submit", "sales.toProduction"].includes(command.action)) {
           const isDirector = (a: OpActor) => a.role === "admin" ||
             (operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role));
           const existing = before.records.find(r => r.id === command.id);
@@ -468,9 +620,16 @@ export async function runOperationsCommand(
           if (record) record.assigneeId = target.id;
         }
       }
-      const result = applyCommand(before, command, actor, new Date(), { productionReceiverId });
+      const result = applyCommand(before, command, actor, new Date(), { productionReceiverId, productCatalog });
       if (!result.idempotent) await persist(tx, before, result.state);
-      const safe = snapshot(result.state, staff, actor);
+      if (productCatalog === undefined && !result.idempotent && canReadOperationProductCatalog(actor))
+        productCatalog = await loadProductCatalog(tx, result.state);
+      // Re-overlay new v2 changes without a second legacy read, and never read legacy on a retry.
+      const safe = snapshot(result.state, staff, actor, productCatalog === undefined ? undefined : [
+        ...productCatalog.filter(record => record.id.startsWith("legacy-product-") && !result.state.records.some(current =>
+          current.kind === "product" && Number(current.data.legacyProductId) === Number(record.data.legacyProductId))),
+        ...result.state.records.filter(record => record.kind === "product" && record.status === "active"),
+      ]);
       // Never return an unfiltered authoritative state across the RPC boundary.
       return {
         state: {

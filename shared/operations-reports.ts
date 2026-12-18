@@ -14,6 +14,10 @@ import {
 } from "./operations-order-tracking";
 import { orderReceiptParts } from "./operations-order-input";
 import { orderTechnicalSpecifications } from "./operations-order-composition";
+import {
+  buildProductionOrderTimeline,
+  orderTimelineProductValues,
+} from "./operations-order-timeline";
 
 export type ReportFilters = {
   machineId?: string;
@@ -784,6 +788,11 @@ export function buildOperationsReport(
               "اسم اللون": text(e.snapshot.color),
               "رقم اللون": text(e.snapshot.colorNumber) || null,
               ...orderRequesterValues(e.snapshot),
+              ...orderTimelineProductValues(e.snapshot),
+              "وقت استلام المدير الفعلي":
+                e.action === "order.receive" ? e.at : null,
+              "مستلم الأمر": e.action === "order.receive" ? e.actorName : null,
+              "عدد الإرسالات": e.snapshot.sendCount ?? null,
               "تعليمات التنفيذ": text(e.snapshot.instructions),
               "المطلوب (زوج)": nonnegative(e.snapshot.pairs),
               الإجراء: e.action,
@@ -824,6 +833,10 @@ export function buildOperationsReport(
             "اسم اللون": text(r.data.color),
             "رقم اللون": text(r.data.colorNumber) || null,
             ...orderRequesterValues(r.data),
+            ...orderTimelineProductValues(r.data),
+            "وقت استلام المدير الفعلي": null,
+            "مستلم الأمر": null,
+            "عدد الإرسالات": r.data.sendCount ?? null,
             "تعليمات التنفيذ": text(r.data.instructions),
             "المطلوب (زوج)": nonnegative(r.data.pairs),
             الإجراء: r.status === "completed" ? "منتهي" : r.status,
@@ -860,12 +873,103 @@ export function buildOperationsReport(
       "تاريخ الإكمال",
       "وقت الإكمال",
       "مسؤول الإكمال",
+      "وقت استلام المدير الفعلي",
+      "مستلم الأمر",
+      "عدد الإرسالات",
+      "معرّف المنتج",
+      "إصدار المنتج",
+      "مكونات الزوج المحفوظة",
+      "وزن الزوج (جم)",
+      "تكلفة التصنيع للزوج (ر.س)",
+      "تكلفة الخيوط للزوج (ر.س)",
+      "التكلفة الإجمالية للزوج (ر.س)",
+      "العملة",
       "الإجراء",
       "المسؤول",
       "الإصدار",
       "التوقيع",
     ],
     orderRows,
+  );
+  const timelineRows = buildProductionOrderTimeline(state)
+    .filter(
+      (entry) =>
+        inPeriod(operationsBusinessDate(entry.at), from, to) &&
+        matchesRecord(byId.get(entry.recordId)),
+    )
+    .map((entry) => {
+      const record = byId.get(entry.recordId)!;
+      const event = state.events.find((e) => e.id === entry.eventId)!;
+      const date = operationsBusinessDate(entry.at)!;
+      const identity = entry.order ?? {};
+      const sources = entry.movementIds.length
+        ? entry.movementIds.map((id) => ({
+            ...source(
+              record,
+              date,
+              event,
+              state.movements.find((m) => m.id === id),
+            ),
+            ...identity,
+          }))
+        : [{ ...source(record, date, event), ...identity }];
+      return row(
+        entry.id,
+        {
+          المرجع: entry.reference,
+          "التاريخ الفعلي": date,
+          "وقت الإجراء الفعلي": entry.at,
+          ...identityValues(entry.order),
+          "معرّف الطلب": entry.order?.orderId ?? null,
+          "معرّف الدفعة": entry.batchId,
+          الدفعة: entry.batchReference,
+          المرحلة: entry.stageLabel,
+          الإجراء: entry.actionLabel,
+          "رمز الإجراء": entry.action,
+          المسؤول: entry.actorName,
+          "معرّف المسؤول": entry.actorId,
+          الإصدار: entry.version,
+          "عدد الإرسالات": entry.sendCount,
+          "إصدار الأمر المستلم": entry.receivedVersion,
+          "المطلوب (زوج)": entry.requestedPairs,
+          "أول (زوج)": entry.firstPairs,
+          "ثانٍ (زوج)": entry.secondPairs,
+          "المخزن فعليًا (زوج)": entry.storedPairs,
+          "حركات المخزون": entry.movementIds.join("، ") || null,
+          ...entry.productValues,
+          التوقيع: entry.signature ? "موثق" : "غير مسجل",
+        },
+        sources,
+      );
+    });
+  section(
+    "orderTimeline",
+    "تتبع أوامر الإنتاج",
+    [
+      "المرجع",
+      "التاريخ الفعلي",
+      "وقت الإجراء الفعلي",
+      ...orderColumns,
+      "معرّف الطلب",
+      "معرّف الدفعة",
+      "الدفعة",
+      "المرحلة",
+      "الإجراء",
+      "رمز الإجراء",
+      "المسؤول",
+      "معرّف المسؤول",
+      "الإصدار",
+      "عدد الإرسالات",
+      "إصدار الأمر المستلم",
+      "المطلوب (زوج)",
+      "أول (زوج)",
+      "ثانٍ (زوج)",
+      "المخزن فعليًا (زوج)",
+      "حركات المخزون",
+      ...Object.keys(orderTimelineProductValues({})),
+      "التوقيع",
+    ],
+    timelineRows,
   );
   let yarnIssuedGrams = 0,
     yarnReceivedGrams = 0,
@@ -1063,6 +1167,7 @@ export function buildOperationsReport(
             المنتج: text(p.name),
             المقاس: text(p.size),
             اللون: text(p.color),
+            ...orderTimelineProductValues({ ...f.data, ...p }),
             "أول (زوج)": first,
             "ثانٍ (زوج)": second,
             "المجموع (زوج)": first + second,
@@ -1090,6 +1195,15 @@ export function buildOperationsReport(
       "المنتج",
       "المقاس",
       "اللون",
+      "معرّف المنتج",
+      "إصدار المنتج",
+      "المواصفات الفنية",
+      "مكونات الزوج المحفوظة",
+      "وزن الزوج (جم)",
+      "تكلفة التصنيع للزوج (ر.س)",
+      "تكلفة الخيوط للزوج (ر.س)",
+      "التكلفة الإجمالية للزوج (ر.س)",
+      "العملة",
       "أول (زوج)",
       "ثانٍ (زوج)",
       "المجموع (زوج)",
@@ -1914,6 +2028,7 @@ export function buildOperationsReport(
   const signedDocuments = state.events
     .filter(
       (e) =>
+        byId.has(e.recordId) &&
         e.signature &&
         inPeriod(operationsBusinessDate(e.at), from, to) &&
         matchesRecord(byId.get(e.recordId)),
@@ -1981,7 +2096,12 @@ export function renderOperationsReportHtml(
   sectionId?: string,
 ): string {
   const sections = sectionId
-    ? report.sections.filter((s) => s.id === sectionId)
+    ? report.sections.filter(
+        (s) =>
+          s.id === sectionId ||
+          (["orders", "production"].includes(sectionId) &&
+            s.id === "orderTimeline"),
+      )
     : report.sections;
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقارير العمليات</title><style>@page{size:A4 landscape;margin:12mm}body{font-family:Arial,sans-serif;color:#123D32;font-size:11px}h1{font-size:20px}h2{font-size:16px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #bbb;padding:5px;text-align:right;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}section{margin-bottom:20px}.sources{font-size:9px;color:#444}.totals{font-weight:bold}</style></head><body><h1>الأهداف وإجراءات التنفيذ والمراقبة — تقارير العمليات</h1><p>الفترة: ${escapeHtml(report.from)} إلى ${escapeHtml(report.to)}</p><p>الماكينة: ${escapeHtml(report.filterLabels.machine)} | الوردية: ${escapeHtml(report.filterLabels.shift)} | الحالة: ${escapeHtml(report.filterLabels.status)}</p>${report.metricCards.map((m) => `<span>${escapeHtml(m.label)}: ${escapeHtml(display(m.value))} ${escapeHtml(m.unit)} | </span>`).join("")}${sections
     .map(

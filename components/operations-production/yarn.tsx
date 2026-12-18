@@ -5,6 +5,8 @@ import { useAuth } from "../../lib/auth-context";
 import { operationDepartment } from "../../shared/operations-engine";
 import { OrderDetails } from "./order-details";
 import type { OpRecord } from "../../shared/operations-model";
+import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
+import { canManageProducts } from "./product-catalog";
 import {
   Attachments,
   Button,
@@ -42,7 +44,11 @@ const emptyLine = (): YarnLine => ({
   issuedGrams: 0,
 });
 export function YarnForm(
-  props: PanelProps & { record?: OpRecord; close?: () => void; initialOrderId?: string },
+  props: PanelProps & {
+    record?: OpRecord;
+    close?: () => void;
+    initialOrderId?: string;
+  },
 ) {
   const { record, snapshot } = props;
   const [lines, setLines] = useState<YarnLine[]>(
@@ -51,7 +57,9 @@ export function YarnForm(
         emptyLine(),
       ],
   );
-  const [orderId, setOrderId] = useState(record?.data.productionOrderId ?? props.initialOrderId ?? "");
+  const [orderId, setOrderId] = useState(
+    record?.data.productionOrderId ?? props.initialOrderId ?? "",
+  );
   const [signature, setSignature] = useState("");
   const [attachments, setAttachments] = useState<any[]>(
     record?.data.attachments ?? [],
@@ -76,6 +84,15 @@ export function YarnForm(
         if (!Number.isFinite(line.grams) || line.grams <= 0)
           throw new Error(`كمية البند ${index + 1} يجب أن تكون أكبر من صفر`);
       });
+      if (orderId && !record) {
+        const order = snapshot.records.find(
+          (item) => item.id === orderId && item.kind === "production_order",
+        );
+        if (!order || order.status !== "sent" || !orderReceiptIsCurrent(order))
+          throw new Error(
+            "استلم الإرسال الحالي لأمر الإنتاج بالتوقيع قبل طلب المواد الخام",
+          );
+      }
       await action.issue(
         "yarn.save",
         {
@@ -103,7 +120,12 @@ export function YarnForm(
         options={[
           { label: "بدون ربط", value: "" },
           ...snapshot.records
-            .filter((item) => item.kind === "production_order")
+            .filter(
+              (item) =>
+                item.kind === "production_order" &&
+                (item.id === record?.data.productionOrderId ||
+                  (item.status === "sent" && orderReceiptIsCurrent(item))),
+            )
             .map((item) => ({
               label: `${item.reference} · ${item.data.name}`,
               value: item.id,
@@ -352,37 +374,170 @@ function YarnCard(props: PanelProps & { record: OpRecord }) {
     </Card>
   );
 }
+
+function ProductionOrderInboxCard(
+  props: PanelProps & {
+    record: OpRecord;
+    requestMaterials: () => void;
+  },
+) {
+  const { record } = props;
+  const router = useRouter();
+  const { user } = useAuth();
+  const [receiving, setReceiving] = useState(false);
+  const [signature, setSignature] = useState("");
+  const assigned = !!user && record.assigneeId === user.id;
+  const canReceive = assigned && canManageProducts(user);
+  const canExecute =
+    !!user &&
+    user.isActive !== 0 &&
+    (user.role === "admin" || operationDepartment(user) === "production");
+  const received = orderReceiptIsCurrent(record);
+  const action = useAction(async (command) => {
+    const result = await props.run(command);
+    if (!result) throw new Error("تعذر تأكيد الاستلام؛ احتُفظ بالتوقيع");
+    return result;
+  }, props.busy);
+  const receive = () =>
+    action.perform(async () => {
+      if (!canReceive)
+        throw new Error(
+          "الاستلام لمدير أو مشرف الإنتاج النشط المعيّن أو الأدمن المعيّن فقط",
+        );
+      if (record.status !== "sent" || received)
+        throw new Error("الإرسال الحالي مستلم أو لم يعد متاحًا؛ حدّث البيانات");
+      requireSignature(signature);
+      const result = await action.issue("order.receive", { signature }, record);
+      if (
+        !result?.record ||
+        result.record.status !== "sent" ||
+        !orderReceiptIsCurrent(result.record)
+      )
+        throw new Error(
+          "تعذر تأكيد استلام الإرسال الحالي؛ حدّث البيانات قبل التنفيذ",
+        );
+      setReceiving(false);
+      setSignature("");
+    }, "تم استلام أمر الإنتاج بالتوقيع؛ أصبح التنفيذ وطلب المواد الاختياري متاحين.");
+  const executable =
+    received && canExecute && record.status === "sent" && !action.disabled;
+  return (
+    <Card title={`أمر محوّل للإنتاج — ${record.reference}`}>
+      {action.notices}
+      <OrderDetails record={record} snapshot={props.snapshot} />
+      <Text style={styles.text}>
+        استلام أمر الإنتاج:{" "}
+        {received
+          ? `مستلم · ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
+          : "مرسل — بانتظار استلام الإرسال الحالي بالتوقيع"}
+      </Text>
+      {!received ? (
+        <>
+          <Notice
+            text={
+              canReceive
+                ? "افتح نموذج استلام أمر الإنتاج ووقّع لتأكيد استلامه. عرض الأمر أو فتح الصندوق لا يعني استلامه؛ التعديل أو إعادة الإرسال يتطلب استلامًا جديدًا."
+                : "استلام الأمر متاح للمستلم المعيّن فقط: مدير الإنتاج أو مشرف الإنتاج النشط أو الأدمن المعيّن."
+            }
+            tone="warning"
+          />
+          <Button
+            title={
+              receiving ? "إلغاء استلام أمر الإنتاج" : "استلام أمر الإنتاج"
+            }
+            disabled={action.disabled || !canReceive}
+            onPress={() => {
+              if (canReceive && !action.disabled) setReceiving(!receiving);
+            }}
+          />
+          {receiving && canReceive ? (
+            <View style={styles.group}>
+              <Text style={styles.title}>
+                توقيع استلام أمر الإنتاج — {record.reference}
+              </Text>
+              <Signature value={signature} onChange={setSignature} />
+              <Button
+                title="تأكيد استلام أمر الإنتاج"
+                disabled={action.disabled}
+                onPress={() => receive()}
+              />
+            </View>
+          ) : null}
+        </>
+      ) : null}
+      <Row>
+        <Button
+          title={`تنفيذ الأمر ${record.reference}`}
+          disabled={!executable}
+          onPress={() => {
+            if (executable)
+              router.push(
+                `/operations/production?orderId=${encodeURIComponent(record.id)}` as any,
+              );
+          }}
+        />
+        <Button
+          title={`طلب مواد خام للأمر ${record.reference}`}
+          secondary
+          disabled={!executable}
+          onPress={() => {
+            if (executable) props.requestMaterials();
+          }}
+        />
+      </Row>
+      <RecordPrint
+        record={record}
+        snapshot={props.snapshot}
+        disabled={props.busy}
+      />
+    </Card>
+  );
+}
+
 export function YarnPanel(props: PanelProps) {
   const [open, setOpen] = useState(false);
   const [orderId, setOrderId] = useState("");
-  const router = useRouter();
   const { user } = useAuth();
-  const canProduce = user?.role === "admin" || (user && operationDepartment(user) === "production");
-  const orders = props.snapshot.records.filter(record => record.kind === "production_order" && record.status === "sent");
+  const canProduce =
+    !!user &&
+    user.isActive !== 0 &&
+    (user.role === "admin" || operationDepartment(user) === "production");
+  const orders = props.snapshot.records.filter(
+    (record) => record.kind === "production_order" && record.status === "sent",
+  );
   const requests = props.snapshot.records
     .filter((record) => record.kind === "yarn_request")
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return (
     <View style={styles.panel}>
-      <Notice text="الأمر يرسل لمدير الإنتاج. يطلب مواد خام من المستودع عند الحاجة فقط؛ إذا لم يحتجها يحدد الأمر ويبدأ الإنتاج مباشرة. طلب المواد لا يعني صرفها أو استلامها." />
-      {orders.map(order => <Card key={order.id} title={`أمر محوّل للإنتاج — ${order.reference}`}>
-        <OrderDetails record={order} snapshot={props.snapshot} />
-        <Row>
-          <Button title={`تنفيذ الأمر ${order.reference}`} disabled={props.busy || !canProduce}
-            onPress={() => router.push(`/operations/production?orderId=${encodeURIComponent(order.id)}` as any)} />
-          <Button title={`طلب مواد خام للأمر ${order.reference}`} secondary disabled={props.busy || !canProduce}
-            onPress={() => { setOrderId(order.id); setOpen(true); }} />
-        </Row>
-        <RecordPrint record={order} snapshot={props.snapshot} disabled={props.busy} />
-      </Card>)}
+      <Notice text="الأمر يرسل لمدير الإنتاج؛ يلزم استلام أمر الإنتاج بالتوقيع أولًا. بعد الاستلام يبدأ التنفيذ مباشرة أو يطلب مواد خام من المستودع عند الحاجة فقط. طلب المواد لا يعني صرفها أو استلامها." />
+      {orders.map((order) => (
+        <ProductionOrderInboxCard
+          key={`${order.id}:${order.version}`}
+          {...props}
+          record={order}
+          requestMaterials={() => {
+            setOrderId(order.id);
+            setOpen(true);
+          }}
+        />
+      ))}
       <Button
         title={open ? "إخفاء طلب الخيوط" : "طلب خيوط جديد"}
-        onPress={() => { setOrderId(""); setOpen(!open); }}
+        onPress={() => {
+          setOrderId("");
+          setOpen(!open);
+        }}
         disabled={props.busy || !canProduce}
       />
       {open ? (
         <Card title="طلب خيوط للإنتاج">
-          <YarnForm key={orderId || "unlinked"} {...props} initialOrderId={orderId} close={() => setOpen(false)} />
+          <YarnForm
+            key={orderId || "unlinked"}
+            {...props}
+            initialOrderId={orderId}
+            close={() => setOpen(false)}
+          />
         </Card>
       ) : null}
       {!requests.length ? (

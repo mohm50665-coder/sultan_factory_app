@@ -48,6 +48,16 @@ import { YarnPanel } from "./yarn";
 import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
 import { OrderQuantity } from "./order-quantity";
 import { OrderComposition } from "./order-composition";
+import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
+import {
+  canManageProducts,
+  catalogProducts,
+  legacyProduct,
+  productCompositionComplete,
+  productLabel,
+  ProductCatalogPanel,
+  ProductPicker,
+} from "./product-catalog";
 
 const customerFields = [
   ["name", "اسم العميل"],
@@ -55,6 +65,8 @@ const customerFields = [
   ["phone", "رقم الجوال"],
 ] as const;
 const blank = () => ({
+  productId: "",
+  productVersion: 0,
   name: "",
   size: "",
   color: "",
@@ -114,6 +126,38 @@ function OrderForm({
   });
   const editBase = useRef(record);
   const { user } = useAuth();
+  const privileged = canManageProducts(user);
+  const products = catalogProducts(snapshot);
+  const selectedProduct = products.find(
+    (product) => product.id === form.productId,
+  );
+  const compositionLocked =
+    !!form.productId && productCompositionComplete(selectedProduct) && !privileged;
+  const canEditIdentity = (field: string) => {
+    if (!form.productId) return privileged;
+    return (
+      legacyProduct(selectedProduct) &&
+      !String(selectedProduct?.data[field] ?? "").trim()
+    );
+  };
+  const selectProduct = (product: OpRecord) =>
+    setForm((previous) => ({
+      ...previous,
+      productId: product.id,
+      productVersion: product.version,
+      name: String(product.data.name ?? ""),
+      size: String(product.data.size ?? ""),
+      color: String(product.data.color ?? ""),
+      colorNumber: String(product.data.colorNumber ?? ""),
+      type: String(product.data.type ?? ""),
+      yarnComposition:
+        Array.isArray(product.data.yarnComposition) &&
+        product.data.yarnComposition.length
+          ? product.data.yarnComposition.map(
+              (component: OrderYarnComponent) => ({ ...component }),
+            )
+          : blank().yarnComposition,
+    }));
   const goals = snapshot.records.filter((goal) => {
     if (
       goal.kind !== "goal" ||
@@ -145,11 +189,35 @@ function OrderForm({
     return result;
   }, busy);
   const update = (field: string, value: any) =>
-    setForm((previous) => ({ ...previous, [field]: value }));
+    setForm((previous) => {
+      if (
+        ["name", "size", "color", "colorNumber", "type"].includes(field) &&
+        !canEditIdentity(field)
+      )
+        return previous;
+      if (
+        field === "yarnComposition" &&
+        (compositionLocked || (!form.productId && !privileged))
+      )
+        return previous;
+      return { ...previous, [field]: value };
+    });
   const validate = () => {
+    if (!form.productId && !privileged)
+      throw new Error(
+        "اختر منتجًا محفوظًا؛ إنشاء منتج أو عينة جديدة للأدمن ومدير الإنتاج أو مشرف الإنتاج فقط",
+      );
+    if (
+      form.productId &&
+      (!selectedProduct || selectedProduct.version !== form.productVersion)
+    )
+      throw new Error(
+        "تغيّر ملف المنتج أو لم يعد متاحًا؛ اختر المنتج المحفوظ مجددًا قبل الحفظ",
+      );
     requireText(form.name, "اسم المنتج");
     requireText(form.size, "المقاس");
     requireText(form.color, "اسم اللون");
+    requireText(form.type, "نوع المنتج");
     if (!integer(form.pairs) || form.pairs <= 0)
       throw new Error("عدد الأزواج يجب أن يكون عددًا صحيحًا موجبًا");
     const dueAt = orderReceiptAt(form.receiptDate, form.receiptTime);
@@ -171,6 +239,9 @@ function OrderForm({
     return {
       ...payload,
       yarnComposition,
+      productId: form.productId || (record?.data.productId ? null : undefined),
+      productVersion: form.productId ? form.productVersion : undefined,
+      technicalSpecifications: orderTechnicalSpecifications(yarnComposition),
       planId: form.planId || null,
       customer: {
         name: form.customer.name,
@@ -209,45 +280,153 @@ function OrderForm({
         onChange={(value) => update("orderKind", value)}
         options={[...ORDER_KINDS]}
       />
+      <ProductPicker
+        products={products}
+        productId={form.productId}
+        onSelect={selectProduct}
+      />
+      {form.productId ? (
+        <Notice
+          text={
+            selectedProduct
+              ? `المنتج المعتمد المختار: ${productLabel(selectedProduct)}. تُحفظ هويته وإصداره ومواصفاته تلقائيًا مع الأمر؛ تحفظ مواصفاته تلقائيًا دون إعادة تسمية هوية المنتج.`
+              : "ملف المنتج المختار غير متاح؛ تبقى بيانات الأمر للقراءة. اختر منتجًا محفوظًا مجددًا قبل الحفظ."
+          }
+          tone={selectedProduct ? "success" : "warning"}
+        />
+      ) : (
+        <Notice
+          text={
+            privileged
+              ? "لم يُختر منتج محفوظ. الحفظ الصريح ينشئ ملف منتج جديدًا بالبيانات المكتملة؛ لن يُعاد تسمية أي منتج محفوظ."
+              : "اختر منتجًا محفوظًا لملء الاسم والمقاس واللون والنوع وتركيبة الخيوط تلقائيًا. لا تملك صلاحية إنشاء منتج أو عينة حرة."
+          }
+        />
+      )}
+      {selectedProduct && selectedProduct.version !== form.productVersion ? (
+        <Notice
+          text={`اختر المنتج مجددًا لمراجعة النسخة الحالية؛ إصدار المنتج في الأمر ${form.productVersion} والإصدار الحالي ${selectedProduct.version}. لن تُستبدل البيانات التاريخية تلقائيًا.`}
+          tone="warning"
+        />
+      ) : null}
+      {legacyProduct(selectedProduct) ? (
+        <Notice
+          text="منتج قديم: استكمل الحقول الناقصة وتركيبة الخيوط بمجموع 100%؛ تُحفظ المواصفات تلقائيًا عند حفظ الأمر."
+          tone="warning"
+        />
+      ) : null}
+      {privileged ? (
+        <Row>
+          <Button
+            title="إنشاء منتج / عينة جديدة"
+            secondary
+            disabled={action.disabled}
+            onPress={() =>
+              setForm((previous) => ({
+                ...previous,
+                productId: "",
+                productVersion: 0,
+                name: "",
+                size: "",
+                color: "",
+                colorNumber: "",
+                type: PRODUCT_TYPES[0],
+                yarnComposition: blank().yarnComposition,
+              }))
+            }
+          />
+          {form.productId ? (
+            <Button
+              title="إنشاء متغير جديد من المنتج المختار"
+              secondary
+              disabled={action.disabled}
+              onPress={() =>
+                setForm((previous) => ({
+                  ...previous,
+                  productId: "",
+                  productVersion: 0,
+                }))
+              }
+            />
+          ) : null}
+        </Row>
+      ) : null}
       <Row>
-        <Field
-          label="اسم المنتج"
-          value={form.name}
-          onChange={(value) => update("name", value)}
-        />
-        <Select
-          label="المقاس"
-          value={form.size}
-          onChange={(value) => update("size", value)}
-          options={orderSizeOptions(form.size)}
-        />
-        <Field
-          label="اسم اللون"
-          value={form.color}
-          onChange={(value) => update("color", value)}
-        />
-        <Field
-          label="رقم اللون"
-          value={form.colorNumber}
-          onChange={(value) => update("colorNumber", value)}
-        />
+        {canEditIdentity("name") ? (
+          <Field
+            label="اسم المنتج"
+            value={form.name}
+            onChange={(value) => update("name", value)}
+          />
+        ) : (
+          <Text style={styles.text}>
+            اسم المنتج: {form.name || "اختر منتجًا محفوظًا"}
+          </Text>
+        )}
+        {canEditIdentity("size") ? (
+          <Select
+            label="المقاس"
+            value={form.size}
+            onChange={(value) => update("size", value)}
+            options={orderSizeOptions(form.size)}
+          />
+        ) : (
+          <Text style={styles.text}>المقاس: {form.size || "غير مسجل"}</Text>
+        )}
+        {canEditIdentity("color") ? (
+          <Field
+            label="اسم اللون"
+            value={form.color}
+            onChange={(value) => update("color", value)}
+          />
+        ) : (
+          <Text style={styles.text}>اسم اللون: {form.color || "غير مسجل"}</Text>
+        )}
+        {canEditIdentity("colorNumber") ? (
+          <Field
+            label="رقم اللون"
+            value={form.colorNumber}
+            onChange={(value) => update("colorNumber", value)}
+          />
+        ) : (
+          <Text style={styles.text}>
+            رقم اللون: {form.colorNumber || "غير مسجل"}
+          </Text>
+        )}
       </Row>
       <Row>
         <OrderQuantity
           value={form.pairs}
           onChange={(value) => update("pairs", value)}
         />
-        <Select
-          label="نوع المنتج"
-          value={form.type}
-          onChange={(value) => update("type", value)}
-          options={PRODUCT_TYPES.map((value) => ({ label: value, value }))}
-        />
+        {canEditIdentity("type") ? (
+          <Select
+            label="نوع المنتج"
+            value={form.type}
+            onChange={(value) => update("type", value)}
+            options={PRODUCT_TYPES.map((value) => ({ label: value, value }))}
+          />
+        ) : (
+          <Text style={styles.text}>نوع المنتج: {form.type || "غير مسجل"}</Text>
+        )}
       </Row>
-      <OrderComposition
-        value={form.yarnComposition}
-        onChange={(value) => update("yarnComposition", value)}
-      />
+      {compositionLocked || (!form.productId && !privileged) ? (
+        <Text style={styles.text}>
+          المواصفات الفنية المحفوظة:{" "}
+          {orderTechnicalSpecifications(form.yarnComposition) ||
+            "اختر منتجًا محفوظًا"}
+        </Text>
+      ) : (
+        <OrderComposition
+          value={form.yarnComposition}
+          onChange={(value) => update("yarnComposition", value)}
+        />
+      )}
+      <Text style={styles.muted}>
+        تُحفظ تركيبة الخيوط والمواصفات الفنية تلقائيًا مع هوية المنتج المختار.
+        لتغيير هوية منتج محفوظ اختر متغيرًا جديدًا صراحةً؛ لا يُعاد تسمية المنتج
+        الأصلي.
+      </Text>
       <Select
         label="مصدر الطلب"
         value={form.source}
@@ -373,7 +552,7 @@ function OrderForm({
               : "حفظ وإرسال أمر الإنتاج"
           }
           onPress={() => void save()}
-          disabled={action.disabled}
+          disabled={action.disabled || (!form.productId && !privileged)}
         />
         {close ? (
           <Button
@@ -386,8 +565,9 @@ function OrderForm({
       </Row>
       {!record ? (
         <Text style={styles.muted}>
-          الحفظ يرسل الأمر مباشرة إلى مدير الإنتاج. يطلب المواد الخام من
-          المستودع عند الحاجة فقط، وإلا يبدأ الإنتاج من نفس الأمر.
+          الحفظ يرسل الأمر مباشرة إلى مدير الإنتاج. بعد استلام أمر الإنتاج
+          بالتوقيع يبدأ التنفيذ من نفس الأمر، وطلب المواد الخام اختياري عند
+          الحاجة.
         </Text>
       ) : null}
     </View>
@@ -434,6 +614,18 @@ function OrderCard(
           </Text>
           <Text style={styles.text}>
             {record.data.name} · {record.data.size} · {record.data.type}
+          </Text>
+          <Text style={styles.muted}>
+            ملف المنتج:{" "}
+            {record.data.productId
+              ? `${record.data.productId} · إصدار المنتج ${record.data.productVersion ?? "غير مسجل"}`
+              : "أمر قديم دون ملف منتج مرتبط؛ تبقى بياناته محفوظة للقراءة"}
+          </Text>
+          <Text style={styles.text}>
+            استلام أمر الإنتاج:{" "}
+            {orderReceiptIsCurrent(record)
+              ? `مستلم من ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
+              : "مرسل — لم يُستلم الإرسال الحالي بعد"}
           </Text>
           <Text style={styles.text}>
             المواصفات الفنية:{" "}
@@ -523,7 +715,7 @@ export function OrdersPanel(props: PanelProps) {
     setNewOpen(false);
     setTab("yarn");
     setSavedMessage(
-      `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. طلب المواد الخام اختياري؛ يمكن بدء الإنتاج مباشرة من الأمر.`,
+      `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. يلزم استلام أمر الإنتاج بالتوقيع قبل التنفيذ؛ طلب المواد الخام اختياري.`,
     );
   };
   const orders = props.snapshot.records
@@ -550,8 +742,16 @@ export function OrdersPanel(props: PanelProps) {
           disabled={props.busy}
           onPress={() => setTab("yarn")}
         />
+        <Button
+          title="ملف المنتجات"
+          secondary={tab !== "products"}
+          disabled={props.busy}
+          onPress={() => setTab("products")}
+        />
       </Row>
-      {tab === "yarn" ? (
+      {tab === "products" ? (
+        <ProductCatalogPanel {...props} />
+      ) : tab === "yarn" ? (
         <YarnPanel {...props} />
       ) : (
         <>

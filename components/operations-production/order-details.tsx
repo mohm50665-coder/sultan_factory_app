@@ -5,6 +5,11 @@ import { orderKindLabel, pairsText } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
 import { orderReceiptParts } from "../../shared/operations-order-input";
 import { orderTechnicalSpecifications } from "../../shared/operations-order-composition";
+import {
+  buildProductionOrderTimeline,
+  currentProductionOrderReceipt,
+  orderTimelineProductValues,
+} from "../../shared/operations-order-timeline";
 import { openOperationsFile } from "../../lib/operations-client";
 import { Button, Row } from "../operations-ui";
 import { Header, styles, time } from "./common";
@@ -48,6 +53,16 @@ export function OrderDetails({
   const data = record.data;
   const customer = data.customer;
   const identity = productionOrderIdentity(snapshot.records, record);
+  const timeline = buildProductionOrderTimeline(snapshot, {
+    orderId: record.id,
+  });
+  const receipt = currentProductionOrderReceipt(snapshot, record);
+  const lastSend = timeline
+    .filter((entry) => ["order.submit", "order.send"].includes(entry.action))
+    .at(-1);
+  const product = orderTimelineProductValues(data);
+  const savedProduct =
+    data.productSnapshot?.data ?? data.productSnapshot ?? data;
   const sources: Record<string, string> = {
     warehouse: "المستودع",
     representative: "المندوب",
@@ -58,15 +73,20 @@ export function OrderDetails({
       <Header record={record} snapshot={snapshot} />
       <Text style={styles.text}>
         نوع الأمر: {orderKindLabel(identity?.orderKind ?? data.orderKind)} ·{" "}
-        {data.name} · {data.size} · {data.type}
+        {product["المنتج"] ?? "غير مسجل"} · {product["المقاس"] ?? "غير مسجل"} ·{" "}
+        {savedProduct.type ?? data.type}
       </Text>
       <Text style={styles.text}>
         المواصفات الفنية:{" "}
-        {orderTechnicalSpecifications(data.yarnComposition) || "غير مسجلة"}
+        {orderTechnicalSpecifications(
+          savedProduct.yarnComposition ?? data.yarnComposition,
+        ) || "غير مسجلة"}
       </Text>
-      <Text style={styles.text}>اسم اللون: {data.color}</Text>
-      {data.colorNumber != null && data.colorNumber !== "" ? (
-        <Text style={styles.text}>رقم اللون: {data.colorNumber}</Text>
+      <Text style={styles.text}>
+        اسم اللون: {product["اسم اللون"] ?? "غير مسجل"}
+      </Text>
+      {product["رقم اللون"] != null ? (
+        <Text style={styles.text}>رقم اللون: {product["رقم اللون"]}</Text>
       ) : null}
       <Text style={styles.text}>
         {pairsText(Number(data.pairs ?? 0))} · المصدر:{" "}
@@ -77,7 +97,15 @@ export function OrderDetails({
       </Text>
       <Text style={styles.text}>
         وقت التسليم الآلي:{" "}
-        {data.sentAt ? time(data.sentAt) : "لم يتم التسليم بعد"}
+        {lastSend
+          ? `${time(lastSend.at)} · ${lastSend.actorName}`
+          : "لا يوجد حدث إرسال متاح"}
+      </Text>
+      <Text style={styles.text}>
+        استلام مدير الإنتاج:{" "}
+        {receipt
+          ? `${time(receipt.at)} · ${receipt.actorName} · الإرسال ${receipt.sendCount ?? "—"}`
+          : "لا يوجد استلام فعلي موثق للإرسال الحالي"}
       </Text>
       <OrderWarehouseProgress record={record} />
       {customer ? (
@@ -101,6 +129,84 @@ export function OrderDetails({
         توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · عدد الإرسالات:{" "}
         {data.sendCount ?? 0}
       </Text>
+      {Object.entries(product)
+        .filter(
+          ([label, value]) =>
+            value != null &&
+            ![
+              "المنتج",
+              "المقاس",
+              "اسم اللون",
+              "رقم اللون",
+              "المواصفات الفنية",
+            ].includes(label),
+        )
+        .map(([label, value]) => (
+          <Text key={label} style={styles.text}>
+            {label}: {value}
+          </Text>
+        ))}
+      <Text style={styles.title}>تتبع أوامر الإنتاج</Text>
+      {!timeline.length ? (
+        <Text style={styles.muted}>
+          لا أحداث فعلية متاحة ضمن الصلاحيات؛ لا تُستنتج أوقات الاستلام أو
+          التنفيذ من الإنشاء.
+        </Text>
+      ) : (
+        timeline.map((entry) => (
+          <View key={entry.id} style={styles.group}>
+            <Text style={styles.text}>
+              {entry.actionLabel}
+              {entry.stageLabel ? ` · ${entry.stageLabel}` : ""} ·{" "}
+              {entry.actorName}
+            </Text>
+            <Text style={styles.muted}>
+              وقت الإجراء الفعلي: {time(entry.at)} · {entry.at}
+            </Text>
+            <Text style={styles.muted}>
+              رقم الطلب: {entry.order?.orderNumber ?? "غير متاح"} · المرجع:{" "}
+              {entry.reference}
+              {entry.batchId
+                ? ` · الدفعة: ${entry.batchReference ?? entry.batchId}`
+                : ""}
+              {entry.sendCount != null ? ` · الإرسال: ${entry.sendCount}` : ""}
+            </Text>
+            {entry.firstPairs != null || entry.secondPairs != null ? (
+              <Text style={styles.text}>
+                أول: {entry.firstPairs ?? "غير مسجل"} زوج · ثانٍ:{" "}
+                {entry.secondPairs ?? "غير مسجل"} زوج
+              </Text>
+            ) : null}
+            {entry.storedPairs != null ? (
+              <Text style={styles.text}>
+                المخزن فعليًا: {entry.storedPairs} زوج · الحركة:{" "}
+                {entry.movementIds.join("، ") || "حدث تحويل موثق"}
+              </Text>
+            ) : null}
+            {Object.entries(entry.productValues)
+              .filter(
+                ([label, value]) =>
+                  value != null &&
+                  [
+                    "مكونات الزوج المحفوظة",
+                    "وزن الزوج (جم)",
+                    "تكلفة التصنيع للزوج (ر.س)",
+                    "تكلفة الخيوط للزوج (ر.س)",
+                    "التكلفة الإجمالية للزوج (ر.س)",
+                    "العملة",
+                  ].includes(label),
+              )
+              .map(([label, value]) => (
+                <Text key={label} style={styles.text}>
+                  {label}: {value}
+                </Text>
+              ))}
+            <Text style={styles.muted}>
+              الحدث: {entry.eventId} · الإصدار: {entry.version}
+            </Text>
+          </View>
+        ))
+      )}
       <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
       {data.attachments?.length ? (
         <Row>
