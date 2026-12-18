@@ -16,6 +16,8 @@ export const operationsCommandSchema = z
       "order.submit",
       "order.send",
       "order.receive",
+      "order.return",
+      "order.file",
       "product.save",
       "product.delete",
       "yarn.save",

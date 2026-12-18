@@ -307,6 +307,12 @@ function text(value: unknown, field: string, max = 255): string {
   );
   return value.trim();
 }
+function orderNotes(value: unknown, field: string): string {
+  if (value === undefined) return "";
+  check(typeof value === "string" && value.length <= 4000,
+    `${field} يجب أن تكون نصًا لا يتجاوز 4000 حرف`);
+  return value.trim();
+}
 function number(value: unknown, field: string, integer = false): number {
   check(
     typeof value === "number" &&
@@ -487,6 +493,8 @@ const actionKinds: Record<string, RecordKind> = {
   "order.submit": "production_order",
   "order.send": "production_order",
   "order.receive": "production_order",
+  "order.return": "production_order",
+  "order.file": "production_order",
   "yarn.save": "yarn_request",
   "yarn.send": "yarn_request",
   "yarn.issue": "yarn_request",
@@ -522,9 +530,16 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "الحساب غير مفعّل",
     "FORBIDDEN",
   );
-  if (action === "order.receive") {
+  if (action === "order.receive" || action === "order.return") {
     check(!!r && r.assigneeId === a.id && (admin(a) || productionManager(a)),
-      "استلام أمر الإنتاج للمدير المعيّن فقط", "FORBIDDEN");
+      "قرار استلام أو إعادة أمر الإنتاج للمدير المعيّن فقط", "FORBIDDEN");
+    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+    return;
+  }
+  if (action === "order.file" || (r && (r.status === "returned" || r.data.returnPending === true)
+    && ["order.save", "order.submit", "order.send"].includes(action))) {
+    check(!!r && (admin(a) || r.ownerId === a.id),
+      "معالجة الأمر المعاد أو حفظه دون تنفيذ للمنشئ أو الأدمن فقط", "FORBIDDEN");
     if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
     return;
   }
@@ -787,12 +802,23 @@ export function applyCommand(
     return real;
   };
   const invalidateOrderReceipt = (data: OpData) => {
-    for (const field of ["receivedAt", "receivedBy", "receivedByName", "receivedVersion", "receiveSignature", "receivedSendCount"])
+    for (const field of ["receivedAt", "receivedBy", "receivedByName", "receivedVersion", "receiveSignature", "receivedSendCount", "receiptNotes"])
       delete data[field];
   };
   const orderHasEffects = (orderId: string) => state.records.some(x =>
     (x.kind === "batch" && x.data.orderId === orderId) ||
-    (x.kind === "yarn_request" && x.data.productionOrderId === orderId && x.status !== "draft"));
+    (x.kind === "yarn_request" && x.data.productionOrderId === orderId &&
+      (x.status !== "draft" || x.data.receivedGrams > 0 ||
+        (Array.isArray(x.data.lines) && x.data.lines.some((line: OpData) => line.issuedGrams > 0))))) ||
+    state.movements.some(x => x.orderId === orderId || x.recordId === orderId);
+  const orderNeedsResolution = (r: OpRecord) => r.status === "returned" || r.data.returnPending === true;
+  const resolveOrderReturn = (data: OpData, notes: string) => {
+    Object.assign(data, { resolutionNotes: notes, resolvedAt: at, resolvedBy: actor.id, returnPending: false });
+  };
+  const authorizeOrderRecipientChange = (r: OpRecord, receiverId: number) => {
+    check(r.assigneeId === null || r.assigneeId === receiverId || admin(actor) || r.ownerId === actor.id,
+      "تغيير مستلم أمر الإنتاج للمنشئ أو الأدمن فقط", "FORBIDDEN");
+  };
   const movement = (
     r: OpRecord,
     data: OpData,
@@ -1159,8 +1185,9 @@ export function applyCommand(
     record!.status = "deleted";
     Object.assign(record!.data, { deletedAt: at, deletedBy: actor.id, deletionReason: reason, deleteSignature: d.signature });
   } else if (a === "order.save" || a === "order.submit") {
+    const needsResolution = !!record && orderNeedsResolution(record);
     if (record) {
-      status(record, ["draft", "sent"]);
+      status(record, ["draft", "sent", "returned"]);
       check(
         !orderHasEffects(record.id),
         "لا يمكن تعديل أمر له آثار إنتاج أو صرف",
@@ -1168,6 +1195,8 @@ export function applyCommand(
       );
     }
     signed();
+    const resolutionNotes = needsResolution && a === "order.submit"
+      ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000) : undefined;
     check(
       d.amount === undefined && d.price === undefined,
       "لا مبالغ في أمر الإنتاج الابتدائي",
@@ -1257,30 +1286,38 @@ export function applyCommand(
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
     if (a === "order.submit") {
-      record.assigneeId = positiveId(
+      const receiverId = positiveId(
         d.assigneeId ?? d.receiverId ?? options.productionReceiverId,
       );
+      authorizeOrderRecipientChange(record, receiverId);
+      record.assigneeId = receiverId;
+      if (resolutionNotes !== undefined) resolveOrderReturn(record.data, resolutionNotes);
       record.status = "sent";
       record.data.sentAt = at;
       record.data.sendCount = (record.data.sendCount ?? 0) + 1;
-    }
+    } else if (needsResolution) record.data.returnPending = true;
   } else if (a === "order.send") {
-    status(record!, ["draft", "sent"]);
+    status(record!, ["draft", "sent", "returned"]);
     check(!orderHasEffects(record!.id), "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف", "CONFLICT");
     signed();
+    const resolutionNotes = orderNeedsResolution(record!)
+      ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000) : undefined;
+    const receiverId = positiveId(d.assigneeId ?? d.receiverId ?? options.productionReceiverId ?? record!.assigneeId);
+    authorizeOrderRecipientChange(record!, receiverId);
     touch(record!);
     invalidateOrderReceipt(record!.data);
+    if (resolutionNotes !== undefined) resolveOrderReturn(record!.data, resolutionNotes);
     record!.data.signature = d.signature;
     record!.data.sentAt = at;
     record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
     record!.status = "sent";
-    if (d.assigneeId !== undefined || d.receiverId !== undefined)
-      record!.assigneeId = positiveId(d.assigneeId ?? d.receiverId);
-    else if (options.productionReceiverId !== undefined)
-      record!.assigneeId = positiveId(options.productionReceiverId);
+    record!.assigneeId = receiverId;
   } else if (a === "order.receive") {
     status(record!, ["sent"]);
+    check(!orderNeedsResolution(record!), "يجب معالجة الأمر المعاد وإعادة إرساله قبل الاستلام", "CONFLICT");
+    check(!orderHasEffects(record!.id), "لا يمكن اتخاذ قرار استلام بعد آثار إنتاج أو صرف", "CONFLICT");
     signed();
+    const receiptNotes = orderNotes(d.notes, "ملاحظات الاستلام");
     check(!orderReceiptIsCurrent(record!), "تم استلام نسخة الإرسال بالفعل", "CONFLICT");
     check(!state.events.some(event => event.recordId === record!.id && event.action === "order.receive"
       && event.snapshot.receivedSendCount === record!.data.sendCount),
@@ -1303,7 +1340,31 @@ export function applyCommand(
     }
     touch(record!);
     Object.assign(record!.data, { receivedAt: at, receivedBy: actor.id, receivedByName: actor.name,
-      receivedVersion: record!.version, receiveSignature: d.signature, receivedSendCount: record!.data.sendCount });
+      receivedVersion: record!.version, receiveSignature: d.signature, receivedSendCount: record!.data.sendCount, receiptNotes });
+  } else if (a === "order.return") {
+    status(record!, ["sent"]);
+    check(!orderNeedsResolution(record!), "تمت إعادة الإرسال الحالي بالفعل", "CONFLICT");
+    check(!orderHasEffects(record!.id), "لا يمكن إعادة أمر له آثار إنتاج أو صرف", "CONFLICT");
+    check(Number.isSafeInteger(record!.data.sendCount) && record!.data.sendCount > 0, "أمر الإنتاج غير مرسل", "CONFLICT");
+    const returnReason = text(d.reason, "سبب إعادة الأمر", 4000);
+    const returnNotes = orderNotes(d.notes, "ملاحظات الإعادة");
+    signed();
+    touch(record!);
+    invalidateOrderReceipt(record!.data);
+    record!.status = "returned";
+    Object.assign(record!.data, { returnReason, returnNotes, returnedAt: at, returnedBy: actor.id,
+      returnedByName: actor.name, returnedTo: record!.ownerId, returnedSendCount: record!.data.sendCount,
+      returnSignature: d.signature, returnCount: (record!.data.returnCount ?? 0) + 1, returnPending: true });
+  } else if (a === "order.file") {
+    status(record!, ["returned"]);
+    check(!orderHasEffects(record!.id), "لا يمكن حفظ أمر له آثار إنتاج أو صرف دون تنفيذ", "CONFLICT");
+    const filingReason = text(d.reason, "سبب حفظ الأمر دون تنفيذ", 4000);
+    signed();
+    touch(record!);
+    invalidateOrderReceipt(record!.data);
+    record!.status = "filed";
+    Object.assign(record!.data, { filingReason, filedAt: at, filedBy: actor.id,
+      filedByName: actor.name, fileSignature: d.signature });
   } else if (a === "yarn.save") {
     if (record) status(record, ["draft"]);
     signed();
@@ -1433,6 +1494,7 @@ export function applyCommand(
     check(!record, "لا يمكن إعادة بدء الدفعة", "CONFLICT");
     const order = get(d.orderId, "production_order");
     status(order, ["sent"]);
+    check(!orderNeedsResolution(order), "يجب معالجة الأمر المعاد وإعادة إرساله قبل بدء الدفعة", "CONFLICT");
     check(orderReceiptIsCurrent(order), "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة", "CONFLICT");
     get(d.machineId, "machine");
     get(d.shiftId, "shift");

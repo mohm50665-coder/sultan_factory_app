@@ -16,6 +16,9 @@ import { orderReceiptParts } from "./operations-order-input";
 import { orderTechnicalSpecifications } from "./operations-order-composition";
 import {
   buildProductionOrderTimeline,
+  orderLifecycleStatusLabel,
+  orderSignatureHtml,
+  orderTimelineDecisionValues,
   orderTimelineProductValues,
 } from "./operations-order-timeline";
 
@@ -769,7 +772,14 @@ export function buildOperationsReport(
               المرجع: r.reference,
               التاريخ: operationsBusinessDate(e.at)!,
               ...orderValues(r),
-              الحالة: r.status === "completed" ? "منتهي" : r.status,
+              الحالة: orderLifecycleStatusLabel(
+                text(e.snapshot._status) ||
+                  (e.action === "order.return"
+                    ? "returned"
+                    : e.action === "order.file"
+                      ? "filed"
+                      : r.status),
+              ),
               "المخزن (زوج)":
                 r.data.storedPairs == null
                   ? null
@@ -789,12 +799,21 @@ export function buildOperationsReport(
               "رقم اللون": text(e.snapshot.colorNumber) || null,
               ...orderRequesterValues(e.snapshot),
               ...orderTimelineProductValues(e.snapshot),
+              ...orderTimelineDecisionValues(e),
               "وقت استلام المدير الفعلي":
                 e.action === "order.receive" ? e.at : null,
               "مستلم الأمر": e.action === "order.receive" ? e.actorName : null,
               "عدد الإرسالات": e.snapshot.sendCount ?? null,
               "تعليمات التنفيذ": text(e.snapshot.instructions),
               "المطلوب (زوج)": nonnegative(e.snapshot.pairs),
+              "المطلوب (درزن)":
+                e.snapshot.pairs == null
+                  ? null
+                  : Math.floor(nonnegative(e.snapshot.pairs) / 12),
+              "باقي المطلوب (زوج)":
+                e.snapshot.pairs == null
+                  ? null
+                  : nonnegative(e.snapshot.pairs) % 12,
               الإجراء: e.action,
               المسؤول: e.actorName,
               الإصدار: e.version,
@@ -814,7 +833,7 @@ export function buildOperationsReport(
             المرجع: r.reference,
             التاريخ: operationsBusinessDate(r.createdAt)!,
             ...orderValues(r),
-            الحالة: r.status === "completed" ? "منتهي" : r.status,
+            الحالة: orderLifecycleStatusLabel(r.status),
             "المخزن (زوج)":
               r.data.storedPairs == null
                 ? null
@@ -839,7 +858,13 @@ export function buildOperationsReport(
             "عدد الإرسالات": r.data.sendCount ?? null,
             "تعليمات التنفيذ": text(r.data.instructions),
             "المطلوب (زوج)": nonnegative(r.data.pairs),
-            الإجراء: r.status === "completed" ? "منتهي" : r.status,
+            "المطلوب (درزن)":
+              r.data.pairs == null
+                ? null
+                : Math.floor(nonnegative(r.data.pairs) / 12),
+            "باقي المطلوب (زوج)":
+              r.data.pairs == null ? null : nonnegative(r.data.pairs) % 12,
+            الإجراء: orderLifecycleStatusLabel(r.status),
             المسؤول: r.ownerId,
             الإصدار: r.version,
             التوقيع: "لا حدث توقيع مسجل",
@@ -862,12 +887,18 @@ export function buildOperationsReport(
       "اسم اللون",
       "رقم اللون",
       "المواصفات الفنية",
+      "المرفقات الفنية",
       "العميل طالب الإنتاج",
       "الشخص المسؤول",
       "جوال العميل",
       "موعد الاستلام المطلوب",
       "تعليمات التنفيذ",
       "المطلوب (زوج)",
+      "المطلوب (درزن)",
+      "باقي المطلوب (زوج)",
+      ...Object.keys(
+        orderTimelineDecisionValues({ action: "", snapshot: {} } as OpEvent),
+      ),
       "المخزن (زوج)",
       "المتبقي للتخزين (زوج)",
       "تاريخ الإكمال",
@@ -932,11 +963,18 @@ export function buildOperationsReport(
           "عدد الإرسالات": entry.sendCount,
           "إصدار الأمر المستلم": entry.receivedVersion,
           "المطلوب (زوج)": entry.requestedPairs,
+          "المطلوب (درزن)":
+            entry.requestedPairs === null
+              ? null
+              : Math.floor(entry.requestedPairs / 12),
+          "باقي المطلوب (زوج)":
+            entry.requestedPairs === null ? null : entry.requestedPairs % 12,
           "أول (زوج)": entry.firstPairs,
           "ثانٍ (زوج)": entry.secondPairs,
           "المخزن فعليًا (زوج)": entry.storedPairs,
           "حركات المخزون": entry.movementIds.join("، ") || null,
           ...entry.productValues,
+          ...entry.decisionValues,
           التوقيع: entry.signature ? "موثق" : "غير مسجل",
         },
         sources,
@@ -962,11 +1000,16 @@ export function buildOperationsReport(
       "عدد الإرسالات",
       "إصدار الأمر المستلم",
       "المطلوب (زوج)",
+      "المطلوب (درزن)",
+      "باقي المطلوب (زوج)",
       "أول (زوج)",
       "ثانٍ (زوج)",
       "المخزن فعليًا (زوج)",
       "حركات المخزون",
       ...Object.keys(orderTimelineProductValues({})),
+      ...Object.keys(
+        orderTimelineDecisionValues({ action: "", snapshot: {} } as OpEvent),
+      ),
       "التوقيع",
     ],
     timelineRows,
@@ -2090,6 +2133,14 @@ const display = (value: unknown) =>
   value == null ? "غير محسوب / غير مسجل" : text(value);
 const printableSource = (s: ReportSource) =>
   `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${s.signature ? " | توقيع موثق" : ""}`;
+const printableReportCell = (
+  reportRow: ReportRow,
+  column: string,
+  section: string,
+) =>
+  column === "التوقيع" && ["orders", "orderTimeline"].includes(section)
+    ? orderSignatureHtml(reportRow.sources.find((s) => s.eventId)?.signature)
+    : escapeHtml(display(reportRow.values[column]));
 /** Text-based print document; includes every row, period, filters, totals and trace references. */
 export function renderOperationsReportHtml(
   report: OperationsReport,
@@ -2106,7 +2157,7 @@ export function renderOperationsReportHtml(
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقارير العمليات</title><style>@page{size:A4 landscape;margin:12mm}body{font-family:Arial,sans-serif;color:#123D32;font-size:11px}h1{font-size:20px}h2{font-size:16px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #bbb;padding:5px;text-align:right;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}section{margin-bottom:20px}.sources{font-size:9px;color:#444}.totals{font-weight:bold}</style></head><body><h1>الأهداف وإجراءات التنفيذ والمراقبة — تقارير العمليات</h1><p>الفترة: ${escapeHtml(report.from)} إلى ${escapeHtml(report.to)}</p><p>الماكينة: ${escapeHtml(report.filterLabels.machine)} | الوردية: ${escapeHtml(report.filterLabels.shift)} | الحالة: ${escapeHtml(report.filterLabels.status)}</p>${report.metricCards.map((m) => `<span>${escapeHtml(m.label)}: ${escapeHtml(display(m.value))} ${escapeHtml(m.unit)} | </span>`).join("")}${sections
     .map(
       (s) =>
-        `<section><h2>${escapeHtml(s.title)}</h2><table><thead><tr>${s.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>مراجع المصدر</th></tr></thead><tbody>${s.rows.length ? s.rows.map((r) => `<tr>${s.columns.map((c) => `<td>${escapeHtml(display(r.values[c]))}</td>`).join("")}<td class="sources">${r.sources.map((x) => escapeHtml(printableSource(x))).join("<br>")}</td></tr>`).join("") : `<tr><td colspan="${s.columns.length + 1}">لا نشاط مسجل في الفترة والفلاتر المختارة.</td></tr>`}</tbody></table><p class="totals">${Object.entries(
+        `<section><h2>${escapeHtml(s.title)}</h2><table><thead><tr>${s.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>مراجع المصدر</th></tr></thead><tbody>${s.rows.length ? s.rows.map((r) => `<tr>${s.columns.map((c) => `<td>${printableReportCell(r, c, s.id)}</td>`).join("")}<td class="sources">${r.sources.map((x) => escapeHtml(printableSource(x))).join("<br>")}</td></tr>`).join("") : `<tr><td colspan="${s.columns.length + 1}">لا نشاط مسجل في الفترة والفلاتر المختارة.</td></tr>`}</tbody></table><p class="totals">${Object.entries(
           s.totals,
         )
           .map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(display(v))}`)

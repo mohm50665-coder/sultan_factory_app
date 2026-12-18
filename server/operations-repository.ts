@@ -389,7 +389,7 @@ function validateTargets(
       );
     return target;
   };
-  if (command.action === "order.receive") {
+  if (command.action === "order.receive" || command.action === "order.return") {
     if (!record || record.kind !== "production_order")
       throw new OperationsError("NOT_FOUND", "أمر الإنتاج غير موجود");
     const target = find(record.assigneeId);
@@ -397,8 +397,8 @@ function validateTargets(
       (operationDepartment(person) === "production" && ["manager", "supervisor"].includes(person.role));
     if (!director(target) || !permissionsFor(target).includes("orders"))
       throw new OperationsError("BAD_REQUEST", "مستلم أمر الإنتاج ليس مدير إنتاج مفعّلًا ومخوّلًا");
-    if (actor.role !== "admin" && (actor.id !== target.id || !director(actor) || !permissionsFor(actor).includes("orders")))
-      throw new OperationsError("FORBIDDEN", "استلام أمر الإنتاج للمستلم المعيّن والمخوّل فقط");
+    if (actor.id !== target.id || !director(actor) || !permissionsFor(actor).includes("orders"))
+      throw new OperationsError("FORBIDDEN", "استلام أو إعادة أمر الإنتاج للمستلم المعيّن والمخوّل فقط");
   }
   // Validate even irrelevant target fields so callers cannot silently store nonexistent personnel.
   if (d.receiverId !== undefined) {
@@ -469,6 +469,12 @@ function validateTargets(
         "BAD_REQUEST",
         "أمر الإنتاج يرسل إلى مدير الإنتاج",
       );
+  }
+  if (["order.send", "order.submit"].includes(command.action)) {
+    for (const id of [d.receiverId, d.assigneeId].filter(id => id !== undefined)) {
+      if (!permissionsFor(find(id)).includes("orders"))
+        throw new OperationsError("BAD_REQUEST", "مستلم أمر الإنتاج غير مخوّل لوحدة الأوامر");
+    }
   }
   if (d.planId !== undefined && d.planId !== null && d.planId !== "") {
     const plan = state.records.find(
@@ -587,37 +593,18 @@ export async function runOperationsCommand(
         await validatePrivateFiles(tx, command, before, actor);
         if (["order.save", "order.submit", "order.receive", "sales.toProduction", "product.save", "product.delete"].includes(command.action) && canReadOperationProductCatalog(actor))
           productCatalog = await loadProductCatalog(tx, before);
-        if (["order.submit", "sales.toProduction"].includes(command.action)) {
-          const isDirector = (a: OpActor) => a.role === "admin" ||
-            (operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role));
+        if (["order.submit", "order.send", "sales.toProduction"].includes(command.action)) {
+          const isDirector = (a: OpActor) => permissionsFor(a).includes("orders") && (a.role === "admin" ||
+            (operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role)));
           const existing = before.records.find(r => r.id === command.id);
-          const requested = command.data.assigneeId ?? command.data.receiverId;
-          const target = requested !== undefined
-            ? staff.find(a => a.id === requested && isDirector(a))
-            : staff.find(a => a.id === existing?.assigneeId && isDirector(a)) ??
-              staff.find(a => operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role));
+          const requested = command.data.assigneeId ?? command.data.receiverId ??
+            (existing?.kind === "production_order" ? existing.assigneeId ?? undefined : undefined);
+          const target = requested !== undefined ? staff.find(a => a.id === requested && isDirector(a)) :
+            staff.find(a => operationDepartment(a) === "production" && ["manager", "supervisor"].includes(a.role) && isDirector(a));
           if (!target) throw new OperationsError("BAD_REQUEST", "لا يوجد مدير إنتاج مفعّل؛ عيّن مستلمًا صالحًا");
+          // Preserve an existing recipient unless the caller explicitly requests a change.
+          // Keep the submitted command and the loaded before-state immutable for retry/persistence checks.
           productionReceiverId = target.id;
-        }
-        if (
-          command.action === "order.send" &&
-          command.data.assigneeId === undefined &&
-          command.data.receiverId === undefined
-        ) {
-          const target = staff.find(
-            (a) =>
-              operationDepartment(a) === "production" &&
-              ["manager", "supervisor"].includes(a.role),
-          );
-          if (!target)
-            throw new OperationsError(
-              "BAD_REQUEST",
-              "لا يوجد مدير إنتاج مفعّل؛ عيّن مستلمًا صالحًا",
-            );
-          // Keep _command exactly as submitted so retries remain globally idempotent. Assignment is
-          // passed separately to the reducer as the existing record's server-authoritative inbox.
-          const record = before.records.find((r) => r.id === command.id);
-          if (record) record.assigneeId = target.id;
         }
       }
       const result = applyCommand(before, command, actor, new Date(), { productionReceiverId, productCatalog });

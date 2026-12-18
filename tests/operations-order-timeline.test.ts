@@ -1,11 +1,23 @@
-import { describe, expect, it } from "vitest";
-import { visibleState } from "../shared/operations-engine";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { URL } from "node:url";
+import { runInNewContext } from "node:vm";
+import React from "react";
+import ts from "typescript";
+import { describe, expect, it, vi } from "vitest";
+import { operationDepartment, visibleState } from "../shared/operations-engine";
+import * as modelModule from "../shared/operations-model";
+import * as timelineModule from "../shared/operations-order-timeline";
+import * as trackingModule from "../shared/operations-order-tracking";
+import * as inputModule from "../shared/operations-order-input";
+import * as compositionModule from "../shared/operations-order-composition";
 import {
   EMPTY_OP_STATE,
   type OpData,
   type OpEvent,
   type OpMovement,
   type OpRecord,
+  type OpSnapshot,
   type RecordKind,
 } from "../shared/operations-model";
 import {
@@ -734,5 +746,471 @@ describe("immutable production order timeline", () => {
         (s) => s.id === "orderTimeline",
       )!.rows,
     ).toEqual([]);
+  });
+});
+
+describe("order return and filing event snapshots", () => {
+  it("keeps two returns and resolutions independent from current data and newer signatures", () => {
+    const { state, order } = basic();
+    order.updatedAt = "2030-01-01T00:00:00Z";
+    order.data = {
+      ...order.data,
+      returnReason: "سبب حالي لا يستخدم",
+      returnNotes: "ملاحظات حالية",
+      resolutionNotes: "معالجة حالية",
+    };
+    for (const count of [1, 2]) {
+      const at = `2026-12-${10 + count}T08:00:00Z`;
+      state.events.push({
+        ...event(
+          order,
+          `return-${count}`,
+          "order.return",
+          at,
+          {
+            name: "جوارب محفوظة",
+            size: "FREE SIZE",
+            color: "أبيض",
+            colorNumber: "001A",
+            pairs: 29,
+            yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+            returnReason: `سبب ${count}`,
+            returnNotes: `ملاحظات ${count}`,
+            returnedAt: "1999-01-01",
+            returnedSendCount: count,
+            returnCount: count,
+            returnedTo: 1,
+          },
+          count * 2,
+        ),
+        signature: `return-signature-${count}`,
+      });
+      state.events.push({
+        ...event(
+          order,
+          `resolve-${count}`,
+          "order.send",
+          `2026-12-${10 + count}T09:00:00Z`,
+          {
+            resolutionNotes: `معالجة ${count}`,
+            resolvedAt: `2026-12-${10 + count}T09:00:00Z`,
+            resolvedBy: 1,
+            sendCount: count + 1,
+            returnReason: `سبب ${count}`,
+            returnNotes: `ملاحظات ${count}`,
+          },
+          count * 2 + 1,
+        ),
+        actorId: 1,
+        actorName: "المنشئ",
+        signature: `send-signature-${count}`,
+      });
+    }
+    const before = structuredClone(state);
+    const entries = buildProductionOrderTimeline(state);
+    expect(entries.map((e) => e.action)).toEqual([
+      "order.return",
+      "order.send",
+      "order.return",
+      "order.send",
+    ]);
+    expect(
+      entries
+        .filter((e) => e.action === "order.return")
+        .map((e) => e.decisionValues),
+    ).toMatchObject([
+      {
+        "سبب الإعادة": "سبب 1",
+        "ملاحظات الإعادة": "ملاحظات 1",
+        "وقت الإعادة": "2026-12-11T08:00:00Z",
+        "رقم الإرسال المعاد": 1,
+        "عدد الإعادات": 1,
+      },
+      {
+        "سبب الإعادة": "سبب 2",
+        "ملاحظات الإعادة": "ملاحظات 2",
+        "وقت الإعادة": "2026-12-12T08:00:00Z",
+        "رقم الإرسال المعاد": 2,
+        "عدد الإعادات": 2,
+      },
+    ]);
+    expect(entries.map((e) => e.signature)).toEqual([
+      "return-signature-1",
+      "send-signature-1",
+      "return-signature-2",
+      "send-signature-2",
+    ]);
+    expect(entries[1].decisionValues).toMatchObject({
+      "بيان المعالجة": "معالجة 1",
+      "مسؤول المعالجة": 1,
+      "سبب الإعادة": null,
+    });
+    expect(entries[0].productValues).toMatchObject({
+      المنتج: "جوارب محفوظة",
+      المقاس: "FREE SIZE",
+      "رقم اللون": "001A",
+      "المواصفات الفنية": "قطن ممشط 100%",
+    });
+    expect(entries[0].requestedPairs).toBe(29);
+    expect(JSON.stringify(entries)).not.toContain("حالية");
+    expect(state).toEqual(before);
+  });
+
+  it("does not carry receipt or return notes into a different action", () => {
+    const { state, order } = basic();
+    const data = {
+      receiptNotes: "استلام اختياري",
+      returnReason: "سبب قديم",
+      returnNotes: "إعادة قديمة",
+    };
+    state.events.push(
+      event(order, "receive", "order.receive", "2026-12-12T08:00:00Z", data),
+    );
+    state.events.push(
+      event(order, "send", "order.send", "2026-12-12T09:00:00Z", data),
+    );
+    const entries = buildProductionOrderTimeline(state);
+    expect(entries[0].decisionValues).toMatchObject({
+      "ملاحظات الاستلام": "استلام اختياري",
+      "سبب الإعادة": null,
+    });
+    expect(entries[1].decisionValues["ملاحظات الاستلام"]).toBeNull();
+  });
+
+  it.each(["order.return", "order.file"])(
+    "%s invalidates a historical receipt even if current receipt fields remain",
+    (action) => {
+      const { state, order } = basic();
+      order.data.receivedAt = "2026-12-12T08:00:00Z";
+      state.events.push(
+        event(order, "receive", "order.receive", order.data.receivedAt),
+      );
+      expect(currentProductionOrderReceipt(state, order)?.eventId).toBe(
+        "receive",
+      );
+      state.events.push(
+        event(order, "decision", action, "2026-12-12T09:00:00Z", {}, 2),
+      );
+      expect(currentProductionOrderReceipt(state, order)).toBeNull();
+      expect(buildProductionOrderTimeline(state).map((e) => e.eventId)).toEqual(
+        ["receive", "decision"],
+      );
+      order.status = action === "order.return" ? "returned" : "filed";
+      state.events.pop();
+      expect(currentProductionOrderReceipt(state, order)).toBeNull();
+    },
+  );
+
+  it("a filed order is a decision, never completed production or a stock movement", () => {
+    const { state, order } = basic();
+    order.status = "filed";
+    order.data.filingReason = "سبب حالي مختلف";
+    state.events.push(
+      event(order, "file", "order.file", "2026-12-12T10:00:00Z", {
+        filingReason: "تعذرت المعالجة",
+        filedAt: "1999-01-01",
+        pairs: 29,
+      }),
+    );
+    const entry = buildProductionOrderTimeline(state)[0];
+    expect(entry.actionLabel).toBe("حفظ أمر الإنتاج دون تنفيذ");
+    expect(entry.decisionValues).toMatchObject({
+      "سبب الحفظ دون تنفيذ": "تعذرت المعالجة",
+      "وقت الحفظ دون تنفيذ": "2026-12-12T10:00:00Z",
+      "مسؤول الحفظ دون تنفيذ": "منفذ file",
+    });
+    expect(entry.storedPairs).toBeNull();
+    expect(entry.firstPairs).toBeNull();
+    expect(entry.movementIds).toEqual([]);
+    expect(
+      buildOperationsReport(state, "2026-12-12", "2026-12-12").metrics,
+    ).toMatchObject({ productionPairs: 0, stockInPairs: 0 });
+  });
+});
+
+// Execute the actual owned components; only native rendering and print I/O are inert.
+function productionUi() {
+  const localRequire = createRequire(import.meta.url);
+  const printHtml = vi.fn(async (_html: string) => undefined);
+  const printRecords = vi.fn(async () => undefined);
+  const react = {
+    ...React,
+    useState: (initial: unknown) => [initial, () => undefined],
+    useRef: (initial: unknown) => ({ current: initial }),
+    useEffect: () => undefined,
+  };
+  const dependencies: Record<string, unknown> = {
+    react,
+    "react/jsx-runtime": localRequire("react/jsx-runtime"),
+    "react-native": {
+      Text: "Text",
+      View: "View",
+      Image: "Image",
+      Linking: { openURL: vi.fn() },
+      StyleSheet: { create: (styles: unknown) => styles },
+    },
+    "../../shared/operations-model": modelModule,
+    "../../shared/operations-engine": { operationDepartment },
+    "../../shared/operations-order-timeline": timelineModule,
+    "../../shared/operations-order-tracking": trackingModule,
+    "../../shared/operations-order-input": inputModule,
+    "../../shared/operations-order-composition": compositionModule,
+    "../../lib/operations-client": { openOperationsFile: vi.fn() },
+    "../operations-ui": {
+      Button: "Button",
+      Row: "Row",
+      Notice: "Notice",
+      printHtml,
+      printRecords,
+    },
+  };
+  const modules: Record<string, any> = {};
+  function load(name: string): any {
+    if (modules[name]) return modules[name];
+    const exports = {};
+    modules[name] = exports;
+    const source = readFileSync(
+      new URL(
+        `../components/operations-production/${name}.tsx`,
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const code = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    }).outputText;
+    runInNewContext(code, {
+      exports,
+      require: (dependency: string) => {
+        if (dependency === "./common") return load("common");
+        if (dependency in dependencies) return dependencies[dependency];
+        throw new Error(`Unisolated UI dependency: ${dependency}`);
+      },
+    });
+    return exports;
+  }
+  function expand(node: any): any {
+    if (Array.isArray(node)) return node.map(expand);
+    if (!React.isValidElement(node)) return node;
+    const element = node as React.ReactElement<any>;
+    if (typeof element.type === "function")
+      return expand((element.type as any)(element.props));
+    return {
+      type: element.type,
+      props: element.props,
+      children: expand(element.props.children),
+    };
+  }
+  function walk(node: any, predicate: (node: any) => boolean): any[] {
+    if (Array.isArray(node))
+      return node.flatMap((child) => walk(child, predicate));
+    if (!node || typeof node !== "object") return [];
+    return [
+      ...(predicate(node) ? [node] : []),
+      ...walk(node.children, predicate),
+    ];
+  }
+  function content(node: any): string {
+    if (Array.isArray(node)) return node.map(content).join("");
+    if (node && typeof node === "object")
+      return String(node.props?.title ?? "") + content(node.children);
+    return node == null ? "" : String(node);
+  }
+  return { load, expand, walk, content, printHtml, printRecords };
+}
+
+function uiSnapshot(): { snapshot: OpSnapshot; order: OpRecord } {
+  const { state, order } = basic();
+  order.status = "filed";
+  order.data = {
+    ...order.data,
+    name: "جوارب القرار",
+    size: "FREE SIZE",
+    color: "أبيض",
+    colorNumber: "001A",
+    pairs: 29,
+    yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+    attachments: [{ key: "private/design", name: "التصميم.pdf" }],
+    customer: {
+      name: "عميل متاح",
+      phone: "0501111111",
+      taxNumber: "محجوب قديم",
+    },
+    returnReason: "لا تستخدم سبب البيانات الحالي",
+    signature: "لا تستخدم توقيع البيانات الحالي",
+  };
+  const steps = [
+    [
+      "return-1",
+      "order.return",
+      {
+        returnReason: "أول سبب مسجل",
+        returnNotes: "أول ملاحظات",
+        returnedSendCount: 1,
+      },
+    ],
+    [
+      "send-2",
+      "order.send",
+      {
+        resolutionNotes: "معالجة المنشئ",
+        resolvedAt: "2026-12-12T09:00:00Z",
+        resolvedBy: 1,
+        sendCount: 2,
+      },
+    ],
+    [
+      "receipt",
+      "order.receive",
+      { receiptNotes: "ملاحظات الاستلام المحفوظة", receivedSendCount: 2 },
+    ],
+    [
+      "return-2",
+      "order.return",
+      {
+        returnReason: "ثاني سبب مسجل",
+        returnNotes: "ثاني ملاحظات",
+        returnedSendCount: 2,
+      },
+    ],
+    ["file", "order.file", { filingReason: "حفظ لأن المعالجة تعذرت" }],
+  ] as const;
+  steps.forEach(([id, action, decision], index) => {
+    const e = event(
+      order,
+      id,
+      action,
+      `2026-12-12T${String(index + 8).padStart(2, "0")}:00:00Z`,
+      { ...order.data, ...decision },
+      index + 1,
+    );
+    e.actorName =
+      action === "order.return" || action === "order.receive"
+        ? "المدير المعيّن"
+        : "منشئ الأمر";
+    e.signature = `data:image/png;base64,${Buffer.from(id).toString("base64")}`;
+    state.events.push(e);
+  });
+  return {
+    order,
+    snapshot: {
+      ...state,
+      staff: [],
+      permissions: ["orders"],
+      serverTime: "2026-12-12T12:00:00Z",
+    },
+  };
+}
+
+describe("owned order details and print", () => {
+  it("shows filed separately with every return, receipt, resolution, product and event signature", () => {
+    const ui = productionUi();
+    const { order, snapshot } = uiSnapshot();
+    const tree = ui.expand(
+      ui.load("order-details").OrderDetails({ record: order, snapshot }),
+    );
+    const output = ui.content(tree);
+    for (const value of [
+      "محفوظ دون تنفيذ",
+      "أول سبب مسجل",
+      "ثاني سبب مسجل",
+      "أول ملاحظات",
+      "ثاني ملاحظات",
+      "المدير المعيّن",
+      "معالجة المنشئ",
+      "ملاحظات الاستلام المحفوظة",
+      "حفظ لأن المعالجة تعذرت",
+      "FREE SIZE",
+      "001A",
+      "29",
+      "قطن ممشط 100%",
+      "التصميم.pdf",
+    ])
+      expect(output).toContain(value);
+    expect(output).not.toContain("منتهي");
+    expect(output).not.toContain("لا تستخدم سبب البيانات الحالي");
+    expect(output).not.toContain("محجوب قديم");
+    expect(
+      ui.walk(tree, (n) => n.type === "Image").map((n) => n.props.source.uri),
+    ).toEqual(snapshot.events.map((e) => e.signature));
+  });
+
+  it("prints actual detail/history with independent signatures and escaped notes without hidden customer fields", async () => {
+    const ui = productionUi();
+    const { order, snapshot } = uiSnapshot();
+    snapshot.events[0].snapshot.returnNotes = '<script>alert("x")</script>';
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: order, snapshot }),
+    );
+    const buttons = ui.walk(tree, (n) => n.type === "Button");
+    buttons.find((n) => n.props.title === "طباعة التفاصيل").props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    buttons
+      .find((n) => n.props.title === "طباعة سجل الإجراءات")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledTimes(2));
+    for (const [html] of ui.printHtml.mock.calls) {
+      expect(html).toContain("أول سبب مسجل");
+      expect(html).toContain("ثاني سبب مسجل");
+      expect(html).toContain("معالجة المنشئ");
+      expect(html).toContain("حفظ لأن المعالجة تعذرت");
+      expect(html).toContain("ملاحظات الاستلام المحفوظة");
+      expect(html).toContain("&lt;script&gt;");
+      expect(html).not.toContain("<script>");
+      expect(html).not.toContain("محجوب قديم");
+      expect(html).not.toContain("لا تستخدم سبب البيانات الحالي");
+      expect(html).not.toContain("لا تستخدم توقيع البيانات الحالي");
+      for (const e of snapshot.events)
+        expect(html).toContain(`src="${e.signature}"`);
+    }
+    expect(ui.printHtml.mock.calls[0][0]).toContain("محفوظ دون تنفيذ");
+    expect(ui.printHtml.mock.calls[0][0]).toContain("التصميم.pdf");
+    expect(ui.printRecords).not.toHaveBeenCalled();
+  });
+
+  it("restricts directors to server-supported roles and departments rather than free position names", () => {
+    const ui = productionUi();
+    const { snapshot } = uiSnapshot();
+    snapshot.staff = [
+      { id: 1, name: "أدمن", role: "admin", department: "sales" },
+      {
+        id: 2,
+        name: "مدير الإنتاج",
+        role: "manager",
+        department: "production",
+      },
+      { id: 3, name: "مشرف عربي", role: "supervisor", department: "الإنتاج" },
+      {
+        id: 4,
+        name: "وظيفة غير مخولة",
+        role: "user",
+        department: "production",
+        position: "مدير الإنتاج",
+      },
+      {
+        id: 5,
+        name: "دور غير مدعوم",
+        role: "production_manager",
+        department: "production",
+      },
+      {
+        id: 6,
+        name: "مدير قسم آخر",
+        role: "manager",
+        department: "sales",
+        position: "مدير الإنتاج",
+      },
+    ];
+    expect(
+      Array.from(
+        ui.load("common").directorStaff(snapshot),
+        (person: any) => person.id,
+      ),
+    ).toEqual([1, 2, 3]);
   });
 });

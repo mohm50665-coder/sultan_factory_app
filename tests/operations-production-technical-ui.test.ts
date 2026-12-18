@@ -6,6 +6,7 @@ import React from "react";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import * as operationsModel from "../shared/operations-model";
+import { operationDepartment } from "../shared/operations-engine";
 import * as composition from "../shared/operations-order-composition";
 import * as receipt from "../shared/operations-order-receipt";
 import * as tracking from "../shared/operations-order-tracking";
@@ -140,6 +141,7 @@ function harness(params: { orderId?: string } = {}) {
       useRouter: () => ({ push }),
     },
     "../../shared/operations-model": operationsModel,
+    "../../shared/operations-engine": { operationDepartment },
     "../../shared/operations-order-composition": composition,
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-tracking": tracking,

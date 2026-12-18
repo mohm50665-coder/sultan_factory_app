@@ -1310,7 +1310,10 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
     const parent = record(
       "production_order",
       copiedIdentity.orderId,
-      { secret: "طلب خاص غير مخول", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] },
+      {
+        secret: "طلب خاص غير مخول",
+        yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+      },
       { status: "draft", ownerId: 9 },
     );
     const storage = record(
@@ -1812,7 +1815,12 @@ describe("الأهداف — لا قيمة متحققة يدوية", () => {
     const state = machines();
     const b = state.records.at(-1)!;
     b.data.orderId = "o";
-    state.records.push(record("production_order", "o", { planId: "g", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] }));
+    state.records.push(
+      record("production_order", "o", {
+        planId: "g",
+        yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+      }),
+    );
     state.events.push(
       event(b, "finish", "batch.finish", b.data.endedAt, { ...b.data }, 2),
     );
@@ -1926,5 +1934,251 @@ describe("الأهداف — لا قيمة متحققة يدوية", () => {
         now,
       ),
     ).toMatchObject({ achieved: 0, percent: null, status: "invalid" });
+  });
+});
+
+describe("تقارير قرار أمر الإنتاج — لقطة الحدث والفترة", () => {
+  function decisions() {
+    const state = EMPTY_OP_STATE();
+    const order = record(
+      "production_order",
+      "decision-order",
+      {
+        name: "منتج حالي مختلف",
+        returnReason: "سبب حالي محظور",
+        returnNotes: "ملاحظات حالية محظورة",
+        resolutionNotes: "معالجة حالية محظورة",
+      },
+      {
+        status: "filed",
+        createdAt: "2026-12-15T08:00:00Z",
+        updatedAt: "2030-01-01T08:00:00Z",
+      },
+    );
+    state.records.push(order);
+    const product = {
+      name: "جوارب القرار",
+      size: "FREE SIZE",
+      color: "أبيض",
+      colorNumber: "001A",
+      pairs: 29,
+      yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+    };
+    const steps = [
+      [
+        "outside-return",
+        "order.return",
+        "2026-12-14T20:59:59Z",
+        {
+          returnReason: "إعادة خارج النطاق",
+          returnNotes: "خارج",
+          returnedSendCount: 1,
+          returnCount: 1,
+        },
+      ],
+      [
+        "resolution-1",
+        "order.submit",
+        "2026-12-14T21:00:00Z",
+        {
+          resolutionNotes: "المعالجة الأولى",
+          resolvedAt: "2026-12-14T21:00:00Z",
+          resolvedBy: 1,
+          sendCount: 2,
+          _status: "sent",
+        },
+      ],
+      [
+        "return-2",
+        "order.return",
+        "2026-12-15T08:00:00Z",
+        {
+          returnReason: "سبب الإعادة الثانية",
+          returnNotes: "ملاحظات الثانية",
+          returnedSendCount: 2,
+          returnCount: 2,
+        },
+      ],
+      [
+        "resolution-2",
+        "order.send",
+        "2026-12-15T09:00:00Z",
+        {
+          resolutionNotes: "المعالجة الثانية",
+          resolvedAt: "2026-12-15T09:00:00Z",
+          resolvedBy: 1,
+          sendCount: 3,
+          _status: "sent",
+        },
+      ],
+      [
+        "return-3",
+        "order.return",
+        "2026-12-15T10:00:00Z",
+        {
+          returnReason: "سبب الإعادة الثالثة",
+          returnNotes: "ملاحظات الثالثة",
+          returnedSendCount: 3,
+          returnCount: 3,
+        },
+      ],
+      [
+        "file",
+        "order.file",
+        "2026-12-15T11:00:00Z",
+        {
+          filingReason: "تعذرت المعالجة نهائيًا",
+          filedAt: "2000-01-01",
+          _status: "filed",
+        },
+      ],
+      [
+        "outside-after",
+        "order.receive",
+        "2026-12-15T21:00:00Z",
+        { receiptNotes: "استلام خارج النطاق" },
+      ],
+    ] as const;
+    steps.forEach(([id, action, at, data], index) => {
+      const e = event(
+        order,
+        id,
+        action,
+        at,
+        { ...product, ...data },
+        action === "order.return" ? 2 : 1,
+        index + 1,
+      );
+      e.actorName = action === "order.return" ? "مدير القرار" : "منشئ القرار";
+      e.signature = `data:image/png;base64,${Buffer.from(id).toString("base64")}`;
+      state.events.push(e);
+    });
+    return { state, order };
+  }
+
+  it("يعرض أكثر من إعادة ومعالجة وتوقيع الإرسال الجديد من نسخها لا data الحالية", () => {
+    const { state } = decisions();
+    const report = buildOperationsReport(state, day, day);
+    for (const sectionId of ["orders", "orderTimeline"]) {
+      const rows = report.sections.find((s) => s.id === sectionId)!.rows;
+      expect(rows.map((r) => r.id)).toEqual([
+        "resolution-1",
+        "return-2",
+        "resolution-2",
+        "return-3",
+        "file",
+      ]);
+      expect(rows.find((r) => r.id === "return-2")!.values).toMatchObject({
+        "سبب الإعادة": "سبب الإعادة الثانية",
+        "ملاحظات الإعادة": "ملاحظات الثانية",
+        المعيد: "مدير القرار",
+        "رقم الإرسال المعاد": 2,
+      });
+      expect(rows.find((r) => r.id === "return-3")!.values["سبب الإعادة"]).toBe(
+        "سبب الإعادة الثالثة",
+      );
+      expect(
+        rows.find((r) => r.id === "resolution-1")!.values["بيان المعالجة"],
+      ).toBe("المعالجة الأولى");
+      expect(
+        rows.find((r) => r.id === "resolution-2")!.values["بيان المعالجة"],
+      ).toBe("المعالجة الثانية");
+      expect(rows[0].sources[0].signature).toBe(state.events[1].signature);
+      expect(rows[0].values).toMatchObject({
+        المنتج: "جوارب القرار",
+        المقاس: "FREE SIZE",
+        "اسم اللون": "أبيض",
+        "رقم اللون": "001A",
+        "المطلوب (زوج)": 29,
+        "المطلوب (درزن)": 2,
+        "باقي المطلوب (زوج)": 5,
+        "المواصفات الفنية": "قطن ممشط 100%",
+      });
+    }
+    expect(JSON.stringify(report)).not.toContain("حالية محظورة");
+  });
+
+  it("يطبع وقت الحدث وتوقيعه ويستبعد ما قبل وبعد اليوم حتى لأمر أنشئ في اليوم", () => {
+    const { state } = decisions();
+    const report = buildOperationsReport(state, day, day);
+    for (const section of [
+      undefined,
+      "orders",
+      "orderTimeline",
+      "production",
+    ]) {
+      const html = renderOperationsReportHtml(report, section);
+      expect(html).toContain("المعالجة الأولى");
+      expect(html).toContain("سبب الإعادة الثانية");
+      expect(html).toContain("سبب الإعادة الثالثة");
+      expect(html).toContain("2026-12-15T11:00:00Z");
+      expect(html).toContain(`src="${state.events[1].signature}"`);
+      expect(html).not.toContain("إعادة خارج النطاق");
+      expect(html).not.toContain("استلام خارج النطاق");
+      expect(html).not.toContain("2030-01-01");
+    }
+  });
+
+  it("محفوظ دون تنفيذ ليس منتهيًا ولا يزيد الإنتاج أو التخزين", () => {
+    const { state } = decisions();
+    const report = buildOperationsReport(state, day, day);
+    expect(
+      report.sections
+        .find((s) => s.id === "orders")!
+        .rows.find((r) => r.id === "file")!.values,
+    ).toMatchObject({
+      الحالة: "محفوظ دون تنفيذ",
+      "سبب الحفظ دون تنفيذ": "تعذرت المعالجة نهائيًا",
+      "وقت الحفظ دون تنفيذ": "2026-12-15T11:00:00Z",
+      "مسؤول الحفظ دون تنفيذ": "منشئ القرار",
+    });
+    expect(
+      report.sections
+        .find((s) => s.id === "orders")!
+        .rows.find((r) => r.id === "return-2")!.values.الحالة,
+    ).toBe("معاد إلى منشئه للمعالجة");
+    expect(report.metrics).toMatchObject({
+      productionPairs: 0,
+      stockInPairs: 0,
+      stageDeliveredPairs: 0,
+    });
+    expect(report.sections.find((s) => s.id === "production")!.rows).toEqual(
+      [],
+    );
+    expect(state.movements).toEqual([]);
+  });
+
+  it("لا يكشف قرار أو توقيع أو عميل أمر محجوب ويطبع ملاحظات الاستلام المستقلة", () => {
+    const { state, order } = decisions();
+    order.data.customer = { name: "عميل سري جديد", phone: "050SECRET" };
+    const allowed = record(
+      "production_order",
+      "allowed",
+      {},
+      { status: "sent" },
+    );
+    state.records.push(allowed);
+    state.events.push(
+      event(allowed, "receipt", "order.receive", `${day}T12:00:00Z`, {
+        receiptNotes: "ملاحظة الاستلام الفعلية",
+      }),
+    );
+    const authorized = { ...state, records: [allowed] };
+    const report = buildOperationsReport(authorized, day, day);
+    expect(
+      report.sections
+        .find((s) => s.id === "orderTimeline")!
+        .rows.map((r) => r.id),
+    ).toEqual(["receipt"]);
+    const html = renderOperationsReportHtml(report);
+    expect(html).toContain("ملاحظة الاستلام الفعلية");
+    expect(html).not.toContain("سبب الإعادة الثانية");
+    expect(html).not.toContain("عميل سري جديد");
+    expect(html).not.toContain(state.events[1].signature!);
+    authorized.events.at(-1)!.signature =
+      'https://evil.invalid/image" onerror="alert(1)';
+    expect(
+      renderOperationsReportHtml(buildOperationsReport(authorized, day, day)),
+    ).not.toContain("evil.invalid");
   });
 });

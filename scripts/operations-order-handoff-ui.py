@@ -155,7 +155,7 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
         expect(page.get_by_role("button", name="إغلاق", exact=True)).to_have_count(0)
         page.get_by_label(f"النسبة المئوية {index}", exact=True).fill(str(component["percentage"]))
     expect(page.get_by_text("مجموع النسب: 100%", exact=True)).to_be_visible()
-    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True).first).to_be_visible()
     expect(page.locator('input[aria-label="المواصفات الفنية"], textarea[aria-label="المواصفات الفنية"]')).to_have_count(0)
     receipt_date = page.get_by_label("تاريخ الاستلام المطلوب", exact=True)
     receipt_time = page.get_by_label("وقت الاستلام المطلوب", exact=True)
@@ -230,9 +230,9 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     assert saved["data"]["customer"] == expected_customer
     assert saved["data"]["dueAt"] == sent_data["dueAt"]
     assert saved["data"]["attachments"][0]["key"] == uploads[0]["key"]
-    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True).first).to_be_visible()
     page.get_by_role("button", name="أوامر الإنتاج", exact=True).click()
-    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True).first).to_be_visible()
     page.get_by_role("button", name="عهدة الإنتاج والمواد الخام", exact=True).click()
     expect(page.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True)).to_be_visible()
     Path(".webdev/validation").mkdir(parents=True, exist_ok=True)
@@ -251,7 +251,7 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     expect(director.get_by_text("رقم الجوال: 0500000000", exact=False)).to_be_visible()
     expect(director.get_by_text("اسم اللون: أبيض", exact=True)).to_be_visible()
     expect(director.get_by_text("رقم اللون: 0012", exact=True)).to_be_visible()
-    expect(director.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(director.get_by_text(technical_summary, exact=True).first).to_be_visible()
     expect(director.get_by_role("button", name=f"فتح المرفق: {pdf.name}", exact=True)).to_be_visible()
     expect(director.get_by_role("button", name=f"تنفيذ الأمر {saved['reference']}", exact=True)).to_be_disabled()
     director.get_by_role("button", name="استلام أمر الإنتاج", exact=True).click()
@@ -298,7 +298,7 @@ with TemporaryDirectory(prefix="order-design-ui-") as fixture_dir, sync_playwrig
     page.get_by_role("button", name="المنتج المحفوظ", exact=True).click()
     page.get_by_role("button", name="عينة اختبار المسار · M · أبيض (0012) · رياضي · الإصدار 2", exact=True).click()
     expect(page.get_by_text("اسم المنتج: عينة اختبار المسار", exact=True)).to_be_visible()
-    expect(page.get_by_text(technical_summary, exact=True)).to_be_visible()
+    expect(page.get_by_text(technical_summary, exact=True).first).to_be_visible()
     page.get_by_label("زوج", exact=True).fill("12")
     page.get_by_label("تاريخ الاستلام المطلوب", exact=True).fill("2026-12-23")
     page.get_by_label("وقت الاستلام المطلوب", exact=True).fill("15:30")

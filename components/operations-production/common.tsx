@@ -8,6 +8,7 @@ import type {
 } from "../../shared/operations-model";
 import {
   orderKindLabel,
+  pairsText,
   riyadhTime,
   STAGE_NAMES,
 } from "../../shared/operations-model";
@@ -17,9 +18,13 @@ import { orderTechnicalSpecifications } from "../../shared/operations-order-comp
 import {
   buildProductionOrderTimeline,
   currentProductionOrderReceipt,
+  isOrderSignatureImage,
+  orderLifecycleStatusLabel,
+  orderSignatureHtml,
   orderTimelineProductValues,
 } from "../../shared/operations-order-timeline";
-import { Button, Notice, Row, printRecords } from "../operations-ui";
+import { operationDepartment } from "../../shared/operations-engine";
+import { Button, Notice, Row, printHtml, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
 
 export interface PanelProps {
@@ -160,11 +165,8 @@ export function directorStaff(snapshot: OpSnapshot) {
   return snapshot.staff.filter(
     (person) =>
       person.role === "admin" ||
-      normalized(person.position).includes(normalized("مدير الإنتاج")) ||
-      (["manager", "supervisor", "production_manager"].includes(person.role) &&
-        stageStaff(snapshot, "production").some(
-          (worker) => worker.id === person.id,
-        )),
+      (["manager", "supervisor"].includes(person.role) &&
+        operationDepartment(person) === "production"),
   );
 }
 export function workerOptions(
@@ -205,6 +207,23 @@ export function requireText(value: unknown, label: string) {
 }
 export function requireSignature(value: unknown) {
   requireText(value, "التوقيع");
+}
+export function OrderEventSignature({ signature }: { signature?: string }) {
+  return (
+    <View style={{ gap: 4 }}>
+      <Text style={styles.muted}>
+        توقيع الحدث: {signature ? "موثق" : "غير مسجل"}
+      </Text>
+      {isOrderSignatureImage(signature) ? (
+        <Image
+          source={{ uri: signature }}
+          accessibilityLabel="توقيع الحدث الموثق"
+          style={{ width: 150, height: 70, alignSelf: "flex-end" }}
+          resizeMode="contain"
+        />
+      ) : null}
+    </View>
+  );
 }
 export function ProductImage({ value }: { value?: string }) {
   const [uri, setUri] = useState("");
@@ -270,6 +289,8 @@ export function Header({
     draft: "مسودة",
     sent: "مرسل",
     received: "مستلم",
+    returned: orderLifecycleStatusLabel("returned"),
+    filed: orderLifecycleStatusLabel("filed"),
     issued: "مصروف",
     partial: "جزئي",
     running: "قيد الإنتاج",
@@ -305,6 +326,33 @@ export function Header({
     </View>
   );
 }
+const printEscape = (value: unknown) =>
+  String(value ?? "غير مسجل").replace(
+    /[&<>"']/g,
+    (char) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        char
+      ]!,
+  );
+export function orderPrintHtml(
+  title: string,
+  rows: OpData[],
+  signatures: (string | undefined)[],
+): string {
+  return `<h1>${printEscape(title)}</h1><p>الأهداف وإجراءات التنفيذ والمراقبة · جميع الأحداث المتاحة ضمن الصلاحيات · الأوقات الفعلية بتوقيت الرياض</p>${rows
+    .map(
+      (row, index) =>
+        `<section><table>${Object.entries(row)
+          .map(
+            ([label, value]) =>
+              `<tr><th>${printEscape(label)}</th><td>${printEscape(value)}</td></tr>`,
+          )
+          .join(
+            "",
+          )}</table><p>توقيع الحدث: ${orderSignatureHtml(signatures[index])}</p></section>`,
+    )
+    .join("")}`;
+}
 export function RecordPrint({
   record,
   snapshot,
@@ -323,7 +371,24 @@ export function RecordPrint({
         "نوع الطلب": orderKindLabel(identity.orderKind),
       }
     : {};
-  const printableData = { ...record.data };
+  const printableData: OpData =
+    record.kind === "production_order"
+      ? Object.fromEntries(
+          [
+            "name",
+            "size",
+            "type",
+            "pairs",
+            "source",
+            "instructions",
+            "sendCount",
+          ].map((field) => [field, record.data[field]]),
+        )
+      : { ...record.data };
+  const timeline =
+    record.kind === "production_order"
+      ? buildProductionOrderTimeline(snapshot, { orderId: record.id })
+      : [];
   const productValues = orderTimelineProductValues(record.data);
   const savedProduct =
     record.data.productSnapshot?.data ??
@@ -377,15 +442,40 @@ export function RecordPrint({
       ) || "غير مسجلة";
     printableData["اسم اللون"] = productValues["اسم اللون"] ?? "غير مسجل";
     printableData["رقم اللون"] = productValues["رقم اللون"] ?? "غير مسجل";
-    const receipt = orderReceiptParts(record.data.dueAt);
-    printableData["موعد الاستلام المطلوب"] = receipt.date
-      ? `${receipt.date} ${receipt.time || "— لم يحدد الوقت"} — بتوقيت الرياض`
+    const due = orderReceiptParts(record.data.dueAt);
+    printableData["موعد الاستلام المطلوب"] = due.date
+      ? `${due.date} ${due.time || "— لم يحدد الوقت"} — بتوقيت الرياض`
       : "غير مسجل";
     printableData["العميل طالب الإنتاج"] =
       record.data.customer?.name ?? "غير مسجل";
     printableData["الشخص المسؤول"] =
       record.data.customer?.responsible || "غير مسجل";
     printableData["جوال العميل"] = record.data.customer?.phone ?? "غير مسجل";
+    printableData["الكمية (درزن وزوج)"] =
+      record.data.pairs == null
+        ? "غير مسجلة"
+        : pairsText(Number(record.data.pairs));
+    printableData["المرفقات الفنية"] = Array.isArray(record.data.attachments)
+      ? record.data.attachments
+          .map((file: OpData) => String(file.name ?? "مرفق فني"))
+          .join("، ")
+      : "غير مسجلة";
+    const lastSend = timeline
+      .filter((entry) => ["order.submit", "order.send"].includes(entry.action))
+      .at(-1);
+    printableData["وقت التسليم الآلي الفعلي"] =
+      lastSend?.at ?? "لا حدث إرسال متاح";
+    printableData["مسؤول الإرسال"] = lastSend?.actorName ?? "غير مسجل";
+    printableData["توقيع الإرسال الحالي"] = lastSend?.signature
+      ? "موثق في سجل الإرسال أدناه"
+      : "غير مسجل";
+    const decisions = timeline.filter((entry) =>
+      ["order.return", "order.file"].includes(entry.action),
+    );
+    for (const entry of [decisions.at(-1), lastSend, receipt])
+      if (entry)
+        for (const [label, value] of Object.entries(entry.decisionValues))
+          if (value != null) printableData[label] = value;
   }
   const detail = [
     {
@@ -393,11 +483,11 @@ export function RecordPrint({
       ...tracking,
       المرجع: record.reference,
       الحالة:
-        record.status === "completed"
-          ? record.kind === "production_order"
-            ? "منتهي"
-            : "مكتمل"
-          : record.status,
+        record.kind === "production_order"
+          ? orderLifecycleStatusLabel(record.status)
+          : record.status === "completed"
+            ? "مكتمل"
+            : record.status,
       المسؤول:
         snapshot.staff.find(
           (person) => person.id === (record.assigneeId ?? record.ownerId),
@@ -424,32 +514,33 @@ export function RecordPrint({
     }));
   const timelineHistory =
     record.kind === "production_order"
-      ? buildProductionOrderTimeline(snapshot, { orderId: record.id }).map(
-          (entry) => ({
-            "رقم الطلب": entry.order?.orderNumber ?? "غير متاح",
-            "تاريخ الطلب": entry.order
-              ? time(entry.order.orderDate)
-              : "غير مسجل",
-            المرجع: entry.reference,
-            "معرّف الدفعة": entry.batchId,
-            الدفعة: entry.batchReference,
-            المرحلة: entry.stageLabel,
-            الإجراء: entry.actionLabel,
-            "رمز الإجراء": entry.action,
-            "الوقت الفعلي": entry.at,
-            الموظف: entry.actorName,
-            الإصدار: entry.version,
-            "عدد الإرسالات": entry.sendCount,
-            "المطلوب (زوج)": entry.requestedPairs,
-            "أول (زوج)": entry.firstPairs,
-            "ثانٍ (زوج)": entry.secondPairs,
-            "المخزن فعليًا (زوج)": entry.storedPairs,
-            "حركات المخزون": entry.movementIds.join("، "),
-            ...entry.productValues,
-            الحدث: entry.eventId,
-            التوقيع: entry.signature ? "موثق" : "غير مسجل",
-          }),
-        )
+      ? timeline.map((entry) => ({
+          "رقم الطلب": entry.order?.orderNumber ?? "غير متاح",
+          "تاريخ الطلب": entry.order ? time(entry.order.orderDate) : "غير مسجل",
+          المرجع: entry.reference,
+          "معرّف الدفعة": entry.batchId,
+          الدفعة: entry.batchReference,
+          المرحلة: entry.stageLabel,
+          الإجراء: entry.actionLabel,
+          "رمز الإجراء": entry.action,
+          "الوقت الفعلي": entry.at,
+          الموظف: entry.actorName,
+          الإصدار: entry.version,
+          "عدد الإرسالات": entry.sendCount,
+          "المطلوب (زوج)": entry.requestedPairs,
+          "المطلوب (درزن وزوج)":
+            entry.requestedPairs == null
+              ? null
+              : pairsText(entry.requestedPairs),
+          "أول (زوج)": entry.firstPairs,
+          "ثانٍ (زوج)": entry.secondPairs,
+          "المخزن فعليًا (زوج)": entry.storedPairs,
+          "حركات المخزون": entry.movementIds.join("، "),
+          ...entry.productValues,
+          ...entry.decisionValues,
+          الحدث: entry.eventId,
+          التوقيع: entry.signature ? "موثق" : "غير مسجل",
+        }))
       : history;
   return (
     <>
@@ -463,7 +554,18 @@ export function RecordPrint({
             void action.perform(
               () =>
                 Promise.resolve(
-                  printRecords(`تفاصيل ${record.reference}`, detail),
+                  record.kind === "production_order"
+                    ? printHtml(
+                        orderPrintHtml(
+                          `تفاصيل ${record.reference}`,
+                          [...detail, ...timelineHistory],
+                          [
+                            undefined,
+                            ...timeline.map((entry) => entry.signature),
+                          ],
+                        ),
+                      )
+                    : printRecords(`تفاصيل ${record.reference}`, detail),
                 ),
               "تم فتح التفاصيل للطباعة.",
             )
@@ -477,10 +579,18 @@ export function RecordPrint({
             void action.perform(
               () =>
                 Promise.resolve(
-                  printRecords(
-                    `سجل إجراءات ${record.reference}`,
-                    timelineHistory,
-                  ),
+                  record.kind === "production_order"
+                    ? printHtml(
+                        orderPrintHtml(
+                          `سجل إجراءات ${record.reference}`,
+                          timelineHistory,
+                          timeline.map((entry) => entry.signature),
+                        ),
+                      )
+                    : printRecords(
+                        `سجل إجراءات ${record.reference}`,
+                        timelineHistory,
+                      ),
                 ),
               "تم فتح سجل الإجراءات للطباعة.",
             )

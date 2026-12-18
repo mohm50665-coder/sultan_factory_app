@@ -8,11 +8,12 @@ import { orderTechnicalSpecifications } from "../../shared/operations-order-comp
 import {
   buildProductionOrderTimeline,
   currentProductionOrderReceipt,
+  orderLifecycleStatusLabel,
   orderTimelineProductValues,
 } from "../../shared/operations-order-timeline";
 import { openOperationsFile } from "../../lib/operations-client";
 import { Button, Row } from "../operations-ui";
-import { Header, styles, time } from "./common";
+import { Header, OrderEventSignature, styles, time } from "./common";
 
 export function orderReceiptTime(value: unknown) {
   const receipt = orderReceiptParts(value);
@@ -34,7 +35,7 @@ export function OrderWarehouseProgress({ record }: { record: OpRecord }) {
             : "—"}
         </Text>
       ) : null}
-      {data.completedAt ? (
+      {record.status === "completed" && data.completedAt ? (
         <Text style={styles.muted}>
           وقت إنهاء الطلب: {time(data.completedAt)}
         </Text>
@@ -71,6 +72,12 @@ export function OrderDetails({
   return (
     <View style={{ gap: 6 }}>
       <Header record={record} snapshot={snapshot} />
+      {["returned", "filed"].includes(record.status) ? (
+        <Text style={styles.text}>
+          {orderLifecycleStatusLabel(record.status)} · لا تنفيذ أو حركة مخزون
+          بهذا القرار.
+        </Text>
+      ) : null}
       <Text style={styles.text}>
         نوع الأمر: {orderKindLabel(identity?.orderKind ?? data.orderKind)} ·{" "}
         {product["المنتج"] ?? "غير مسجل"} · {product["المقاس"] ?? "غير مسجل"} ·{" "}
@@ -89,8 +96,10 @@ export function OrderDetails({
         <Text style={styles.text}>رقم اللون: {product["رقم اللون"]}</Text>
       ) : null}
       <Text style={styles.text}>
-        {pairsText(Number(data.pairs ?? 0))} · المصدر:{" "}
-        {sources[data.source] ?? data.source}
+        {data.pairs == null
+          ? "كمية غير مسجلة"
+          : `${data.pairs} زوج · ${pairsText(Number(data.pairs))}`}{" "}
+        · المصدر: {sources[data.source] ?? data.source}
       </Text>
       <Text style={styles.text}>
         موعد الاستلام المطلوب: {orderReceiptTime(data.dueAt)} · بتوقيت الرياض
@@ -126,8 +135,10 @@ export function OrderDetails({
         </Text>
       ) : null}
       <Text style={styles.muted}>
-        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · عدد الإرسالات:{" "}
-        {data.sendCount ?? 0}
+        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} ·{" "}
+        توقيع الإرسال الحالي:{" "}
+        {lastSend?.signature ? "موثق في حدث الإرسال" : "غير مسجل"} · عدد
+        الإرسالات: {data.sendCount ?? 0}
       </Text>
       {Object.entries(product)
         .filter(
@@ -183,24 +194,20 @@ export function OrderDetails({
                 {entry.movementIds.join("، ") || "حدث تحويل موثق"}
               </Text>
             ) : null}
-            {Object.entries(entry.productValues)
-              .filter(
-                ([label, value]) =>
-                  value != null &&
-                  [
-                    "مكونات الزوج المحفوظة",
-                    "وزن الزوج (جم)",
-                    "تكلفة التصنيع للزوج (ر.س)",
-                    "تكلفة الخيوط للزوج (ر.س)",
-                    "التكلفة الإجمالية للزوج (ر.س)",
-                    "العملة",
-                  ].includes(label),
-              )
+            {entry.requestedPairs != null ? (
+              <Text style={styles.text}>
+                المطلوب: {entry.requestedPairs} زوج ·{" "}
+                {pairsText(entry.requestedPairs)}
+              </Text>
+            ) : null}
+            {Object.entries({ ...entry.productValues, ...entry.decisionValues })
+              .filter(([, value]) => value != null)
               .map(([label, value]) => (
                 <Text key={label} style={styles.text}>
                   {label}: {value}
                 </Text>
               ))}
+            <OrderEventSignature signature={entry.signature} />
             <Text style={styles.muted}>
               الحدث: {entry.eventId} · الإصدار: {entry.version}
             </Text>
