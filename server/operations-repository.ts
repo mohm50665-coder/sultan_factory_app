@@ -1,10 +1,18 @@
+import {
+  canUseCommercialImport,
+  readAuthorizedCommercialImportFile,
+} from "./operations-commercial-file-source";
+import { commercialCustomerCatalog } from "../shared/operations-commercial-domain";
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "./db";
 import { directoryRestorationCommands } from "../shared/operations-directory";
 import { validateOrderComposition } from "../shared/operations-order-composition";
 import { operationalBlockers } from "../shared/operations-admin-lifecycle";
 import { isRetiredProductionOrderCommand } from "../shared/operations-order-cascade";
-import { isSalesApprovalManager, productionOrderRequiresApproval } from "../shared/operations-order-approval";
+import {
+  isSalesApprovalManager,
+  productionOrderRequiresApproval,
+} from "../shared/operations-order-approval";
 import {
   imageReference,
   orderMediaForRecord,
@@ -255,7 +263,10 @@ export function canReadOperationProductCatalog(actor: OpActor): boolean {
   return (
     actor.isActive !== 0 &&
     (permissions.some(
-      (permission) => permission === "orders" || permission === "production",
+      (permission) =>
+        permission === "orders" ||
+        permission === "production" ||
+        permission === "sales",
     ) ||
       (permissions.includes("reports") &&
         [
@@ -279,6 +290,115 @@ async function loadProductCatalog(
     ),
   );
   return operationProductCatalog(products, state.records);
+}
+
+export interface LegacyOperationCustomer {
+  id: number | string;
+  customerCode: string;
+  name: string;
+  contactName?: string | null;
+  contactPhone?: string | null;
+  commercialRegister?: string | null;
+  taxNumber?: string | null;
+  nationalAddress?: string | null;
+  municipalLicense?: string | null;
+  email?: string | null;
+  attachments?: unknown;
+  sourceAccountCode?: string | null;
+  sourceSellerName?: string | null;
+  isActive: number | string;
+  createdBy?: number | string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+}
+/** Reference-only mapping. Missing legacy fields remain missing; never claim an accounting connection. */
+export function mapLegacyOperationCustomer(
+  row: LegacyOperationCustomer,
+): OpRecord {
+  const id = Number(row.id);
+  if (
+    !Number.isSafeInteger(id) ||
+    id <= 0 ||
+    typeof row.name !== "string" ||
+    !row.name.trim()
+  )
+    throw new Error("هوية عميل الدليل القديم تالفة");
+  const timestamp = (value: Date | string) => {
+    const date = new Date(value);
+    if (!Number.isFinite(date.getTime()))
+      throw new Error("تاريخ عميل الدليل القديم تالف");
+    return date.toISOString();
+  };
+  const data: OpData = {
+    legacyCustomerId: id,
+    name: row.name,
+    customerCode: row.customerCode,
+    directorySource: "legacy",
+    sourceLabel: "عميل محفوظ في الدليل القديم",
+    readOnly: true,
+  };
+  for (const [target, source] of [
+    ["responsible", "contactName"],
+    ["phone", "contactPhone"],
+    ["commercialRegistration", "commercialRegister"],
+    ["taxNumber", "taxNumber"],
+    ["nationalAddress", "nationalAddress"],
+    ["shopLicense", "municipalLicense"],
+    ["email", "email"],
+    ["sourceAccountCode", "sourceAccountCode"],
+    ["sourceSellerName", "sourceSellerName"],
+  ] as const)
+    if (typeof row[source] === "string" && row[source])
+      data[target] = row[source];
+  // Old attachment objects are read-only history, not proof of new required private document groups.
+  if (row.attachments != null)
+    data.legacyAttachments = json<unknown>(row.attachments);
+  return {
+    id: `legacy-customer-${id}`,
+    kind: "customer",
+    reference: row.customerCode || `LEGACY-CUSTOMER-${id}`,
+    status: "active",
+    version: 1,
+    ownerId: Number(row.createdBy) || 0,
+    assigneeId: null,
+    createdAt: timestamp(row.createdAt),
+    updatedAt: timestamp(row.updatedAt),
+    data,
+  };
+}
+export function canReadOperationCustomerCatalog(actor: OpActor): boolean {
+  return (
+    actor.isActive !== 0 &&
+    (actor.role === "admin" ||
+      permissionsFor(actor).includes("sales") ||
+      (permissionsFor(actor).includes("reports") &&
+        [
+          "upper_management",
+          "board_representative",
+          "board_chair",
+          "executive_management",
+        ].includes(operationDepartment(actor))))
+  );
+}
+async function loadCustomerCatalog(
+  tx: OperationsDatabase,
+  state: OpState,
+): Promise<OpRecord[]> {
+  // Historical isolated schemas may intentionally omit this unrelated legacy directory.
+  // A metadata check distinguishes that case from corrupt rows/permissions/connectivity errors.
+  const tables = rows(
+    await tx.execute(
+      sql`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='customers'`,
+    ),
+  );
+  const legacy = tables.length
+    ? rows(
+        await tx.execute(
+          sql`SELECT id,customerCode,name,contactName,contactPhone,commercialRegister,taxNumber,nationalAddress,municipalLicense,email,attachments,sourceAccountCode,sourceSellerName,isActive,createdBy,createdAt,updatedAt FROM customers WHERE isActive=1 ORDER BY id`,
+        ),
+      ).map(mapLegacyOperationCustomer)
+    : [];
+  return commercialCustomerCatalog(state.records, legacy);
 }
 
 /** Explicit provisioning ONLY: not imported by startup and never automatically called by a read or command.
@@ -406,6 +526,7 @@ function snapshot(
   staff: OpActor[],
   actor: OpActor,
   productCatalog?: OpRecord[],
+  customerCatalog?: OpRecord[],
 ): OpSnapshot {
   return {
     ...visibleState(state, actor),
@@ -416,9 +537,15 @@ function snapshot(
       role,
       position,
     })),
-    orderApprovalManagers: staff.filter(isSalesApprovalManager).map(person => ({ ...person })),
+    orderApprovalManagers: staff
+      .filter(isSalesApprovalManager)
+      .map((person) => ({ ...person })),
     permissions: permissionsFor(actor),
     serverTime: new Date().toISOString(),
+    accountingCustomersStatus: "not_connected",
+    ...(customerCatalog !== undefined && canReadOperationCustomerCatalog(actor)
+      ? { customerCatalog }
+      : {}),
     ...(productCatalog !== undefined && canReadOperationProductCatalog(actor)
       ? { productCatalog }
       : {}),
@@ -438,7 +565,16 @@ export async function getOperationsSnapshot(
       const productCatalog = canReadOperationProductCatalog(authenticated)
         ? await loadProductCatalog(tx, state)
         : undefined;
-      return snapshot(state, staff, authenticated, productCatalog);
+      const customerCatalog = canReadOperationCustomerCatalog(authenticated)
+        ? await loadCustomerCatalog(tx, state)
+        : undefined;
+      return snapshot(
+        state,
+        staff,
+        authenticated,
+        productCatalog,
+        customerCatalog,
+      );
     },
     { isolationLevel: "repeatable read" },
   ); // SELECT-only; TiDB rejects START TRANSACTION READ ONLY.
@@ -504,20 +640,54 @@ function validateTargets(
     return target;
   };
   if (["order.approve", "order.reject"].includes(command.action)) {
-    const target = staff.find(person => person.id === record?.data.approvalManagerId);
-    if (!record || record.kind !== "production_order" || !productionOrderRequiresApproval(record) ||
-      record.status !== "pending_approval" || record.assigneeId !== actor.id ||
-      target?.id !== actor.id || !isSalesApprovalManager(actor) || !isSalesApprovalManager(target))
-      throw new OperationsError("FORBIDDEN", "الاعتماد أو الرفض لمدير التسويق والمبيعات النشط المعيّن والمخوّل فقط");
+    const target = staff.find(
+      (person) => person.id === record?.data.approvalManagerId,
+    );
+    if (
+      !record ||
+      record.kind !== "production_order" ||
+      !productionOrderRequiresApproval(record) ||
+      record.status !== "pending_approval" ||
+      record.assigneeId !== actor.id ||
+      target?.id !== actor.id ||
+      !isSalesApprovalManager(actor) ||
+      !isSalesApprovalManager(target)
+    )
+      throw new OperationsError(
+        "FORBIDDEN",
+        "الاعتماد أو الرفض لمدير التسويق والمبيعات النشط المعيّن والمخوّل فقط",
+      );
   }
-  if (["order.save", "order.submit", "order.send", "sales.toProduction"].includes(command.action)) {
-    if (d.approvalManagerId !== undefined && !isSalesApprovalManager(find(d.approvalManagerId)))
-      throw new OperationsError("BAD_REQUEST", "مدير الاعتماد يجب أن يكون مدير تسويق ومبيعات نشطًا ومخوّلًا");
-    if (d.productionAssigneeId !== undefined && d.productionAssigneeId !== null) {
+  if (
+    ["order.save", "order.submit", "order.send", "sales.toProduction"].includes(
+      command.action,
+    )
+  ) {
+    if (
+      d.approvalManagerId !== undefined &&
+      !isSalesApprovalManager(find(d.approvalManagerId))
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "مدير الاعتماد يجب أن يكون مدير تسويق ومبيعات نشطًا ومخوّلًا",
+      );
+    if (
+      d.productionAssigneeId !== undefined &&
+      d.productionAssigneeId !== null
+    ) {
       const target = find(d.productionAssigneeId);
-      if (!permissionsFor(target).includes("orders") || !(target.role === "admin" ||
-        (operationDepartment(target) === "production" && ["manager", "supervisor"].includes(target.role))))
-        throw new OperationsError("BAD_REQUEST", "مستلم الإنتاج المقصود ليس مدير إنتاج مفعّلًا ومخوّلًا");
+      if (
+        !permissionsFor(target).includes("orders") ||
+        !(
+          target.role === "admin" ||
+          (operationDepartment(target) === "production" &&
+            ["manager", "supervisor"].includes(target.role))
+        )
+      )
+        throw new OperationsError(
+          "BAD_REQUEST",
+          "مستلم الإنتاج المقصود ليس مدير إنتاج مفعّلًا ومخوّلًا",
+        );
     }
   }
   if (command.action === "order.receive" || command.action === "order.return") {
@@ -656,6 +826,63 @@ async function validatePrivateFiles(
   const inheritedImages: unknown[] = [];
   const inheritedDocuments: unknown[] = [];
   const orderAttachments: unknown[] = [];
+  const commercialFiles: unknown[] = [];
+  const receiptFiles: unknown[] = [];
+  const sourceFiles: unknown[] = [];
+  const commercialAction =
+    [
+      "invoice.save",
+      "collection.save",
+      "customer.save",
+      "customer.importBatch",
+      "stock.receive",
+    ].includes(command.action) ||
+    (["record.correct", "sales.deliver"].includes(command.action) &&
+      existingCommercial(command, state)) ||
+    (command.action === "sales.save" &&
+      (!command.id || existingCommercial(command, state)));
+  function existingCommercial(command: OpCommand, state: OpState) {
+    return state.records.some(
+      (row) =>
+        row.id === command.id && row.data.commercialWorkflowVersion === 2,
+    );
+  }
+  const collectCommercial = (data: OpData) => {
+    if (Array.isArray(data.attachments))
+      commercialFiles.push(...data.attachments);
+    if (data.documents && typeof data.documents === "object")
+      for (const group of Object.values(data.documents))
+        if (Array.isArray(group)) commercialFiles.push(...group);
+    if (Array.isArray(data.receiptAttachments)) {
+      commercialFiles.push(...data.receiptAttachments);
+      receiptFiles.push(...data.receiptAttachments);
+    }
+    if (Array.isArray(data.transferAttachments))
+      commercialFiles.push(...data.transferAttachments);
+    if (data.sourceFile) sourceFiles.push(data.sourceFile);
+    if (data.source && typeof data.source === "object" && data.source.fileKey)
+      sourceFiles.push(data.source.fileKey);
+    if (Array.isArray(data.customers))
+      for (const row of data.customers)
+        if (row && typeof row === "object") collectCommercial(row);
+    if (Array.isArray(data.rows))
+      for (const row of data.rows)
+        if (row && typeof row === "object") collectCommercial(row);
+  };
+  if (commercialAction) {
+    const original = state.records.find((row) => row.id === command.id);
+    if (
+      original?.kind === "customer" &&
+      ["customer.save", "record.correct"].includes(command.action)
+    )
+      collectCommercial(original.data);
+    collectCommercial(command.data);
+    if (
+      command.data.replacement &&
+      typeof command.data.replacement === "object"
+    )
+      collectCommercial(command.data.replacement);
+  }
   const existing = state.records.find((row) => row.id === command.id);
   const useOrder = (order: OpRecord) => {
     if (Object.hasOwn(order.data, "orderMediaSnapshot")) {
@@ -666,36 +893,56 @@ async function validatePrivateFiles(
       orderAttachments.push(...order.data.attachments);
     }
   };
-  if (["order.save", "order.submit", "order.send", "order.approve"].includes(command.action)) {
+  if (
+    ["order.save", "order.submit", "order.send", "order.approve"].includes(
+      command.action,
+    )
+  ) {
     const attachments = ["order.send", "order.approve"].includes(command.action)
       ? existing?.data.attachments
-      : command.data.attachments ?? existing?.data.attachments;
+      : (command.data.attachments ?? existing?.data.attachments);
     if (Array.isArray(attachments)) orderAttachments.push(...attachments);
   }
   if (command.action === "sales.toProduction") {
     const attachments = command.data.attachments ?? existing?.data.attachments;
     if (Array.isArray(attachments)) orderAttachments.push(...attachments);
   }
-  const orderIds = command.action === "batch.start"
-    ? [command.data.orderId]
-    : command.action === "batch.startGroup" && Array.isArray(command.data.products)
-      ? command.data.products.map((product: OpData) => product?.orderId)
-      : [];
+  const orderIds =
+    command.action === "batch.start"
+      ? [command.data.orderId]
+      : command.action === "batch.startGroup" &&
+          Array.isArray(command.data.products)
+        ? command.data.products.map((product: OpData) => product?.orderId)
+        : [];
   for (const id of orderIds) {
-    const order = state.records.find((row) => row.kind === "production_order" && row.id === id);
+    const order = state.records.find(
+      (row) => row.kind === "production_order" && row.id === id,
+    );
     if (order) useOrder(order);
   }
-  if (existing && ["batch.finish", "batch.finishAndSend", "batch.send", "stage.deliver"].includes(command.action)) {
+  if (
+    existing &&
+    [
+      "batch.finish",
+      "batch.finishAndSend",
+      "batch.send",
+      "stage.deliver",
+    ].includes(command.action)
+  ) {
     const snapshot = orderMediaForRecord(state.records, existing);
     if (snapshot?.image) inheritedImages.push(snapshot.image);
     if (snapshot?.document) inheritedDocuments.push(snapshot.document);
   }
   const images = [
     ...inheritedImages,
-    ...orderAttachments.filter((file: any) =>
-      !!imageReference(file) ||
-      ["image/png", "image/jpeg", "image/webp"].includes(file?.mime) ||
-      /\.(?:png|jpe?g|webp)$/i.test(typeof file === "string" ? file : file?.key ?? "")),
+    ...orderAttachments.filter(
+      (file: any) =>
+        !!imageReference(file) ||
+        ["image/png", "image/jpeg", "image/webp"].includes(file?.mime) ||
+        /\.(?:png|jpe?g|webp)$/i.test(
+          typeof file === "string" ? file : (file?.key ?? ""),
+        ),
+    ),
     ...(command.data.image ? [command.data.image] : []),
     ...(command.data.replacement?.image
       ? [command.data.replacement.image]
@@ -715,14 +962,20 @@ async function validatePrivateFiles(
       command.data.productionEntryVersion === 3 ||
       batch?.data.productionEntryVersion === 3
     ) {
-      if (!batch) throw new OperationsError("NOT_FOUND", "دفعة الإنتاج غير موجودة");
+      if (!batch)
+        throw new OperationsError("NOT_FOUND", "دفعة الإنتاج غير موجودة");
       const { image } = resolveExecutionImageForFinish(
-        state.records, batch, command.data.image, actor,
+        state.records,
+        batch,
+        command.data.image,
+        actor,
       );
       if (!images.includes(image)) images.push(image);
     }
   }
   const inputs = [
+    ...commercialFiles,
+    ...sourceFiles,
     ...orderAttachments,
     ...inheritedDocuments,
     ...(Array.isArray(command.data.attachments)
@@ -765,14 +1018,60 @@ async function validatePrivateFiles(
         "BAD_REQUEST",
         "صورة المنتج يجب أن تكون صورة raster خاصة فعلية، لا PDF أو ملفًا غير صورة",
       );
-    if (orderAttachments.includes(input) &&
-        !["image/png", "image/jpeg", "image/webp", "application/pdf"].includes(files[0].mime))
-      throw new OperationsError("BAD_REQUEST", "مرفق الأمر يجب أن يكون صورة raster أو PDF فعليًا");
-    if ((inheritedDocuments.includes(input) ||
+    if (
+      commercialFiles.includes(input) &&
+      (!Number.isSafeInteger(Number(files[0].byte_count)) ||
+        Number(files[0].byte_count) <= 0 ||
+        !["image/png", "image/jpeg", "image/webp", "application/pdf"].includes(
+          files[0].mime,
+        ))
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "المستند التجاري يجب أن يكون PDF أو صورة خاصة فعلية غير فارغة",
+      );
+    if (
+      receiptFiles.includes(input) &&
+      !["image/png", "image/jpeg", "image/webp"].includes(files[0].mime)
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "سند القبض يجب أن يكون صورة خاصة فعلية",
+      );
+    if (
+      sourceFiles.includes(input) &&
+      (Number(files[0].byte_count) <= 0 ||
+        ![
+          "application/pdf",
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "application/vnd.ms-excel",
+          "application/octet-stream",
+        ].includes(files[0].mime))
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "ملف مصدر الاستيراد يجب أن يكون Excel أو PDF خاصًا فعليًا",
+      );
+    if (
+      orderAttachments.includes(input) &&
+      !["image/png", "image/jpeg", "image/webp", "application/pdf"].includes(
+        files[0].mime,
+      )
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "مرفق الأمر يجب أن يكون صورة raster أو PDF فعليًا",
+      );
+    if (
+      (inheritedDocuments.includes(input) ||
         (orderAttachments.includes(input) &&
           (input?.mime === "application/pdf" || /\.pdf$/i.test(key)))) &&
-        files[0].mime !== "application/pdf")
-      throw new OperationsError("BAD_REQUEST", "وثيقة الأمر يجب أن تكون PDF خاصًا فعليًا");
+      files[0].mime !== "application/pdf"
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "وثيقة الأمر يجب أن تكون PDF خاصًا فعليًا",
+      );
     const authorized =
       Number(files[0].owner_id) === actor.id ||
       actor.role === "admin" ||
@@ -800,18 +1099,24 @@ async function persist(
 ): Promise<void> {
   // Reducers produce the authoritative ledger diff. These deletions share the
   // op_meta lock and transaction with witness/updated shared records and events.
-  const retainedEvents = new Set(after.events.map(e => e.id));
+  const retainedEvents = new Set(after.events.map((e) => e.id));
   for (const event of before.events)
     if (!retainedEvents.has(event.id))
-      await tx.execute(sql`DELETE FROM op_events WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${event.id}`);
-  const retainedMovements = new Set(after.movements.map(m => m.id));
+      await tx.execute(
+        sql`DELETE FROM op_events WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${event.id}`,
+      );
+  const retainedMovements = new Set(after.movements.map((m) => m.id));
   for (const movement of before.movements)
     if (!retainedMovements.has(movement.id))
-      await tx.execute(sql`DELETE FROM op_movements WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${movement.id}`);
-  const retainedRecords = new Set(after.records.map(r => r.id));
+      await tx.execute(
+        sql`DELETE FROM op_movements WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${movement.id}`,
+      );
+  const retainedRecords = new Set(after.records.map((r) => r.id));
   for (const record of before.records)
     if (!retainedRecords.has(record.id))
-      await tx.execute(sql`DELETE FROM op_documents WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${record.id}`);
+      await tx.execute(
+        sql`DELETE FROM op_documents WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${record.id}`,
+      );
   const versions = new Map(before.records.map((r) => [r.id, r.version]));
   for (const r of after.records) {
     if (versions.get(r.id) === r.version) continue;
@@ -857,14 +1162,54 @@ export async function runOperationsCommand(
       let productionReceiverId: number | undefined;
       let approvalManagerId: number | undefined;
       let productCatalog: OpRecord[] | undefined;
+      let customerCatalog: OpRecord[] | undefined;
+      let commercialImportSource:
+        | { fileKey: string; fingerprint: string }
+        | undefined;
       let orderMediaFiles: ReadonlyMap<string, OrderMediaFile> | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
-      if (!before.events.some((e) => e.key === command.key) &&
-          !isRetiredProductionOrderCommand(before, command.key)) {
+      if (
+        !before.events.some((e) => e.key === command.key) &&
+        !isRetiredProductionOrderCommand(before, command.key)
+      ) {
+        if (
+          ["stock.receive", "customer.importBatch"].includes(command.action) &&
+          !canUseCommercialImport(
+            actor,
+            command.action === "stock.receive" ? "stock" : "customers",
+          )
+        )
+          throw new OperationsError(
+            "FORBIDDEN",
+            "استيراد وإدخال المخزون أو العملاء للحساب النشط المخوّل فقط",
+          );
         validateTargets(command, before, staff, actor);
-        orderMediaFiles = await validatePrivateFiles(tx, command, before, actor);
+        orderMediaFiles = await validatePrivateFiles(
+          tx,
+          command,
+          before,
+          actor,
+        );
+        if (
+          ["stock.receive", "customer.importBatch"].includes(command.action) &&
+          command.data.source &&
+          typeof command.data.source === "object"
+        ) {
+          const source = await readAuthorizedCommercialImportFile(
+            command.data.source.fileKey,
+            actor,
+            tx,
+            before,
+          );
+          commercialImportSource = {
+            fileKey: source.key,
+            fingerprint: source.fingerprint,
+          };
+        }
         if (
           [
+            "sales.save",
+            "stock.receive",
             "order.save",
             "order.submit",
             "order.receive",
@@ -875,26 +1220,58 @@ export async function runOperationsCommand(
           canReadOperationProductCatalog(actor)
         )
           productCatalog = await loadProductCatalog(tx, before);
+        if (
+          canReadOperationCustomerCatalog(actor) &&
+          [
+            "sales.save",
+            "invoice.save",
+            "collection.save",
+            "customer.save",
+            "customer.importBatch",
+            "record.correct",
+          ].includes(command.action)
+        )
+          customerCatalog = await loadCustomerCatalog(tx, before);
         const existing = before.records.find((r) => r.id === command.id);
-        const approvalSubmission = ["order.save", "order.submit", "order.send", "sales.toProduction"].includes(command.action) &&
-          (command.action === "sales.toProduction" || !existing || productionOrderRequiresApproval(existing));
+        const approvalSubmission =
+          [
+            "order.save",
+            "order.submit",
+            "order.send",
+            "sales.toProduction",
+          ].includes(command.action) &&
+          (command.action === "sales.toProduction" ||
+            !existing ||
+            productionOrderRequiresApproval(existing));
         if (approvalSubmission) {
           const candidates = staff.filter(isSalesApprovalManager);
           const explicit = command.data.approvalManagerId;
-          const assigned = candidates.find(person => person.id === existing?.data.approvalManagerId);
-          const target = explicit !== undefined
-            ? candidates.find(person => person.id === explicit)
-            : assigned ?? (candidates.length === 1 ? candidates[0] : undefined);
-          if (!target) throw new OperationsError("BAD_REQUEST", candidates.length > 1
-            ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
-            : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا");
+          const assigned = candidates.find(
+            (person) => person.id === existing?.data.approvalManagerId,
+          );
+          const target =
+            explicit !== undefined
+              ? candidates.find((person) => person.id === explicit)
+              : (assigned ??
+                (candidates.length === 1 ? candidates[0] : undefined));
+          if (!target)
+            throw new OperationsError(
+              "BAD_REQUEST",
+              candidates.length > 1
+                ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
+                : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا",
+            );
           approvalManagerId = target.id;
         }
         if (
-          approvalSubmission || ["order.submit", "order.send", "order.approve"].includes(command.action)
+          approvalSubmission ||
+          ["order.submit", "order.send", "order.approve"].includes(
+            command.action,
+          )
         ) {
           const isDirector = (a: OpActor) =>
-            a.isActive === 1 && permissionsFor(a).includes("orders") &&
+            a.isActive === 1 &&
+            permissionsFor(a).includes("orders") &&
             (a.role === "admin" ||
               (operationDepartment(a) === "production" &&
                 ["manager", "supervisor"].includes(a.role)));
@@ -903,8 +1280,9 @@ export async function runOperationsCommand(
             command.data.assigneeId ??
             command.data.receiverId ??
             (existing?.kind === "production_order"
-              ? (productionOrderRequiresApproval(existing)
-                ? existing.data.productionAssigneeId ?? undefined : existing.assigneeId ?? undefined)
+              ? productionOrderRequiresApproval(existing)
+                ? (existing.data.productionAssigneeId ?? undefined)
+                : (existing.assigneeId ?? undefined)
               : undefined);
           const target =
             requested !== undefined
@@ -931,6 +1309,8 @@ export async function runOperationsCommand(
         productCatalog,
         staff,
         orderMediaFiles,
+        customerCatalog,
+        commercialImportSource,
       });
       if (!result.idempotent) await persist(tx, before, result.state);
       if (
@@ -939,6 +1319,11 @@ export async function runOperationsCommand(
         canReadOperationProductCatalog(actor)
       )
         productCatalog = await loadProductCatalog(tx, result.state);
+      if (
+        canReadOperationCustomerCatalog(actor) &&
+        customerCatalog === undefined
+      )
+        customerCatalog = await loadCustomerCatalog(tx, result.state);
       // Re-overlay new v2 changes without a second legacy read, and never read legacy on a retry.
       const safe = snapshot(
         result.state,
@@ -965,6 +1350,14 @@ export async function runOperationsCommand(
                     0,
               ),
             ],
+        customerCatalog === undefined
+          ? undefined
+          : commercialCustomerCatalog(
+              result.state.records,
+              customerCatalog.filter((row) =>
+                row.id.startsWith("legacy-customer-"),
+              ),
+            ),
       );
       // Never return an unfiltered authoritative state across the RPC boundary.
       return {

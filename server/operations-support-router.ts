@@ -9,6 +9,8 @@ import { getOperationsSnapshot } from "./operations-repository";
 import { visibleState } from "../shared/operations-engine";
 import { buildOperationsReport } from "../shared/operations-reports";
 import type { OpActor } from "../shared/operations-model";
+import { canUseCommercialImport, readAuthorizedCommercialImportFile, validateCommercialImportUpload, COMMERCIAL_XLSX_MIME } from "./operations-commercial-file-source";
+import { previewCommercialImport, CommercialImportError } from "./operations-commercial-import";
 
 let filesReady: Promise<void> | null = null;
 async function filesDb() {
@@ -19,13 +21,45 @@ async function filesDb() {
 const recent = new Map<number, number[]>();
 function permitUpload(actor: OpActor) { if (!actor.isActive) throw new TRPCError({ code: "FORBIDDEN", message: "الحساب غير مفعّل" }); const now = Date.now(); const times = (recent.get(actor.id) || []).filter(t => t > now - 60000); if (times.length >= 12) throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: "انتظر دقيقة قبل رفع مزيد من الملفات" }); times.push(now); recent.set(actor.id, times); }
 export const operationsFilesRouter = router({
-  upload: protectedProcedure.input(z.object({ name: z.string().min(1).max(255), mime: z.enum(["image/png", "image/jpeg", "image/webp", "application/pdf"]), base64: z.string().min(1).max(14000000) })).mutation(async ({ input, ctx }) => {
+  commercialImportPreview: protectedProcedure.input(z.object({
+    key: z.string().startsWith("private/operations/").max(255),
+    mode: z.enum(["stock", "customers"]),
+    sheetName: z.string().trim().min(1).max(100).optional(),
+    headerRow: z.number().int().min(1).max(30).optional(),
+    mapping: z.record(z.string(), z.number().int().min(0).max(31)).optional(),
+  }).strict()).mutation(async ({ input, ctx }) => {
+    const actor = ctx.user as OpActor;
+    if (!canUseCommercialImport(actor, input.mode))
+      throw new TRPCError({ code: "FORBIDDEN", message: "استيراد العملاء متاح لخدمة العملاء والمستودعات، واستيراد المخزون للمستودعات فقط." });
+    const db = await filesDb();
+    const state = await getOperationsSnapshot(actor);
+    ctx.res.setHeader("Cache-Control", "no-store");
+    try {
+      return await previewCommercialImport(actor, input, {
+        loadPrivateFile: (key, owner) => readAuthorizedCommercialImportFile(key, owner, db, state),
+      });
+    } catch (error) {
+      if (error instanceof CommercialImportError)
+        throw new TRPCError({ code: error.code, message: error.message });
+      throw error;
+    }
+  }),
+  upload: protectedProcedure.input(z.object({ name: z.string().min(1).max(255), mime: z.enum(["image/png", "image/jpeg", "image/webp", "application/pdf", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]), base64: z.string().min(1).max(14000000) })).mutation(async ({ input, ctx }) => {
     permitUpload(ctx.user as OpActor);
+    const spreadsheet = validateCommercialImportUpload(input);
+    if (input.mime === COMMERCIAL_XLSX_MIME) {
+      if (!spreadsheet || !canUseCommercialImport(ctx.user as OpActor, "customers"))
+        throw new TRPCError({ code: "FORBIDDEN", message: "رفع ملفات الاستيراد متاح لخدمة العملاء والمستودعات فقط." });
+      const db = await filesDb();
+      const stored = await storagePut(`private/operations/${ctx.user.id}/${randomUUID()}.xlsx`, spreadsheet.bytes, spreadsheet.mime);
+      await db.execute(sql`INSERT INTO op_files (file_key, owner_id, name, mime, byte_count) VALUES (${stored.key}, ${ctx.user.id}, ${input.name}, ${spreadsheet.mime}, ${spreadsheet.bytes.length})`);
+      return { key: stored.key, name: input.name, mime: spreadsheet.mime, size: spreadsheet.bytes.length };
+    }
     if (!/^[A-Za-z0-9+/]+={0,2}$/.test(input.base64)) throw new Error("صيغة الملف غير صحيحة");
     const bytes = Buffer.from(input.base64, "base64"); if (bytes.length > 10 * 1024 * 1024) throw new Error("حجم الملف لا يتجاوز 10 ميجابايت");
     const valid = input.mime === "application/pdf" ? bytes.subarray(0, 5).toString() === "%PDF-" : input.mime === "image/png" ? bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) : input.mime === "image/jpeg" ? bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 : bytes.subarray(0,4).toString() === "RIFF" && bytes.subarray(8,12).toString() === "WEBP";
     if (!valid) throw new Error("محتوى الملف لا يطابق نوعه؛ ارفع صورة أو PDF صالحًا");
-    const db = await filesDb(); const extension = { "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" }[input.mime];
+    const db = await filesDb(); const extension = ({ "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" } as Record<string,string>)[input.mime];
     const stored = await storagePut(`private/operations/${ctx.user.id}/${randomUUID()}.${extension}`, bytes, input.mime);
     await db.execute(sql`INSERT INTO op_files (file_key, owner_id, name, mime, byte_count) VALUES (${stored.key}, ${ctx.user.id}, ${input.name}, ${input.mime}, ${bytes.length})`);
     return { key: stored.key, name: input.name, mime: input.mime, size: bytes.length };

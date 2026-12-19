@@ -58,6 +58,11 @@ export const MODULE_DETAILS: Record<
     icon: "payments",
     description: "طلبات واعتماد وفواتير وصرف وتحصيل",
   },
+  warehouse: {
+    label: "المستودعات",
+    icon: "warehouse",
+    description: "الأرصدة واستيراد المنتجات وطلبات العملاء والصرف الفعلي",
+  },
   returns: {
     label: "المرتجعات",
     icon: "assignment-return",

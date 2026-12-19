@@ -1,4 +1,9 @@
 import {
+  applyCommercialCommand,
+  isCommercialV2,
+  commercialLifecycleDependents,
+} from "./operations-commercial-domain";
+import {
   MAX_MATERIAL_REQUEST_LINES,
   MATERIAL_UNITS,
   materialsDeadline,
@@ -19,6 +24,7 @@ import {
 import {
   productionOrderIdentity,
   storedProductionOrderPairs,
+  productionOrderStorageIsFinished,
 } from "./operations-order-tracking";
 import { validateOrderReceiptAt } from "./operations-order-input";
 import {
@@ -122,6 +128,12 @@ const aliases: Record<string, string> = {
   الفحص: "inspection",
   التغليف: "packing",
   التخطيط: "planning",
+  "خدمة العملاء": "customer_service",
+  "خدمات العملاء": "customer_service",
+  customerService: "customer_service",
+  customers_service: "customer_service",
+  customer_services: "customer_service",
+  service: "customer_service",
 };
 export function operationDepartment(actor: OpActor): string {
   const d = String(actor.department ?? "").trim();
@@ -174,7 +186,13 @@ export function permissionsFor(actor: OpActor): OpModule[] {
   if (admin(actor)) return [...OP_MODULES];
   const configured = permissionTools(actor);
   if (configured.operations_configured === true)
-    return OP_MODULES.filter((p) => configured[p] === true);
+    return OP_MODULES.filter((p) =>
+      p === "warehouse"
+        ? warehouse(actor) &&
+          configured.sales === true &&
+          configured.warehouse !== false
+        : configured[p] === true,
+    );
   const d = operationDepartment(actor),
     result = new Set<OpModule>();
   if (d === "production") {
@@ -183,6 +201,9 @@ export function permissionsFor(actor: OpActor): OpModule[] {
   }
   if (productionManager(actor)) result.add("stages");
   if (stageWorker(actor) || warehouse(actor)) result.add("stages");
+  if (d === "customer_service") {
+    result.add("sales");
+  }
   if (d === "sales") {
     result.add("orders");
     result.add("sales");
@@ -216,6 +237,8 @@ export function permissionsFor(actor: OpActor): OpModule[] {
     result.add("reports");
     result.add("kpis");
   }
+  if (warehouse(actor) && result.has("sales")) result.add("warehouse");
+  else result.delete("warehouse");
   return OP_MODULES.filter((p) => result.has(p));
 }
 const modules: Record<RecordKind, OpModule> = {
@@ -227,6 +250,9 @@ const modules: Record<RecordKind, OpModule> = {
   stage: "stages",
   label: "stages",
   sales_order: "sales",
+  sales_dispatch: "sales",
+  customer: "sales",
+  stock_entry: "sales",
   invoice: "sales",
   collection: "sales",
   return: "returns",
@@ -254,14 +280,49 @@ function canSee(r: OpRecord, a: OpActor): boolean {
       canSee(r.data.originalSnapshot, a)
     );
   if (r.kind === "product")
-    return permissionsFor(a).some((p) => p === "orders" || p === "production");
+    return permissionsFor(a).some(
+      (p) => p === "orders" || p === "production" || p === "sales",
+    );
   if (!permissionsFor(a).includes(modules[r.kind])) return false;
   if (r.kind === "production_order" && productionOrderRequiresApproval(r)) {
-    if (r.ownerId === a.id ||
-      (r.data.approvalManagerId === a.id && isSalesApprovalManager(a))) return true;
-    if (!productionOrderApprovalIsCurrent(r) || r.status === "filed" ||
-      ["pending_approval", "approval_returned"].includes(r.status)) return false;
+    if (
+      r.ownerId === a.id ||
+      (r.data.approvalManagerId === a.id && isSalesApprovalManager(a))
+    )
+      return true;
+    if (
+      !productionOrderApprovalIsCurrent(r) ||
+      r.status === "filed" ||
+      ["pending_approval", "approval_returned"].includes(r.status)
+    )
+      return false;
   }
+  if (r.kind === "customer")
+    return (
+      permissionsFor(a).includes("sales") &&
+      (r.status === "active" ||
+        warehouse(a) ||
+        operationDepartment(a) === "customer_service")
+    );
+  if (
+    r.kind === "sales_order" &&
+    isCommercialV2(r) &&
+    warehouse(a) &&
+    !salesManager(a) &&
+    r.ownerId !== a.id
+  )
+    return (
+      !!r.data.warehouseForwardedAt &&
+      ["approved", "partial", "delivered"].includes(r.status)
+    );
+  if (r.kind === "sales_dispatch")
+    return (
+      salesManager(a) ||
+      warehouse(a) ||
+      r.ownerId === a.id ||
+      r.data.salespersonId === a.id
+    );
+  if (r.kind === "stock_entry") return warehouse(a);
   if (r.kind === "machine" || r.kind === "shift") return true;
   if (r.ownerId === a.id || r.assigneeId === a.id) return true;
   if (r.kind === "stage" || r.kind === "label") return productionManager(a);
@@ -454,9 +515,14 @@ export function resolveExecutionImageForFinish(
 ): { image: unknown; shared?: SharedExecutionImage } {
   // Keep ancestors available to the eligibility/reference checks even when their
   // contents are not visible to the actor. Only visible, unblocked batches may source media.
-  const visible = records.filter((row) => row.kind !== "batch" ||
-    (canSee(row, actor) && operationalBlockers([...records], row).length === 0));
-  const keyOf = (value: unknown) => typeof value === "string" ? value : (value as OpData | null)?.key;
+  const visible = records.filter(
+    (row) =>
+      row.kind !== "batch" ||
+      (canSee(row, actor) &&
+        operationalBlockers([...records], row).length === 0),
+  );
+  const keyOf = (value: unknown) =>
+    typeof value === "string" ? value : (value as OpData | null)?.key;
   let image = suppliedImage !== undefined ? suppliedImage : batch.data.image;
   let shared: SharedExecutionImage | undefined;
   if (image === undefined) {
@@ -465,20 +531,37 @@ export function resolveExecutionImageForFinish(
   }
   // An explicit empty/invalid value never falls through to a valid sibling image.
   validateOperationsProductImage(image);
-  check(!isOrderOrProductReferenceImage(records, batch, image),
-    "صورة أمر الإنتاج الأصلية أو دليل المنتج ليست صورة تنفيذ فعلية");
+  check(
+    !isOrderOrProductReferenceImage(records, batch, image),
+    "صورة أمر الإنتاج الأصلية أو دليل المنتج ليست صورة تنفيذ فعلية",
+  );
   const key = keyOf(image);
-  if (typeof key === "string" && key.startsWith("private/operations/") &&
-      key !== keyOf(batch.data.image)) {
-    const referenced = records.some((row) => row.kind === "batch" && row.id !== batch.id &&
-      keyOf(row.data.image) === key);
+  if (
+    typeof key === "string" &&
+    key.startsWith("private/operations/") &&
+    key !== keyOf(batch.data.image)
+  ) {
+    const referenced = records.some(
+      (row) =>
+        row.kind === "batch" &&
+        row.id !== batch.id &&
+        keyOf(row.data.image) === key,
+    );
     if (referenced) {
       // Re-check the selected key, not just the default earliest sibling. Ignore client provenance.
-      shared = sharedExecutionImageForRecord(visible.filter((row) =>
-        row.kind !== "batch" || row.id === batch.id || keyOf(row.data.image) === key),
-        { ...batch, data: { ...batch.data, image: undefined } });
-      check(shared?.file.key === key,
-        "صورة التنفيذ المشتركة يجب أن تكون من دفعة منتهية مخوّلة لنفس أمر الإنتاج");
+      shared = sharedExecutionImageForRecord(
+        visible.filter(
+          (row) =>
+            row.kind !== "batch" ||
+            row.id === batch.id ||
+            keyOf(row.data.image) === key,
+        ),
+        { ...batch, data: { ...batch.data, image: undefined } },
+      );
+      check(
+        shared?.file.key === key,
+        "صورة التنفيذ المشتركة يجب أن تكون من دفعة منتهية مخوّلة لنفس أمر الإنتاج",
+      );
     }
   }
   return { image, ...(shared ? { shared } : {}) };
@@ -777,6 +860,12 @@ const actionKinds: Record<string, RecordKind> = {
   "label.create": "stage",
   "label.print": "label",
   "stock.transfer": "stage",
+  "customer.save": "customer",
+  "customer.importBatch": "customer",
+  "stock.receive": "stock_entry",
+  "invoice.save": "invoice",
+  "sales.sendWarehouse": "sales_order",
+  "sales.file": "sales_order",
   "sales.save": "sales_order",
   "sales.send": "sales_order",
   "sales.approve": "sales_order",
@@ -810,18 +899,33 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     return;
   }
   if (action === "order.approve" || action === "order.reject") {
-    check(!!r && productionOrderRequiresApproval(r) &&
-      r.status === "pending_approval" && r.assigneeId === a.id &&
-      r.data.approvalManagerId === a.id && isSalesApprovalManager(a),
+    check(
+      !!r &&
+        productionOrderRequiresApproval(r) &&
+        r.status === "pending_approval" &&
+        r.assigneeId === a.id &&
+        r.data.approvalManagerId === a.id &&
+        isSalesApprovalManager(a),
       "اعتماد أو رفض أمر الإنتاج لمدير التسويق والمبيعات النشط المعيّن والمخوّل فقط",
-      "FORBIDDEN");
+      "FORBIDDEN",
+    );
     return;
   }
-  if (r && productionOrderRequiresApproval(r) &&
-    ["order.save", "order.submit", "order.send"].includes(action)) {
-    check(admin(a) || r.ownerId === a.id,
-      "تعديل وإعادة إرسال أمر الاعتماد للمنشئ أو الأدمن فقط", "FORBIDDEN");
-    check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+  if (
+    r &&
+    productionOrderRequiresApproval(r) &&
+    ["order.save", "order.submit", "order.send"].includes(action)
+  ) {
+    check(
+      admin(a) || r.ownerId === a.id,
+      "تعديل وإعادة إرسال أمر الاعتماد للمنشئ أو الأدمن فقط",
+      "FORBIDDEN",
+    );
+    check(
+      permissionsFor(a).includes("orders"),
+      "الوحدة غير مخوّلة لهذا الحساب",
+      "FORBIDDEN",
+    );
     return;
   }
   if (action === "order.receive" || action === "order.return") {
@@ -907,6 +1011,48 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
       );
     return;
   }
+  if (
+    [
+      "customer.save",
+      "customer.importBatch",
+      "stock.receive",
+      "invoice.save",
+      "sales.sendWarehouse",
+      "sales.file",
+    ].includes(action) ||
+    (r &&
+      isCommercialV2(r) &&
+      [
+        "sales.save",
+        "sales.send",
+        "sales.toProduction",
+        "sales.approve",
+        "sales.reject",
+        "sales.deliver",
+      ].includes(action))
+  ) {
+    check(
+      permissionsFor(a).includes("sales") && !boardReader(a),
+      "الوحدة غير مخولة لهذا الحساب",
+      "FORBIDDEN",
+    );
+    const own = !r || r.ownerId === a.id;
+    const allowed = ["customer.save", "customer.importBatch"].includes(action)
+      ? admin(a) ||
+        warehouse(a) ||
+        operationDepartment(a) === "customer_service"
+      : ["stock.receive", "sales.deliver"].includes(action)
+        ? admin(a) || warehouse(a)
+        : ["sales.approve", "sales.reject"].includes(action)
+          ? salesManager(a)
+          : (admin(a) || operationDepartment(a) === "sales") && own;
+    check(
+      allowed,
+      "لا تملك صلاحية الإجراء التجاري أو لست صاحب السجل",
+      "FORBIDDEN",
+    );
+    return;
+  }
   if (admin(a)) return;
   check(action !== "record.correct", "التصحيح للأدمن فقط", "FORBIDDEN");
   check(
@@ -982,6 +1128,8 @@ export function applyCommand(
     orderMediaFiles?: ReadonlyMap<string, OrderMediaFile>;
     /** Resolved from the authoritative directory inside the repository transaction. */
     approvalManagerId?: number;
+    customerCatalog?: OpRecord[];
+    commercialImportSource?: { fileKey: string; fingerprint: string };
   } = {},
 ): ProductionCommandResult {
   check(command && typeof command === "object", "الأمر غير صالح");
@@ -1004,15 +1152,20 @@ export function applyCommand(
     "بيانات الأمر غير صالحة",
   );
   const previous = input.events.find((e) => e.key === command.key);
-  const cascadeRetry = previous?.action === "order.deleteCascade" &&
-    (command.action === "order.deleteCascade" || command.action === "record.delete");
+  const cascadeRetry =
+    previous?.action === "order.deleteCascade" &&
+    (command.action === "order.deleteCascade" ||
+      command.action === "record.delete");
   check(
     !isRetiredProductionOrderCommand(input, command.key) || cascadeRetry,
     "مفتاح الإجراء متقاعد بعد حذف أمر الإنتاج؛ لا يمكن إعادة تنفيذ العملية المحذوفة",
     "CONFLICT",
   );
   if (previous) {
-    if (isRecordLifecycleAction(command.action) || command.action === "order.deleteCascade")
+    if (
+      isRecordLifecycleAction(command.action) ||
+      command.action === "order.deleteCascade"
+    )
       authorize(command.action, undefined, actor);
     if (command.action === "record.correct")
       check(
@@ -1103,6 +1256,10 @@ export function applyCommand(
         "shift.save",
         "batch.start",
         "sales.save",
+        "customer.save",
+        "customer.importBatch",
+        "stock.receive",
+        "invoice.save",
         "collection.save",
         "return.save",
         "goal.save",
@@ -1110,32 +1267,85 @@ export function applyCommand(
       "معرّف السجل مطلوب",
     );
   authorize(command.action, record, actor);
+  if (["sales.sendWarehouse", "sales.file"].includes(command.action))
+    check(
+      isCommercialV2(record),
+      "هذا الإجراء خاص بالمسار التجاري الجديد؛ الطلب القديم يحتفظ بمساره التاريخي",
+      "CONFLICT",
+    );
   if (record?.kind === "batch" && command.action.startsWith("batch.")) {
     for (const field of ["plannedPairs", "productionAllocationVersion"])
-      check(d[field] === undefined || d[field] === record.data[field],
-        "حصة الماكينة المعتمدة ثابتة ولا تتغير بعد بدء الإنتاج");
+      check(
+        d[field] === undefined || d[field] === record.data[field],
+        "حصة الماكينة المعتمدة ثابتة ولا تتغير بعد بدء الإنتاج",
+      );
   }
-  if (command.action === "order.deleteCascade" ||
-      (command.action === "record.delete" && record?.kind === "production_order")) {
-    check(record?.kind === "production_order", "أمر الإنتاج غير موجود", "NOT_FOUND");
-    check(Object.keys(d).every(key => ["reason", "signature", "confirmCascade", "expectedRevision", "financialAdjustments"].includes(key)),
-      "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط");
-    check(d.confirmCascade === true,
-      "حذف أمر الإنتاج وتوابعه يتطلب تأكيدًا صريحًا؛ استخدم order.deleteCascade مع confirmCascade:true");
-    check(Number.isSafeInteger(d.expectedRevision) && d.expectedRevision >= 0,
-      "إصدار مراجعة النطاق expectedRevision مطلوب");
-    check(d.expectedRevision === input.revision,
-      "تغيرت بيانات العمليات بعد المراجعة؛ حدّث الصفحة وراجع نطاق الحذف مجددًا", "CONFLICT");
-    check(!isProductionOrderCascadeDeleted(record), "أمر الإنتاج محذوف بالفعل", "CONFLICT");
+  if (
+    command.action === "order.deleteCascade" ||
+    (command.action === "record.delete" && record?.kind === "production_order")
+  ) {
+    check(
+      record?.kind === "production_order",
+      "أمر الإنتاج غير موجود",
+      "NOT_FOUND",
+    );
+    check(
+      Object.keys(d).every((key) =>
+        [
+          "reason",
+          "signature",
+          "confirmCascade",
+          "expectedRevision",
+          "financialAdjustments",
+        ].includes(key),
+      ),
+      "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط",
+    );
+    check(
+      d.confirmCascade === true,
+      "حذف أمر الإنتاج وتوابعه يتطلب تأكيدًا صريحًا؛ استخدم order.deleteCascade مع confirmCascade:true",
+    );
+    check(
+      Number.isSafeInteger(d.expectedRevision) && d.expectedRevision >= 0,
+      "إصدار مراجعة النطاق expectedRevision مطلوب",
+    );
+    check(
+      d.expectedRevision === input.revision,
+      "تغيرت بيانات العمليات بعد المراجعة؛ حدّث الصفحة وراجع نطاق الحذف مجددًا",
+      "CONFLICT",
+    );
+    check(
+      !isProductionOrderCascadeDeleted(record),
+      "أمر الإنتاج محذوف بالفعل",
+      "CONFLICT",
+    );
     const reason = text(d.reason, "سبب حذف أمر الإنتاج", 4000);
-    check(!/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(reason), "سبب الحذف يحتوي محتوى غير آمن");
+    check(
+      !/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(reason),
+      "سبب الحذف يحتوي محتوى غير آمن",
+    );
     const signature = validateOperationsSignature(d.signature);
     try {
-      const plan = productionOrderDeletionPlan(input, record.id, { financialAdjustments: d.financialAdjustments });
-      return executeProductionOrderDeletion(input, plan, command, actor, at, reason, signature);
+      const plan = productionOrderDeletionPlan(input, record.id, {
+        financialAdjustments: d.financialAdjustments,
+      });
+      return executeProductionOrderDeletion(
+        input,
+        plan,
+        command,
+        actor,
+        at,
+        reason,
+        signature,
+      );
     } catch (error) {
       if (error instanceof OperationsError) throw error;
-      return fail(error instanceof Error ? error.message : "تعذر مراجعة روابط أمر الإنتاج", "CONFLICT");
+      return fail(
+        error instanceof Error
+          ? error.message
+          : "تعذر مراجعة روابط أمر الإنتاج",
+        "CONFLICT",
+      );
     }
   }
   const guardedOperation =
@@ -1175,10 +1385,13 @@ export function applyCommand(
   ): OpRecord => {
     const id = `op-${state.revision + 1}-${++seq}`;
     // Cascades physically remove children; counting records would reuse surviving references.
-    const n = state.records.filter((x) => x.kind === k).reduce((max, row) => {
-      const suffix = Number(row.reference.match(/-(\d+)$/)?.[1] ?? 0);
-      return Math.max(max, suffix);
-    }, 0) + 1;
+    const n =
+      state.records
+        .filter((x) => x.kind === k)
+        .reduce((max, row) => {
+          const suffix = Number(row.reference.match(/-(\d+)$/)?.[1] ?? 0);
+          return Math.max(max, suffix);
+        }, 0) + 1;
     const v: OpRecord = {
       id,
       kind: k,
@@ -1385,7 +1598,9 @@ export function applyCommand(
       (x) => x.orderId === orderId || x.recordId === orderId,
     );
   const orderNeedsResolution = (r: OpRecord) =>
-    r.status === "returned" || r.status === "approval_returned" || r.data.returnPending === true;
+    r.status === "returned" ||
+    r.status === "approval_returned" ||
+    r.data.returnPending === true;
   const resolveOrderReturn = (data: OpData, notes: string) => {
     Object.assign(data, {
       resolutionNotes: notes,
@@ -1405,25 +1620,51 @@ export function applyCommand(
     );
   };
   const invalidateOrderApproval = (data: OpData) => {
-    for (const field of ["approvedAt", "approvedBy", "approvedByName", "approvalSignature",
-      "approvalNotes", "approvedCycle", "approvedVersion"]) delete data[field];
+    for (const field of [
+      "approvedAt",
+      "approvedBy",
+      "approvedByName",
+      "approvalSignature",
+      "approvalNotes",
+      "approvedCycle",
+      "approvedVersion",
+    ])
+      delete data[field];
   };
   const submitOrderApproval = (order: OpRecord) => {
     const candidates = (options.staff ?? []).filter(isSalesApprovalManager);
-    const requested = d.approvalManagerId ?? options.approvalManagerId ?? order.data.approvalManagerId;
-    const target = requested !== undefined
-      ? candidates.find(person => person.id === requested)
-      : candidates.length === 1 ? candidates[0] : undefined;
-    check(target, candidates.length > 1 && requested === undefined
-      ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
-      : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا");
-    const requestedProduction = d.productionAssigneeId ?? d.assigneeId ?? d.receiverId ??
-      options.productionReceiverId ?? order.data.productionAssigneeId ?? null;
+    const requested =
+      d.approvalManagerId ??
+      options.approvalManagerId ??
+      order.data.approvalManagerId;
+    const target =
+      requested !== undefined
+        ? candidates.find((person) => person.id === requested)
+        : candidates.length === 1
+          ? candidates[0]
+          : undefined;
+    check(
+      target,
+      candidates.length > 1 && requested === undefined
+        ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
+        : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا",
+    );
+    const requestedProduction =
+      d.productionAssigneeId ??
+      d.assigneeId ??
+      d.receiverId ??
+      options.productionReceiverId ??
+      order.data.productionAssigneeId ??
+      null;
     if (requestedProduction !== null) {
       positiveId(requestedProduction);
-      const receiver = options.staff?.find(person => person.id === requestedProduction &&
-        person.isActive === 1 && permissionsFor(person).includes("orders") &&
-        (admin(person) || productionManager(person)));
+      const receiver = options.staff?.find(
+        (person) =>
+          person.id === requestedProduction &&
+          person.isActive === 1 &&
+          permissionsFor(person).includes("orders") &&
+          (admin(person) || productionManager(person)),
+      );
       check(receiver, "مدير الإنتاج المقصود غير مفعّل أو غير مخوّل");
     }
     invalidateOrderReceipt(order.data);
@@ -1444,18 +1685,43 @@ export function applyCommand(
     const actual = clone(order.data);
     product(actual);
     check(pairs(actual.pairs) > 0, "كمية الأمر مطلوبة");
-    check(["warehouse", "representative", "custom"].includes(actual.source), "مصدر الطلب غير صالح");
-    check(["product", "sample"].includes(actual.orderKind), "نوع أمر الإنتاج غير صالح");
+    check(
+      ["warehouse", "representative", "custom"].includes(actual.source),
+      "مصدر الطلب غير صالح",
+    );
+    check(
+      ["product", "sample"].includes(actual.orderKind),
+      "نوع أمر الإنتاج غير صالح",
+    );
     requestedReceiptAt(actual.dueAt);
     productionOrderCustomer(actual);
     validateOperationsSignature(actual.signature);
-    attachments(actual, true);
-    try { validateOrderComposition(actual.yarnComposition); }
-    catch (error) { fail(error instanceof Error ? error.message : "استكمل تركيبة الخيوط 100%"); }
+    const sourceSale = state.records.find(
+      (item) => item.id === actual.salesOrderId && item.kind === "sales_order",
+    );
+    attachments(
+      actual,
+      !(actual.commercialShortageVersion === 2 && isCommercialV2(sourceSale)),
+    );
+    try {
+      validateOrderComposition(actual.yarnComposition);
+    } catch (error) {
+      fail(
+        error instanceof Error ? error.message : "استكمل تركيبة الخيوط 100%",
+      );
+    }
     if (actual.colorNumber !== undefined)
-      check(typeof actual.colorNumber === "string" && actual.colorNumber.length <= 100, "رقم اللون غير صالح");
+      check(
+        typeof actual.colorNumber === "string" &&
+          actual.colorNumber.length <= 100,
+        "رقم اللون غير صالح",
+      );
     if (actual.instructions !== undefined)
-      check(typeof actual.instructions === "string" && actual.instructions.length <= 4000, "تعليمات التنفيذ غير صالحة");
+      check(
+        typeof actual.instructions === "string" &&
+          actual.instructions.length <= 4000,
+        "تعليمات التنفيذ غير صالحة",
+      );
   };
   const movement = (
     r: OpRecord,
@@ -1511,28 +1777,36 @@ export function applyCommand(
     });
     return state.movements.at(-1)!;
   };
-  const orderSnapshot = (order: OpRecord) => createOrderMediaSnapshot({
-    ...order,
-    data: {
-      ...order.data,
-      attachments: Array.isArray(order.data.attachments)
-        ? order.data.attachments.map((file: unknown) => {
-            const key = typeof file === "string" ? file : (file as OpData | null)?.key;
-            return options.orderMediaFiles?.get(key) ?? file;
-          })
-        : [],
-    },
-  });
+  const orderSnapshot = (order: OpRecord) =>
+    createOrderMediaSnapshot({
+      ...order,
+      data: {
+        ...order.data,
+        attachments: Array.isArray(order.data.attachments)
+          ? order.data.attachments.map((file: unknown) => {
+              const key =
+                typeof file === "string" ? file : (file as OpData | null)?.key;
+              return options.orderMediaFiles?.get(key) ?? file;
+            })
+          : [],
+      },
+    });
   const inheritedOrderMedia = (row: OpRecord) => {
     if (Object.hasOwn(row.data, "orderMediaSnapshot"))
       return orderMediaForRecord(state.records, row);
-    const batch = state.records.find((r) =>
-      r.kind === "batch" && r.id === row.data.batchId);
+    const batch = state.records.find(
+      (r) => r.kind === "batch" && r.id === row.data.batchId,
+    );
     if (batch && Object.hasOwn(batch.data, "orderMediaSnapshot"))
       return orderMediaForRecord(state.records, row);
-    const order = state.records.find((r) =>
-      r.kind === "production_order" && r.id === (row.data.orderId ?? batch?.data.orderId));
-    return order ? orderSnapshot(order) : orderMediaForRecord(state.records, row);
+    const order = state.records.find(
+      (r) =>
+        r.kind === "production_order" &&
+        r.id === (row.data.orderId ?? batch?.data.orderId),
+    );
+    return order
+      ? orderSnapshot(order)
+      : orderMediaForRecord(state.records, row);
   };
   const stage = (
     batch: OpRecord,
@@ -1556,11 +1830,15 @@ export function applyCommand(
         ...fields(batch.data, ["colorNumber"]),
         type: batch.data.type,
         image: batch.data.image,
-        orderMediaSnapshot: clone(inheritedOrderMedia(
-          sourceId
-            ? state.records.find((row) => row.id === sourceId && row.kind === "stage") ?? batch
-            : batch,
-        )),
+        orderMediaSnapshot: clone(
+          inheritedOrderMedia(
+            sourceId
+              ? (state.records.find(
+                  (row) => row.id === sourceId && row.kind === "stage",
+                ) ?? batch)
+              : batch,
+          ),
+        ),
         planId: batch.data.planId,
         firstPairs: first,
         secondPairs: second,
@@ -1753,6 +2031,33 @@ export function applyCommand(
     return invoice;
   };
   const invoiceMovements = (invoice: OpRecord): OpMovement[] => {
+    if (isCommercialV2(invoice)) {
+      const portions: OpMovement[] = [];
+      for (const line of invoice.data.lines ?? [])
+        for (const allocation of line.allocations ?? []) {
+          const source = state.movements.find(
+            (item) => item.id === allocation.movementId && item.type === "sale",
+          );
+          check(
+            source &&
+              Number.isSafeInteger(allocation.pairs) &&
+              allocation.pairs > 0 &&
+              Number.isSafeInteger(allocation.offsetPairs) &&
+              allocation.offsetPairs >= 0 &&
+              allocation.offsetPairs + allocation.pairs <= source.pairs,
+            "تخصيص الفاتورة لا يطابق جزءًا موثقًا من الصرف الفعلي",
+            "CONFLICT",
+          );
+          portions.push({ ...source, pairs: allocation.pairs });
+        }
+      check(
+        portions.reduce((sum, item) => sum + item.pairs, 0) ===
+          invoice.data.pairs,
+        "كمية الفاتورة لا تطابق تخصيصات الصرف الفعلي",
+        "CONFLICT",
+      );
+      return portions;
+    }
     const ids = invoice.data.lines.flatMap((l: OpData) =>
       (l.allocations ?? []).map((a: OpData) => a.movementId),
     );
@@ -1842,11 +2147,38 @@ export function applyCommand(
     }
   };
   const a = command.action;
-  if (isRecordLifecycleAction(a)) {
+  const commercial = applyCommercialCommand({
+    state,
+    command,
+    actor,
+    at,
+    record,
+    customerCatalog: options.customerCatalog,
+    productCatalog,
+    files: options.orderMediaFiles,
+    importSource: options.commercialImportSource,
+    create,
+    touch,
+    signed,
+    movement,
+    allocate,
+    stockBalance: (identity) => stockBalance(state, identity),
+    deadline: warehouseDeadline,
+    fail,
+  });
+  if (commercial.handled) {
+    record = commercial.record;
+  } else if (isRecordLifecycleAction(a)) {
     const reason = text(d.reason, "سبب الإجراء الإداري", 4000);
     const signature = signed();
     const policy = recordAdminPolicy(state, record!);
     const previousState = adminLifecycleState(record!);
+    if (a === "record.delete")
+      check(
+        commercialLifecycleDependents(state, record!).length === 0,
+        "العميل مرتبط بمعاملات محفوظة؛ اختر التعطيل بدل الحذف",
+        "CONFLICT",
+      );
     if (a === "record.delete")
       check(
         policy.canDelete,
@@ -1914,7 +2246,13 @@ export function applyCommand(
     const needsResolution = !!record && orderNeedsResolution(record);
     const requiresApproval = !record || productionOrderRequiresApproval(record);
     if (record) {
-      status(record, ["draft", "sent", "returned", "pending_approval", "approval_returned"]);
+      status(record, [
+        "draft",
+        "sent",
+        "returned",
+        "pending_approval",
+        "approval_returned",
+      ]);
       check(
         !orderHasEffects(record.id),
         "لا يمكن تعديل أمر له آثار إنتاج أو صرف",
@@ -2014,9 +2352,20 @@ export function applyCommand(
     if (data.durationHours !== undefined)
       number(data.durationHours, "مدة التنفيذ القديمة");
     validateOperationsSignature(data.signature);
-    attachments(data, true);
+    const shortageSale = state.records.find(
+      (item) =>
+        item.kind === "sales_order" && item.id === record?.data.salesOrderId,
+    );
+    attachments(
+      data,
+      !(
+        record?.data.commercialShortageVersion === 2 &&
+        isCommercialV2(shortageSale)
+      ),
+    );
     data.attachments = data.attachments.map((file: unknown) => {
-      const key = typeof file === "string" ? file : (file as OpData | null)?.key;
+      const key =
+        typeof file === "string" ? file : (file as OpData | null)?.key;
       return options.orderMediaFiles?.get(key) ?? file;
     });
     linkPlan(data);
@@ -2046,7 +2395,8 @@ export function applyCommand(
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
     if (requiresApproval) {
-      if (resolutionNotes !== undefined) resolveOrderReturn(record.data, resolutionNotes);
+      if (resolutionNotes !== undefined)
+        resolveOrderReturn(record.data, resolutionNotes);
       submitOrderApproval(record);
     } else if (a === "order.submit") {
       const receiverId = positiveId(
@@ -2062,7 +2412,13 @@ export function applyCommand(
     } else if (needsResolution) record.data.returnPending = true;
     record.data.orderMediaSnapshot = orderSnapshot(record);
   } else if (a === "order.send") {
-    status(record!, ["draft", "sent", "returned", "pending_approval", "approval_returned"]);
+    status(record!, [
+      "draft",
+      "sent",
+      "returned",
+      "pending_approval",
+      "approval_returned",
+    ]);
     check(
       !orderHasEffects(record!.id),
       "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف",
@@ -2073,13 +2429,16 @@ export function applyCommand(
       ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000)
       : undefined;
     const requiresApproval = productionOrderRequiresApproval(record!);
-    const receiverId = requiresApproval ? undefined : positiveId(
-      d.assigneeId ??
-        d.receiverId ??
-        options.productionReceiverId ??
-        record!.assigneeId,
-    );
-    if (receiverId !== undefined) authorizeOrderRecipientChange(record!, receiverId);
+    const receiverId = requiresApproval
+      ? undefined
+      : positiveId(
+          d.assigneeId ??
+            d.receiverId ??
+            options.productionReceiverId ??
+            record!.assigneeId,
+        );
+    if (receiverId !== undefined)
+      authorizeOrderRecipientChange(record!, receiverId);
     touch(record!);
     invalidateOrderReceipt(record!.data);
     if (resolutionNotes !== undefined)
@@ -2095,29 +2454,55 @@ export function applyCommand(
     record!.data.orderMediaSnapshot = orderSnapshot(record!);
   } else if (a === "order.approve" || a === "order.reject") {
     status(record!, ["pending_approval"]);
-    check(record!.data.approvalWorkflowVersion === 1 &&
-      Number.isSafeInteger(record!.data.approvalCycle) && record!.data.approvalCycle > 0,
-      "دورة اعتماد أمر الإنتاج غير صالحة", "CONFLICT");
-    check(!orderHasEffects(record!.id), "لا يمكن اتخاذ قرار اعتماد لأمر له آثار إنتاج أو صرف", "CONFLICT");
-    check(Object.keys(d).every(key => (a === "order.approve"
-      ? ["signature", "notes"] : ["signature", "reason", "notes"]).includes(key)),
-      "قرار الاعتماد يقبل التوقيع والملاحظات وسبب الرفض فقط");
+    check(
+      record!.data.approvalWorkflowVersion === 1 &&
+        Number.isSafeInteger(record!.data.approvalCycle) &&
+        record!.data.approvalCycle > 0,
+      "دورة اعتماد أمر الإنتاج غير صالحة",
+      "CONFLICT",
+    );
+    check(
+      !orderHasEffects(record!.id),
+      "لا يمكن اتخاذ قرار اعتماد لأمر له آثار إنتاج أو صرف",
+      "CONFLICT",
+    );
+    check(
+      Object.keys(d).every((key) =>
+        (a === "order.approve"
+          ? ["signature", "notes"]
+          : ["signature", "reason", "notes"]
+        ).includes(key),
+      ),
+      "قرار الاعتماد يقبل التوقيع والملاحظات وسبب الرفض فقط",
+    );
     signed();
     const notes = orderNotes(d.notes, "ملاحظات الاعتماد");
     if (a === "order.approve") {
       validateApprovalOrder(record!);
-      const receiverId = positiveId(options.productionReceiverId ?? record!.data.productionAssigneeId);
-      const receiver = options.staff?.find(person => person.id === receiverId && person.isActive === 1 &&
-        permissionsFor(person).includes("orders") && (admin(person) || productionManager(person)));
+      const receiverId = positiveId(
+        options.productionReceiverId ?? record!.data.productionAssigneeId,
+      );
+      const receiver = options.staff?.find(
+        (person) =>
+          person.id === receiverId &&
+          person.isActive === 1 &&
+          permissionsFor(person).includes("orders") &&
+          (admin(person) || productionManager(person)),
+      );
       check(receiver, "مستلم أمر الإنتاج ليس مدير إنتاج مفعّلًا ومخوّلًا");
       const approvedVersion = record!.version;
       touch(record!);
       Object.assign(record!.data, {
-        approvedAt: at, approvedBy: actor.id, approvedByName: actor.name,
-        approvalSignature: d.signature, approvalNotes: notes,
-        approvedCycle: record!.data.approvalCycle, approvedVersion,
+        approvedAt: at,
+        approvedBy: actor.id,
+        approvedByName: actor.name,
+        approvalSignature: d.signature,
+        approvalNotes: notes,
+        approvedCycle: record!.data.approvalCycle,
+        approvedVersion,
         productionAssigneeId: receiverId,
-        sentAt: at, sendCount: (record!.data.sendCount ?? 0) + 1,
+        sentAt: at,
+        sendCount: (record!.data.sendCount ?? 0) + 1,
       });
       invalidateOrderReceipt(record!.data);
       record!.status = "sent";
@@ -2129,9 +2514,12 @@ export function applyCommand(
       invalidateOrderApproval(record!.data);
       invalidateOrderReceipt(record!.data);
       Object.assign(record!.data, {
-        approvalReturnReason: reason, approvalReturnNotes: notes,
-        approvalReturnedAt: at, approvalReturnedBy: actor.id,
-        approvalReturnedByName: actor.name, approvalReturnSignature: d.signature,
+        approvalReturnReason: reason,
+        approvalReturnNotes: notes,
+        approvalReturnedAt: at,
+        approvalReturnedBy: actor.id,
+        approvalReturnedByName: actor.name,
+        approvalReturnSignature: d.signature,
         approvalReturnedCycle: record!.data.approvalCycle,
       });
       record!.status = "approval_returned";
@@ -2139,7 +2527,11 @@ export function applyCommand(
     }
   } else if (a === "order.receive") {
     status(record!, ["sent"]);
-    check(productionOrderApprovalIsCurrent(record!), "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية قبل استلام الإنتاج", "CONFLICT");
+    check(
+      productionOrderApprovalIsCurrent(record!),
+      "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية قبل استلام الإنتاج",
+      "CONFLICT",
+    );
     check(
       !orderNeedsResolution(record!),
       "يجب معالجة الأمر المعاد وإعادة إرساله قبل الاستلام",
@@ -2176,7 +2568,7 @@ export function applyCommand(
     if (
       !productionOrderRequiresApproval(record!) &&
       (!record!.data.productId ||
-      /^legacy-product-\d+$/.test(record!.data.productId))
+        /^legacy-product-\d+$/.test(record!.data.productId))
     ) {
       for (const field of PRODUCT_IDENTITY_FIELDS)
         if (d[field] !== undefined && record!.data[field] !== undefined)
@@ -2226,7 +2618,11 @@ export function applyCommand(
     });
   } else if (a === "order.return") {
     status(record!, ["sent"]);
-    check(productionOrderApprovalIsCurrent(record!), "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية", "CONFLICT");
+    check(
+      productionOrderApprovalIsCurrent(record!),
+      "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية",
+      "CONFLICT",
+    );
     check(
       !orderNeedsResolution(record!),
       "تمت إعادة الإرسال الحالي بالفعل",
@@ -2760,16 +3156,26 @@ export function applyCommand(
       "CONFLICT",
     );
     const remaining = productionOrderUnallocatedPairs(state.records, order);
-    check(remaining !== null,
-      "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي", "CONFLICT");
+    check(
+      remaining !== null,
+      "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي",
+      "CONFLICT",
+    );
     check(remaining > 0, "لا توجد كمية متبقية آمنة للتوزيع", "CONFLICT");
     const plannedPairs = pairs(d.plannedPairs ?? remaining, "حصة الماكينة");
-    check(plannedPairs > 0 && plannedPairs <= remaining,
-      "حصة الماكينة يجب أن تكون موجبة ولا تتجاوز المتبقي من أمر الإنتاج");
-    check(internalKey || plannedPairs === remaining,
-      "يجب توزيع كامل المتبقي؛ استخدم البدء الجماعي لتحديد حصص المكائن");
-    check(d.productionAllocationVersion === undefined || d.productionAllocationVersion === 1,
-      "إصدار حصص الإنتاج غير صالح");
+    check(
+      plannedPairs > 0 && plannedPairs <= remaining,
+      "حصة الماكينة يجب أن تكون موجبة ولا تتجاوز المتبقي من أمر الإنتاج",
+    );
+    check(
+      internalKey || plannedPairs === remaining,
+      "يجب توزيع كامل المتبقي؛ استخدم البدء الجماعي لتحديد حصص المكائن",
+    );
+    check(
+      d.productionAllocationVersion === undefined ||
+        d.productionAllocationVersion === 1,
+      "إصدار حصص الإنتاج غير صالح",
+    );
     if (d.yarnRequestId) {
       const yarn = get(d.yarnRequestId, "yarn_request");
       check(
@@ -2853,19 +3259,27 @@ export function applyCommand(
     const entryV3 =
       d.productionEntryVersion === 3 ||
       record!.data.productionEntryVersion === 3;
-    let executionImage: ReturnType<typeof resolveExecutionImageForFinish> | undefined;
+    let executionImage:
+      | ReturnType<typeof resolveExecutionImageForFinish>
+      | undefined;
     for (const f of ["firstPairs", "secondPairs"]) pairs(d[f], f);
-    if (Object.hasOwn(record!.data, "plannedPairs") ||
-        Object.hasOwn(record!.data, "productionAllocationVersion")) {
+    if (
+      Object.hasOwn(record!.data, "plannedPairs") ||
+      Object.hasOwn(record!.data, "productionAllocationVersion")
+    ) {
       const planned = pairs(record!.data.plannedPairs, "حصة الماكينة");
-      check(record!.data.productionAllocationVersion === 1 && planned > 0,
-        "حصة الماكينة المسجلة غير صالحة", "CONFLICT");
-      check(d.firstPairs + d.secondPairs === planned,
-        "مجموع النخب الأول والثاني يجب أن يساوي حصة الماكينة دون زيادة أو نقص؛ لا يتجاوزها ولا يقل عنها");
+      check(
+        record!.data.productionAllocationVersion === 1 && planned > 0,
+        "حصة الماكينة المسجلة غير صالحة",
+        "CONFLICT",
+      );
+      check(
+        d.firstPairs + d.secondPairs === planned,
+        "مجموع النخب الأول والثاني يجب أن يساوي حصة الماكينة دون زيادة أو نقص؛ لا يتجاوزها ولا يقل عنها",
+      );
     }
     if (!entryV3 || d.needles !== undefined) pairs(d.needles, "الإبر التالفة");
-    if (d.needlesUsed !== undefined)
-      pairs(d.needlesUsed, "الإبر المستخدمة");
+    if (d.needlesUsed !== undefined) pairs(d.needlesUsed, "الإبر المستخدمة");
     number(d.wasteGrams, "الهدر");
     if (d.attachments !== undefined) attachments(d);
     const linkedCustody = !!record!.data.yarnRequestId;
@@ -2911,7 +3325,12 @@ export function applyCommand(
             ),
             `وزن موجب مطلوب للخيط ${yarn.name} في تركيبة الأمر`,
           );
-      executionImage = resolveExecutionImageForFinish(state.records, record!, d.image, actor);
+      executionImage = resolveExecutionImageForFinish(
+        state.records,
+        record!,
+        d.image,
+        actor,
+      );
     }
     const order = get(record!.data.orderId, "production_order");
     if (linkedCustody) {
@@ -3045,16 +3464,28 @@ export function applyCommand(
       ...(d.needles !== undefined ? { needles: d.needles } : {}),
       ...(d.needlesUsed !== undefined ? { needlesUsed: d.needlesUsed } : {}),
       ...(entryV3 ? { productionEntryVersion: 3 } : {}),
-      ...(executionImage ? {
-        image: clone(executionImage.image),
-        ...(executionImage.shared ? { executionImageSource: {
-          sourceBatchId: executionImage.shared.sourceBatchId,
-          sourceBatchReference: executionImage.shared.sourceBatchReference,
-        } } : d.image !== undefined &&
-          (typeof d.image === "string" ? d.image : d.image?.key) !==
-          (typeof record!.data.image === "string" ? record!.data.image : record!.data.image?.key)
-          ? { executionImageSource: undefined } : {}),
-      } : d.image !== undefined ? { image: clone(d.image) } : {}),
+      ...(executionImage
+        ? {
+            image: clone(executionImage.image),
+            ...(executionImage.shared
+              ? {
+                  executionImageSource: {
+                    sourceBatchId: executionImage.shared.sourceBatchId,
+                    sourceBatchReference:
+                      executionImage.shared.sourceBatchReference,
+                  },
+                }
+              : d.image !== undefined &&
+                  (typeof d.image === "string" ? d.image : d.image?.key) !==
+                    (typeof record!.data.image === "string"
+                      ? record!.data.image
+                      : record!.data.image?.key)
+                ? { executionImageSource: undefined }
+                : {}),
+          }
+        : d.image !== undefined
+          ? { image: clone(d.image) }
+          : {}),
       ...(d.attachments !== undefined
         ? { attachments: clone(d.attachments) }
         : {}),
@@ -3084,12 +3515,18 @@ export function applyCommand(
   } else if (a === "batch.send") {
     status(record!, ["finished"]);
     signed();
-    if (Object.hasOwn(record!.data, "plannedPairs") ||
-        Object.hasOwn(record!.data, "productionAllocationVersion"))
-      check(record!.data.productionAllocationVersion === 1 &&
-        pairs(record!.data.plannedPairs, "حصة الماكينة") > 0 &&
-        pairs(record!.data.firstPairs) + pairs(record!.data.secondPairs) === record!.data.plannedPairs,
-      "لا يمكن إرسال دفعة لا يساوي إنتاجها حصة الماكينة المعتمدة", "CONFLICT");
+    if (
+      Object.hasOwn(record!.data, "plannedPairs") ||
+      Object.hasOwn(record!.data, "productionAllocationVersion")
+    )
+      check(
+        record!.data.productionAllocationVersion === 1 &&
+          pairs(record!.data.plannedPairs, "حصة الماكينة") > 0 &&
+          pairs(record!.data.firstPairs) + pairs(record!.data.secondPairs) ===
+            record!.data.plannedPairs,
+        "لا يمكن إرسال دفعة لا يساوي إنتاجها حصة الماكينة المعتمدة",
+        "CONFLICT",
+      );
     const receiver = assign();
     touch(record!);
     record!.status = "sent";
@@ -3133,7 +3570,9 @@ export function applyCommand(
       d.damageReason === undefined ||
         (typeof d.damageReason === "string" &&
           d.damageReason.length <= 2000 &&
-          !/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(d.damageReason)),
+          !/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(
+            d.damageReason,
+          )),
       "سبب التالف يجب أن يكون نصًا صالحًا لا يتجاوز 2000 حرف",
     );
     const damageReason = (d.damageReason ?? "").trim();
@@ -3172,13 +3611,22 @@ export function applyCommand(
     // These are complete cumulative grade totals, not totals since this upgrade.
     // Legacy aggregate-only damage cannot be split honestly: keep both grades unknown
     // (null). A known zero aggregate is the only safe missing-counter baseline.
-    const previousDamageFirst = data.damagedFirstPairs ?? (data.damagedPairs === 0 ? 0 : null);
-    const previousDamageSecond = data.damagedSecondPairs ?? (data.damagedPairs === 0 ? 0 : null);
-    const knownDamageGrades = Number.isSafeInteger(previousDamageFirst) &&
-      previousDamageFirst >= 0 && Number.isSafeInteger(previousDamageSecond) &&
-      previousDamageSecond >= 0 && previousDamageFirst + previousDamageSecond === data.damagedPairs;
-    data.damagedFirstPairs = knownDamageGrades ? previousDamageFirst + damageFirst : null;
-    data.damagedSecondPairs = knownDamageGrades ? previousDamageSecond + damageSecond : null;
+    const previousDamageFirst =
+      data.damagedFirstPairs ?? (data.damagedPairs === 0 ? 0 : null);
+    const previousDamageSecond =
+      data.damagedSecondPairs ?? (data.damagedPairs === 0 ? 0 : null);
+    const knownDamageGrades =
+      Number.isSafeInteger(previousDamageFirst) &&
+      previousDamageFirst >= 0 &&
+      Number.isSafeInteger(previousDamageSecond) &&
+      previousDamageSecond >= 0 &&
+      previousDamageFirst + previousDamageSecond === data.damagedPairs;
+    data.damagedFirstPairs = knownDamageGrades
+      ? previousDamageFirst + damageFirst
+      : null;
+    data.damagedSecondPairs = knownDamageGrades
+      ? previousDamageSecond + damageSecond
+      : null;
     data.damagedPairs += damageFirst + damageSecond;
     data.convertedPairs += convert;
     // Current delivery only. Immutable event snapshots retain their own trimmed reason;
@@ -3355,8 +3803,9 @@ export function applyCommand(
     touch(order);
     order.data.storedPairs = storedPairs;
     order.data.remainingPairs = order.data.pairs - storedPairs;
-    if (storedPairs === order.data.pairs) {
+    if (productionOrderStorageIsFinished(state, order.id)) {
       order.status = "completed";
+      order.data.completionBasis = "storage_finished";
       order.data.completedAt = at;
       order.data.completedBy = actor.id;
     }
@@ -3464,7 +3913,12 @@ export function applyCommand(
     signed();
     dispatchInvoice(record!, d);
   } else if (a === "sales.toProduction") {
-    status(record!, ["approved", "partial"]);
+    status(
+      record!,
+      isCommercialV2(record)
+        ? ["draft", "sent", "approved_returned", "approved", "partial"]
+        : ["approved", "partial"],
+    );
     const index = pairs(d.index, "البند"),
       line = record!.data.lines[index];
     check(line, "البند غير موجود");
@@ -3476,7 +3930,12 @@ export function applyCommand(
           x.kind === "production_order" &&
           x.data.salesOrderId === record!.id &&
           x.data.salesLineIndex === index &&
-          !(productionOrderRequiresApproval(x) && x.status === "filed" && x.data.filingStage === "approval"),
+          !isProductionOrderCascadeDeleted(x) &&
+          !(
+            productionOrderRequiresApproval(x) &&
+            x.status === "filed" &&
+            x.data.filingStage === "approval"
+          ),
       )
       .reduce((sum, x) => sum + x.data.pairs, 0);
     const deficit = Math.max(
@@ -3490,17 +3949,43 @@ export function applyCommand(
     const dueAt = requestedReceiptAt(d.dueAt);
     check(PRODUCT_TYPES.includes(d.type), "نوع المنتج غير صالح");
     const sourceSignature = validateOperationsSignature(
-      d.signature ?? record!.data.signature,
+      isCommercialV2(record)
+        ? d.signature
+        : (d.signature ?? record!.data.signature),
     );
     const design = {
       attachments: d.attachments ?? record!.data.attachments ?? [],
     };
-    attachments(design, true);
+    attachments(design, !isCommercialV2(record));
     design.attachments = design.attachments.map((file: unknown) => {
-      const key = typeof file === "string" ? file : (file as OpData | null)?.key;
+      const key =
+        typeof file === "string" ? file : (file as OpData | null)?.key;
       return options.orderMediaFiles?.get(key) ?? file;
     });
-    customer(record!.data);
+    if (!isCommercialV2(record)) customer(record!.data);
+    else {
+      check(
+        Object.keys(d).every((key) =>
+          [
+            "index",
+            "pairs",
+            "dueAt",
+            "type",
+            "yarnComposition",
+            "signature",
+            "attachments",
+            "approvalManagerId",
+            "productionAssigneeId",
+          ].includes(key),
+        ),
+        "طلب النقص يحتوي حقولًا غير مسموحة",
+      );
+      check(
+        typeof record!.data.customer?.name === "string" &&
+          !!record!.data.customer.name.trim(),
+        "اسم العميل المسجل غير صالح",
+      );
+    }
     touch(record!);
     const shortageIdentity = {
       name: line.name,
@@ -3509,9 +3994,33 @@ export function applyCommand(
       colorNumber: line.colorNumber ?? "",
       type: d.type,
     };
-    const shortageProduct = productCatalog().find((r) =>
+    let shortageProduct = productCatalog().find((r) =>
       sameProductIdentity(r.data, shortageIdentity),
     );
+    let commercialShortageBasics: OpData | undefined;
+    if (isCommercialV2(record)) {
+      const basicProduct =
+        productCatalog().find((item) => item.id === line.productId) ??
+        productCatalog().find((item) =>
+          [item.data.barcode, item.data.legacyBarcode].includes(line.barcode),
+        );
+      try {
+        commercialShortageBasics = normalizeProductBasics({
+          ...shortageIdentity,
+          yarnComposition:
+            d.yarnComposition ??
+            shortageProduct?.data.yarnComposition ??
+            basicProduct?.data.yarnComposition,
+        });
+      } catch (error) {
+        fail(
+          error instanceof Error
+            ? error.message
+            : "تركيبة خيوط أمر النقص مطلوبة",
+        );
+      }
+      if (!shortageProduct) shortageProduct = basicProduct;
+    }
     const shortageOrder = create(
       "production_order",
       {
@@ -3523,11 +4032,26 @@ export function applyCommand(
               productSnapshot: snapshotProduct(shortageProduct),
             }
           : {}),
+        ...(commercialShortageBasics
+          ? {
+              ...commercialShortageBasics,
+              ...(shortageProduct
+                ? {
+                    productSnapshot: {
+                      ...snapshotProduct(shortageProduct),
+                      ...commercialShortageBasics,
+                    },
+                  }
+                : {}),
+            }
+          : {}),
         name: line.name,
         size: line.size,
         color: line.color,
         colorNumber: line.colorNumber ?? "",
-        ...(d.yarnComposition !== undefined ? { yarnComposition: validateOrderComposition(d.yarnComposition) } : {}),
+        ...(d.yarnComposition !== undefined
+          ? { yarnComposition: validateOrderComposition(d.yarnComposition) }
+          : {}),
         orderKind: "product",
         pairs: count,
         type: d.type,
@@ -3540,6 +4064,7 @@ export function applyCommand(
         dueAt,
         signature: sourceSignature,
         attachments: design.attachments,
+        ...(isCommercialV2(record) ? { commercialShortageVersion: 2 } : {}),
         salesOrderId: record!.id,
         salesLineIndex: index,
         targetIdentity: fields(line, [
@@ -3852,9 +4377,11 @@ export function applyCommand(
         );
       }
     } else if (original.kind === "production_order") {
-      check(!productionOrderRequiresApproval(original),
+      check(
+        !productionOrderRequiresApproval(original),
         "تصحيح الأمر الخاضع لاعتماد التسويق من هذا الفرع غير مدعوم؛ عدّله وأعده للاعتماد قبل الآثار",
-        "CONFLICT");
+        "CONFLICT",
+      );
       status(original, ["sent"]);
       const patch = d.replacement;
       const allowed = ["pairs", "dueAt", "durationHours"];

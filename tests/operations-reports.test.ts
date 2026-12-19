@@ -1530,7 +1530,8 @@ describe("تقارير التصحيح — أصل تاريخي ثابت ودلت�
       expect(originalPeriod.metrics[metric]).toBe(100);
       expect(correctionPeriod.metrics[metric]).toBe(-100);
       expect(combined.metrics[metric]).toBe(0);
-      expect(correctionPeriod.sections).toHaveLength(9);
+      expect(correctionPeriod.sections.filter((s) => !s.id.startsWith("commercial") || s.id === "commercial")).toHaveLength(9);
+      expect(correctionPeriod.sections.some((s) => s.id === "commercialDebts")).toBe(true);
       const correctionRow = correctionPeriod.sections.find(
         (s) => s.id === "commercial",
       )!.rows[0];

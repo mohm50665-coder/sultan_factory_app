@@ -31,6 +31,10 @@ import {
   productionExecutionValues,
   isOrderSignatureImage,
 } from "./operations-order-timeline";
+import {
+  buildCommercialReports,
+  commercialReceiptDate,
+} from "./operations-commercial-reports";
 
 export type ReportFilters = {
   machineId?: string;
@@ -434,6 +438,9 @@ function historicalFinancialRecords(state: OpState) {
 }
 function financialEvent(state: OpState, record: OpRecord, action: string) {
   return (
+    (record.kind === "invoice"
+      ? recordEvents(state, record.id, "invoice.save").at(-1)
+      : undefined) ??
     recordEvents(state, record.id, action).at(-1) ??
     (record.data.correctionId
       ? recordEvents(state, record.id, "record.correct").at(-1)
@@ -558,6 +565,24 @@ export function calculateGoalProgress(
       sourceIds: [],
       notes: ["فترة الهدف غير صالحة."],
     };
+  if (["sales", "collection"].includes(type) && from.slice(0, 7) === end.slice(0, 7) &&
+    state.records.some((r) => ["invoice", "collection"].includes(r.kind) && r.data.commercialWorkflowVersion === 2)) {
+    const monthly = buildCommercialReports({
+      ...state,
+      records: [...state.records.filter((r) => r.id !== goal.id), goal],
+    }, from, end, { asOf: to, month: from.slice(0, 7), now })
+      .monthlyGoals.find((entry) => entry.goalId === goal.id);
+    if (monthly) return {
+      ...base,
+      achieved: monthly.achieved,
+      remaining: Math.max(0, target - monthly.achieved),
+      percent: target > 0 ? (monthly.achieved * 100) / target : null,
+      sources: monthly.sources.filter((s) => s.recordId !== goal.id),
+      sourceIds: [...new Set(monthly.sources.filter((s) => s.recordId !== goal.id).map((s) => s.recordId))],
+      notes: monthly.notes,
+      status: today < from ? "notStarted" : today > end ? "ended" : "active",
+    };
+  }
   const assignee = data.assigneeId ?? goal.assigneeId;
   const assigned = (id: number) => assignee == null || number(assignee) === id;
   const sources: ReportSource[] = [];
@@ -642,14 +667,10 @@ export function calculateGoalProgress(
         !["draft", "rejected", "cancelled"].includes(r.status),
     )) {
       const event = financialEvent(state, record, "collection.save");
-      const date =
-        operationsBusinessDate(record.data.savedAt) ??
-        (event
-          ? operationsBusinessDate(event.at)
-          : operationsBusinessDate(record.createdAt));
+      const date = commercialReceiptDate(record, state);
       if (
         inPeriod(date, from, to) &&
-        assigned(number(record.data.responsibleId ?? record.ownerId))
+        assigned(number(record.data.salespersonId ?? record.data.responsibleId ?? record.ownerId))
       ) {
         achieved += nonnegative(record.data.amount);
         sources.push(source(record, date!, event));
@@ -677,7 +698,7 @@ export function calculateGoalProgress(
             : affected;
         const responsible =
           type === "collection"
-            ? number(affected.data.responsibleId ?? affected.ownerId)
+            ? number(affected.data.salespersonId ?? affected.data.responsibleId ?? affected.ownerId)
             : invoice
               ? invoiceResponsible(state, invoice)
               : number(affected.data.responsibleId ?? affected.ownerId);
@@ -2419,11 +2440,7 @@ export function buildOperationsReport(
     } else if (r.kind === "collection") {
       if (["draft", "rejected", "cancelled"].includes(r.status)) continue;
       event = financialEvent(state, r, "collection.save");
-      date =
-        operationsBusinessDate(r.data.savedAt) ??
-        (event
-          ? operationsBusinessDate(event.at)
-          : operationsBusinessDate(r.createdAt));
+      date = commercialReceiptDate(r, state);
       kind = "تحصيل";
       amount = nonnegative(r.data.amount);
     } else {
@@ -2831,6 +2848,21 @@ export function buildOperationsReport(
             version: e.version,
           };
     });
+  // Existing machine/shift filters never assign independent commercial documents
+  // to a machine. The full unfiltered report includes the same read-only sections
+  // as the sales workspace, including cumulative debt as of the selected end day.
+  if (!filtered && state.records.some((r) =>
+    ["sales_order", "sales_dispatch", "invoice", "collection", "return"].includes(r.kind) ||
+    (r.kind === "goal" && ["sales", "collection"].includes(r.data.goalType)),
+  )) {
+    const commercial = buildCommercialReports(state, from, to, {
+      asOf: to,
+      month: to.slice(0, 7),
+      now: new Date((snapshot as OpState & { serverTime?: string }).serverTime ?? `${to}T20:59:59Z`),
+    });
+    sections.push(...commercial.sections);
+    notes.push(...commercial.notes);
+  }
   return {
     from,
     to,

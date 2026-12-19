@@ -44,6 +44,12 @@ export const operationsCommandSchema = z
       "label.create",
       "label.print",
       "stock.transfer",
+      "customer.save",
+      "customer.importBatch",
+      "stock.receive",
+      "invoice.save",
+      "sales.sendWarehouse",
+      "sales.file",
       "sales.save",
       "sales.send",
       "sales.approve",
@@ -99,7 +105,10 @@ export const operationsCommandSchema = z
         path: ["data", "needlesUsed"],
         message: "عدد الإبر المستخدمة يجب أن يكون صحيحًا وغير سالب",
       });
-    if (isRecordLifecycleAction(command.action) || command.action === "order.deleteCascade") {
+    if (
+      isRecordLifecycleAction(command.action) ||
+      command.action === "order.deleteCascade"
+    ) {
       if (!command.id || command.version === undefined)
         ctx.addIssue({
           code: "custom",
@@ -125,21 +134,65 @@ export const operationsCommandSchema = z
         });
     }
     if (command.action === "order.deleteCascade") {
-      if (Object.keys(command.data).some(key => !["reason", "signature", "confirmCascade", "expectedRevision", "financialAdjustments"].includes(key)))
-        ctx.addIssue({ code: "custom", path: ["data"], message: "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط" });
+      if (
+        Object.keys(command.data).some(
+          (key) =>
+            ![
+              "reason",
+              "signature",
+              "confirmCascade",
+              "expectedRevision",
+              "financialAdjustments",
+            ].includes(key),
+        )
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["data"],
+          message:
+            "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط",
+        });
       try {
-        normalizeOrderCascadeFinancialAdjustments(command.data.financialAdjustments);
+        normalizeOrderCascadeFinancialAdjustments(
+          command.data.financialAdjustments,
+        );
       } catch (error) {
-        ctx.addIssue({ code: "custom", path: ["data", "financialAdjustments"],
-          message: error instanceof Error ? error.message : "التخصيصات المالية غير صالحة" });
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "financialAdjustments"],
+          message:
+            error instanceof Error
+              ? error.message
+              : "التخصيصات المالية غير صالحة",
+        });
       }
       if (command.data.confirmCascade !== true)
-        ctx.addIssue({ code: "custom", path: ["data", "confirmCascade"], message: "التأكيد الصريح لحذف جميع توابع الأمر مطلوب" });
-      if (typeof command.data.expectedRevision !== "number" ||
-          !Number.isSafeInteger(command.data.expectedRevision) || command.data.expectedRevision < 0)
-        ctx.addIssue({ code: "custom", path: ["data", "expectedRevision"], message: "إصدار مراجعة نطاق العمليات مطلوب" });
-      if (typeof command.data.reason === "string" && /[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(command.data.reason))
-        ctx.addIssue({ code: "custom", path: ["data", "reason"], message: "سبب الحذف يحتوي محتوى غير آمن" });
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "confirmCascade"],
+          message: "التأكيد الصريح لحذف جميع توابع الأمر مطلوب",
+        });
+      if (
+        typeof command.data.expectedRevision !== "number" ||
+        !Number.isSafeInteger(command.data.expectedRevision) ||
+        command.data.expectedRevision < 0
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "expectedRevision"],
+          message: "إصدار مراجعة نطاق العمليات مطلوب",
+        });
+      if (
+        typeof command.data.reason === "string" &&
+        /[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(
+          command.data.reason,
+        )
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "reason"],
+          message: "سبب الحذف يحتوي محتوى غير آمن",
+        });
     }
     if (command.id && command.version === undefined)
       ctx.addIssue({

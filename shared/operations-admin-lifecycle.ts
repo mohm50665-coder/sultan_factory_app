@@ -23,9 +23,12 @@ export function adminLifecycleState(record: OpRecord): AdminLifecycleState {
 }
 
 // Explicit live edges only. Never walk productSnapshot, originalSnapshot, event snapshots,
-// customer IDs, employee IDs, a legacy source ID, or arbitrary JSON strings.
+// employee IDs, a legacy source ID, or arbitrary JSON strings.
+// A v2 customerId is an explicit master reference; imported legacy IDs have no live row.
 const parentKeys = [
   "productId",
+  "customerId",
+  "dispatchId",
   "orderId",
   "productionOrderId",
   "batchId",
@@ -110,7 +113,7 @@ function barcodeSources(records: OpRecord[], data: OpData): OpRecord[] {
 }
 function directParents(records: OpRecord[], record: OpRecord): OpRecord[] {
   const ids = new Set(operationalReferenceIds(record.data));
-  const sources = ["sales_order", "invoice", "return"].includes(record.kind)
+  const sources = ["sales_order", "sales_dispatch", "invoice", "return", "stock_entry"].includes(record.kind)
     ? barcodeSources(records, record.data)
     : [];
   return [
@@ -178,7 +181,7 @@ function ownEffects(state: Ledger, record: OpRecord): boolean {
     )
   )
     return true;
-  if (["batch", "stage", "label", "correction"].includes(record.kind))
+  if (["batch", "stage", "label", "correction", "sales_dispatch", "stock_entry"].includes(record.kind))
     return true;
   if (record.kind === "purchase_request" && d.yarnRequestId) return true;
   if (
@@ -237,6 +240,8 @@ function ownEffects(state: Ledger, record: OpRecord): boolean {
     "yarn.issue",
     "yarn.receive",
     "sales.deliver",
+    "stock.receive",
+    "invoice.save",
     "collection.save",
     "return.receive",
     "record.correct",
@@ -262,7 +267,7 @@ export function recordAdminPolicy(
     (row) =>
       row.id !== record.id &&
       (allReferenceIds(row).includes(record.id) ||
-        (["sales_order", "invoice", "return"].includes(row.kind) &&
+        (["sales_order", "sales_dispatch", "invoice", "return", "stock_entry"].includes(row.kind) &&
           barcodeSources([record], row.data).length > 0)),
   );
   const hasEffects =
@@ -316,7 +321,7 @@ export function recordAdminPolicy(
 export function operationalSnapshot<T extends OpSnapshot>(snapshot: T): T {
   const records = [
     ...new Map(
-      [...(snapshot.productCatalog ?? []), ...snapshot.records].map(
+      [...(snapshot.productCatalog ?? []), ...(snapshot.customerCatalog ?? []), ...snapshot.records].map(
         (record) => [record.id, record],
       ),
     ).values(),
@@ -329,5 +334,8 @@ export function operationalSnapshot<T extends OpSnapshot>(snapshot: T): T {
     ...(snapshot.productCatalog === undefined
       ? {}
       : { productCatalog: snapshot.productCatalog.filter(available) }),
+    ...(snapshot.customerCatalog === undefined
+      ? {}
+      : { customerCatalog: snapshot.customerCatalog.filter(record => record.status !== "needs_review" && available(record)) }),
   };
 }

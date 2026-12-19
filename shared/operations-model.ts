@@ -1,12 +1,17 @@
 export const OPERATIONS_NAME = "الأهداف وإجراءات التنفيذ والمراقبة";
-export const ORDER_KINDS = [{ value: "product", label: "منتج" }, { value: "sample", label: "عينة" }] as const;
-export const orderKindLabel = (kind: unknown) => kind === "sample" ? "عينة" : "منتج";
+export const ORDER_KINDS = [
+  { value: "product", label: "منتج" },
+  { value: "sample", label: "عينة" },
+] as const;
+export const orderKindLabel = (kind: unknown) =>
+  kind === "sample" ? "عينة" : "منتج";
 export const OP_MODULES = [
   "planning",
   "orders",
   "production",
   "stages",
   "sales",
+  "warehouse",
   "returns",
   "reports",
   "kpis",
@@ -20,6 +25,9 @@ export type RecordKind =
   | "batch"
   | "stage"
   | "sales_order"
+  | "sales_dispatch"
+  | "customer"
+  | "stock_entry"
   | "invoice"
   | "collection"
   | "return"
@@ -147,6 +155,9 @@ export interface OpState {
 export interface OpSnapshot extends OpState {
   /** Active unified products, including unmaterialized legacy virtual entries. */
   productCatalog?: OpRecord[];
+  /** Authoritative manual + read-only legacy customer directory. */
+  customerCatalog?: OpRecord[];
+  accountingCustomersStatus?: "not_connected";
   staff: {
     id: number;
     name: string;

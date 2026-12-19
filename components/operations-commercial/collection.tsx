@@ -1,182 +1,67 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { Text, View } from "react-native";
 import type { OpRecord } from "@/shared/operations-model";
-import {
-  Card,
-  Field,
-  Button,
-  Select,
-  Attachments,
-  Signature,
-  Notice,
-  Empty,
-  Row,
-} from "../operations-ui";
-import {
-  CustomerFields,
-  RecordMeta,
-  customerKey,
-  dateTime,
-  money,
-  required,
-  styles,
-  type PanelProps,
-  type useCommands,
-} from "./common";
+import { Card, Field, Button, Select, Attachments, Signature, Notice, Empty, Row } from "../operations-ui";
+import { CustomerSelector, customerCatalog } from "./customer-directory";
+import { RecordMeta, SavedDocuments, dateTime, financiallyVoided, money, number, privateDocument, required, styles, useCommercialActor, validDate, type PanelProps, type useCommands } from "./common";
 
-const methods = [
-  { label: "شبكة", value: "network" },
-  { label: "تحويل", value: "transfer" },
-  { label: "إيصال", value: "receipt" },
-];
-export function Collections({
-  snapshot,
-  orders,
-  commands,
-}: {
-  snapshot: PanelProps["snapshot"];
-  orders: OpRecord[];
-  commands: ReturnType<typeof useCommands>;
-}) {
-  const customers = useMemo(
-    () => [
-      ...new Map(
-        orders
-          .filter((r) => required(r.data.customer?.name))
-          .map((r) => {
-            const c = {
-              name: String(r.data.customer.name),
-              phone: String(r.data.customer.phone || ""),
-            };
-            return [customerKey(c), c] as const;
-          }),
-      ).values(),
-    ],
-    [orders],
-  );
-  const [selected, setSelected] = useState("");
-  const [customer, setCustomer] = useState({ name: "", phone: "" });
+const methods = [{ label: "نقدي", value: "cash" }, { label: "شبكة", value: "network" }, { label: "تحويل", value: "transfer" }, { label: "إيصال", value: "receipt" }];
+export function invoiceBalance(snapshot: PanelProps["snapshot"], invoice: OpRecord) {
+  return Math.max(0, number(invoice.data.amount) - snapshot.records.filter(record => record.kind === "collection" && record.data.invoiceId === invoice.id && !financiallyVoided(snapshot, record) && !["cancelled", "void", "rejected", "draft"].includes(record.status)).reduce((sum, record) => sum + number(record.data.amount), 0));
+}
+export function Collections({ snapshot, accountingSnapshot, commands }: { snapshot: PanelProps["snapshot"]; accountingSnapshot?: PanelProps["snapshot"]; orders?: OpRecord[]; commands: ReturnType<typeof useCommands> }) {
+  const actor = useCommercialActor(snapshot);
+  const financial = accountingSnapshot ?? snapshot;
+  const [customerId, setCustomerId] = useState("");
+  const [invoiceId, setInvoiceId] = useState("");
+  const [invoiceBase, setInvoiceBase] = useState<OpRecord | undefined>();
   const [amount, setAmount] = useState("");
-  const [method, setMethod] = useState("network");
-  const [attachments, setAttachments] = useState<any[]>([]);
+  const [method, setMethod] = useState("cash");
+  const [receiptNumber, setReceiptNumber] = useState("");
+  const [receiptDate, setReceiptDate] = useState("");
+  const [receiptAttachments, setReceiptAttachments] = useState<any[]>([]);
+  const [transferAttachments, setTransferAttachments] = useState<any[]>([]);
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
-  const commandError = commands.errorFor(["collection.save"]);
-  const records = snapshot.records.filter((r) => r.kind === "collection");
+  const invoices = snapshot.records.filter(record => record.kind === "invoice" && record.data.customerId === customerId && record.data.commercialWorkflowVersion === 2 && record.status === "issued" && !financiallyVoided(financial, record) && (actor.admin || record.data.salespersonId === actor.user?.id));
+  const invoice = invoices.find(record => record.id === invoiceId);
+  const stale = !!invoiceId && (!invoice || !invoiceBase || invoiceBase.version !== invoice.version);
+  const records = financial.records.filter(record => record.kind === "collection");
+  const mutate = (work: () => void) => { setSignature(""); setError(""); work(); };
   const save = async () => {
-    if (
-      !required(customer.name) ||
-      !required(customer.phone) ||
-      !amount.trim() ||
-      !Number.isFinite(Number(amount)) ||
-      Number(amount) <= 0 ||
-      !attachments.length ||
-      !signature
-    ) {
-      setError(
-        "اسم العميل وهاتفه والمبلغ الموجب والطريقة وسند التحصيل المرفق والتوقيع مطلوبة.",
-      );
-      return;
+    if (!customerCatalog(snapshot).some(customer => customer.id === customerId) || !amount.trim() || !Number.isFinite(Number(amount)) || Number(amount) <= 0 ||
+      !required(receiptNumber) || !validDate(receiptDate) || !receiptAttachments.length || receiptAttachments.some(file => !privateDocument(file, true)) ||
+      (method === "transfer" && (!transferAttachments.length || transferAttachments.some(file => !privateDocument(file)))) ||
+      stale || (invoice && (Number(amount) > invoiceBalance(financial, invoice) || receiptDate < invoice.data.invoiceDate)) || !signature) {
+      setError("اختر العميل وأدخل مبلغًا موجبًا ورقم السند وتاريخه وأرفق صورة سند التحصيل، وإثبات التحويل عند التحويل، ثم وقّع. المبلغ المخصص لفاتورة لا يتجاوز رصيدها."); return;
     }
     setError("");
-    await commands.execute(
-      "collection.save",
-      {
-        customer: { name: customer.name.trim(), phone: customer.phone.trim() },
-        amount: Number(amount),
-        method,
-        attachments,
-        signature,
-      },
-      undefined,
-      () => {
-        setSelected("");
-        setCustomer({ name: "", phone: "" });
-        setAmount("");
-        setAttachments([]);
-        setSignature("");
-      },
-    );
+    const transfer = method === "transfer" ? transferAttachments : [];
+    await commands.execute("collection.save", { customerId, amount: Number(amount), method, receiptNumber: receiptNumber.trim(), receiptDate, receiptAttachments, transferAttachments: transfer, ...(invoiceId ? { invoiceId } : {}), signature }, undefined, () => {
+      setCustomerId(""); setInvoiceId(""); setInvoiceBase(undefined); setAmount(""); setReceiptNumber(""); setReceiptDate(""); setReceiptAttachments([]); setTransferAttachments([]); setSignature("");
+    });
   };
-  return (
-    <Card title="التحصيل المستقل">
-      <Select
-        label="اختيار عميل من الطلبات الجديدة"
-        value={selected}
-        onChange={(value) => {
-          setSelected(value);
-          setCustomer(
-            customers.find((c) => customerKey(c) === value) || {
-              name: "",
-              phone: "",
-            },
-          );
-        }}
-        options={[
-          { label: "عميل مستقل / إدخال حر", value: "" },
-          ...customers.map((c) => ({
-            label: `${c.name}${c.phone ? ` • ${c.phone}` : ""}`,
-            value: customerKey(c),
-          })),
-        ]}
-      />
-      <CustomerFields
-        value={customer}
-        onChange={(value) => {
-          setCustomer(value);
-          setSelected("");
-        }}
-      />
-      <Row>
-        <Field
-          label="المبلغ المحصل (ريال)"
-          value={amount}
-          onChange={setAmount}
-          keyboardType="decimal-pad"
-        />
-        <Select
-          label="طريقة التحصيل"
-          value={method}
-          onChange={setMethod}
-          options={methods}
-        />
-      </Row>
-      <Text style={styles.meta}>أرفق سند التحصيل (إلزامي لجميع الطرق)</Text>
-      <Attachments value={attachments} onChange={setAttachments} />
-      <Text style={styles.meta}>توقيع التحصيل</Text>
-      <Signature value={signature} onChange={setSignature} />
-      <Notice text="التحصيل مستقل عن تسليم الطلب وإصدار الفاتورة ولا يزيد قيمة المبيعات." />
-      <Button title="حفظ التحصيل" onPress={save} disabled={commands.disabled} />
-      {error || commandError ? (
-        <Notice text={error || commandError} tone="error" />
-      ) : null}
-      <Text style={styles.title}>سندات التحصيل الفعلية</Text>
-      {!records.length ? (
-        <Empty text="لا توجد سندات تحصيل في النطاق الجديد." />
-      ) : (
-        records.map((r) => (
-          <View key={r.id} style={styles.item}>
-            <Text style={styles.title}>
-              {r.reference} — {r.data.customer?.name}
-            </Text>
-            <RecordMeta
-              record={r}
-              snapshot={snapshot}
-              action="مراجعة السند المحفوظ وطباعته"
-            />
-            <Text style={styles.text}>
-              {money(r.data.amount)} ريال •{" "}
-              {methods.find((m) => m.value === r.data.method)?.label ||
-                r.data.method}{" "}
-              • {dateTime(r.createdAt)}
-            </Text>
-            <Text style={styles.meta}>
-              المرفقات: {r.data.attachments?.length || 0} • التوقيع:{" "}
-              {r.data.signature ? "موثق" : "غير مسجل"}
-            </Text>
-          </View>
-        ))
-      )}
-    </Card>
-  );
+  return <View style={styles.stack}><Card title="تسجيل سند تحصيل">
+    <CustomerSelector snapshot={snapshot} value={customerId} onChange={value => mutate(() => { setCustomerId(value); setInvoiceId(""); setInvoiceBase(undefined); })} />
+    <Row><Field label="المبلغ المحصل (ريال)" value={amount} onChange={value => mutate(() => setAmount(value))} keyboardType="decimal-pad" /><Select label="طريقة التحصيل" value={method} onChange={value => mutate(() => { setMethod(value); setTransferAttachments([]); })} options={methods} /></Row>
+    <Row><Field label="رقم سند التحصيل" value={receiptNumber} onChange={value => mutate(() => setReceiptNumber(value))} /><Field label="تاريخ سند التحصيل" value={receiptDate} type="date" onChange={value => mutate(() => setReceiptDate(value))} /></Row>
+    <Select label="تخصيص لفاتورة محددة (اختياري)" value={invoiceId} onChange={value => mutate(() => { setInvoiceId(value); setInvoiceBase(invoices.find(record => record.id === value)); })} options={[{ label: "تحصيل غير مخصص — لا يوزع تلقائيًا", value: "" }, ...invoices.map(record => ({ value: record.id, label: `${record.data.invoiceNumber || record.reference} • رصيد ${money(invoiceBalance(financial, record))} ريال` }))]} />
+    <Text style={styles.meta}>صورة سند التحصيل — إلزامية لجميع الطرق (صورة وليست PDF)</Text>
+    <Attachments value={receiptAttachments} onChange={files => mutate(() => setReceiptAttachments(files))} />
+    {method === "transfer" ? <><Text style={styles.meta}>إثبات التحويل — إلزامي للتحويل (صورة أو PDF)</Text><Attachments value={transferAttachments} onChange={files => mutate(() => setTransferAttachments(files))} /></> : null}
+    <Notice text="التحصيل مستقل ولا يزيد المبيعات؛ لا يخفض دين فاتورة بعينها إلا عند اختيارها صراحةً. الارتباط بالهدف الشهري يحدده الخادم من الأهداف المخولة دون مسح التاريخ." />
+    {stale ? <Notice text="تغيرت نسخة الفاتورة؛ أعد اختيارها وراجع رصيدها قبل التوقيع." tone="error" /> : null}
+    <Text style={styles.meta}>الخطوة الأخيرة — توقيع التحصيل</Text><Signature value={signature} onChange={setSignature} />
+    <Button title="حفظ التحصيل" onPress={save} disabled={commands.disabled || stale} />
+    {error || commands.errorFor(["collection.save"]) ? <Notice text={error || commands.errorFor(["collection.save"])} tone="error" /> : null}
+  </Card><Card title="سندات التحصيل الفعلية">
+    {!records.length ? <Empty text="لا توجد سندات تحصيل في النطاق الحالي." /> : records.map(record => <View key={record.id} style={styles.item}>
+      <Text style={styles.title}>{record.data.receiptNumber || record.reference} — {record.data.customer?.name || "—"}</Text>
+      <RecordMeta record={record} snapshot={financial} action="مراجعة السند المحفوظ وطباعته" />
+      <Text style={styles.text}>{money(record.data.amount)} ريال • {methods.find(item => item.value === record.data.method)?.label || record.data.method} • {record.data.receiptDate || dateTime(record.createdAt)}</Text>
+      <Text style={styles.meta}>الفاتورة المخصصة: {financial.records.find(invoice => invoice.id === record.data.invoiceId)?.data.invoiceNumber || record.data.invoiceId || "غير مخصص"} • التوقيع: {record.data.signature ? "موثق" : "غير مسجل"}</Text>
+      <SavedDocuments title="سند التحصيل المحفوظ" files={record.data.receiptAttachments || record.data.attachments || []} />
+      {record.data.transferAttachments?.length ? <SavedDocuments title="إثبات التحويل المحفوظ" files={record.data.transferAttachments} /> : null}
+    </View>)}
+  </Card></View>;
 }

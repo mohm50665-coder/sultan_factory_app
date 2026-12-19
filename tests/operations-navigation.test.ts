@@ -9,6 +9,7 @@ import { operationsRedirect } from "../shared/operations-navigation";
 import { OP_MODULES } from "../shared/operations-model";
 import * as operationsModel from "../shared/operations-model";
 import * as productionInbox from "../shared/operations-production-inbox";
+import * as orderApproval from "../shared/operations-order-approval";
 
 // Execute the actual screen with inert native components: no browser, API or DB.
 const homeSource = readFileSync(new URL("../app/(tabs)/index.tsx", import.meta.url), "utf8");
@@ -36,6 +37,7 @@ function renderHome(width: number, permissions = [...OP_MODULES]) {
     },
     "@/components/operations-home-activity": { DailyActivityCard: "DailyActivityCard" },
     "@/shared/operations-production-inbox": productionInbox,
+    "@/shared/operations-order-approval": orderApproval,
     "@/components/operations-ui": {
       Page: "Page", Card: "Card", Row: "Row", Button: "Button", Notice: "Notice", palette: {},
     },
@@ -64,8 +66,8 @@ function renderHome(width: number, permissions = [...OP_MODULES]) {
 }
 
 describe("new operations navigation", () => {
-  it("has exactly the eight specified modules", () => {
-    expect([...OP_MODULES]).toEqual(["planning", "orders", "production", "stages", "sales", "returns", "reports", "kpis"]);
+  it("includes the independently requested warehouse while preserving existing modules", () => {
+    expect([...OP_MODULES]).toEqual(["planning", "orders", "production", "stages", "sales", "warehouse", "returns", "reports", "kpis"]);
   });
   it.each([
     ["phone", 390, 2],
@@ -78,7 +80,7 @@ describe("new operations navigation", () => {
     expect(cards.map(card => card.key)).toEqual([...OP_MODULES]);
     expect(cards.map(card => card.props.accessibilityLabel)).toEqual([
       "التخطيط", "أمر إنتاج", "الإنتاج", "مراحل التصنيع",
-      "المبيعات والتحصيل", "المرتجعات", "التقارير", "مؤشرات الأداء",
+      "المبيعات والتحصيل", "المستودعات", "المرتجعات", "التقارير", "مؤشرات الأداء",
     ]);
     const availableWidth = Math.min(width, 1320) - (width < 600 ? 24 : 40);
     const cardWidth = cards[0].props.style({ pressed: false })[1].width;

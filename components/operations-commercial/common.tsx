@@ -1,6 +1,8 @@
-import React, { useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import { Image, Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useAuth } from "@/lib/auth-context";
+import { getLocalSessionId } from "@/lib/local-session";
+import { openOperationsFile } from "@/lib/operations-client";
 import type {
   OpCommand,
   OpData,
@@ -21,6 +23,8 @@ import {
 
 export interface PanelProps {
   snapshot: OpSnapshot;
+  /** Authorized historical financial facts, including operationally disabled references. */
+  accountingSnapshot?: OpSnapshot;
   run: (command: OpCommand) => Promise<any>;
   busy: boolean;
 }
@@ -28,6 +32,7 @@ export interface Variant {
   name: string;
   size: string;
   color: string;
+  colorNumber?: string;
   barcode: string;
   grade: "first" | "second";
   pairs: number;
@@ -40,6 +45,7 @@ export const variantKey = (
     v.name || "",
     v.size || "",
     v.color || "",
+    v.barcode ? "" : String((v as Partial<Variant>).colorNumber || ""),
     v.grade || "first",
   ]);
 export const number = (value: unknown) =>
@@ -66,9 +72,14 @@ export const linesOf = (record: OpRecord): OpData[] =>
   Array.isArray(record.data.lines) ? record.data.lines : [];
 export const remaining = (line: OpData) =>
   Math.max(0, number(line.pairs) - number(line.deliveredPairs));
+export const financiallyVoided = (snapshot: OpSnapshot, record: OpRecord) =>
+  snapshot.records.some(correction => correction.kind === "correction" &&
+    correction.status === "applied" && correction.data.effect === "void" &&
+    correction.data.targetId === record.id);
 export const editable = (record: OpRecord, snapshot: OpSnapshot) => {
   if (!["draft", "sent", "rejected"].includes(record.status)) return false;
   if (record.kind === "sales_order") {
+    if (commercialV2(record) && record.status !== "draft") return false;
     const invoices = snapshot.records.filter(
       (r) =>
         r.kind === "invoice" &&
@@ -110,14 +121,19 @@ export const editable = (record: OpRecord, snapshot: OpSnapshot) => {
     );
   return false;
 };
+export const commercialV2 = (record: OpRecord) => record.data.commercialWorkflowVersion === 2;
 export const openDelivery = (record: OpRecord) =>
-  ["approved", "partial", "partially_delivered"].includes(record.status);
+  ["approved", "partial", "partially_delivered"].includes(record.status) &&
+  (!commercialV2(record) || !!record.data.warehouseReceivedAt);
 export const statusText = (status: string) =>
   ({
     draft: "مسودة",
     sent: "مرسل للاعتماد",
     pending: "بانتظار الإجراء",
     approved: "معتمد — بانتظار المستودع",
+    approved_returned: "معتمد — أُعيد لصاحب الطلب لإرساله للمستودع",
+    filed: "محفوظ دون تنفيذ — للقراءة فقط",
+    issued: "صادر",
     partial: "تسليم جزئي",
     partially_delivered: "تسليم جزئي",
     delivered: "تم التسليم",
@@ -129,18 +145,42 @@ export const statusText = (status: string) =>
 
 export function stockVariants(snapshot: OpSnapshot): Variant[] {
   const map = new Map<string, Variant>();
+  // The catalog is reference data, never an inventory receipt. Include both grades,
+  // then merge real ledger quantities without creating fictional opening stock.
+  for (const product of snapshot.productCatalog ?? []) {
+    if (product.status !== "active") continue;
+    const data = product.data;
+    for (const grade of data.grade === "first" || data.grade === "second" ? [data.grade] : ["first", "second"]) {
+      const row: Variant = {
+        name: String(data.name || ""), size: String(data.size || ""),
+        color: String(data.color || ""), colorNumber: String(data.colorNumber || ""),
+        barcode: String(data.barcode || data.legacyBarcode || ""), grade, pairs: 0,
+      };
+      map.set(variantKey(row), row);
+    }
+  }
   for (const movement of snapshot.movements) {
     const key = variantKey(movement);
+    // A legacy catalog row can have no barcode while its real stock does.
+    const alias = [...map.entries()].find(([, v]) => !v.barcode &&
+      v.name === movement.name && v.size === movement.size &&
+      v.color === movement.color && v.grade === movement.grade &&
+      (!v.colorNumber || !movement.colorNumber || v.colorNumber === movement.colorNumber));
+    if (!map.has(key) && alias) {
+      map.delete(alias[0]);
+      map.set(key, { ...alias[1], barcode: movement.barcode });
+    }
     const row = map.get(key) || {
       name: movement.name,
       size: movement.size,
       color: movement.color,
+      colorNumber: movement.colorNumber,
       barcode: movement.barcode,
       grade: movement.grade,
       pairs: 0,
     };
     row.pairs +=
-      movement.type === "sale"
+      movement.type === "sale" || movement.type === "correction_out"
         ? -Math.abs(number(movement.pairs))
         : number(movement.pairs);
     map.set(key, row);
@@ -161,6 +201,8 @@ export function useCommercialActor(snapshot: OpSnapshot) {
   const warehouse =
     active && (admin || ["warehouse", "storage"].includes(department));
   const salesWriter = active && (admin || department === "sales");
+  const customerWriter = active && (warehouse || admin ||
+    ["customer_service", "customer service", "خدمة العملاء"].includes(department));
   const planningWriter =
     active && (admin || manager || department === "planning");
   const own = (record: OpRecord) =>
@@ -172,24 +214,86 @@ export function useCommercialActor(snapshot: OpSnapshot) {
     marketing,
     warehouse,
     salesWriter,
+    customerWriter,
     planningWriter,
     allowed: (module: "planning" | "sales" | "returns") =>
       active && snapshot.permissions.includes(module),
     own,
-    salesEdit: (record: OpRecord) => salesWriter && (own(record) || marketing),
+    salesEdit: (record: OpRecord) => salesWriter && (own(record) ||
+      (!commercialV2(record) && marketing)),
   };
 }
 
-/** Every callback is awaited and caught: the parent run remains responsible for command errors. */
-export function useCommands(run: PanelProps["run"], busy: boolean) {
+/** A new generation survives A → B → A, so late receipts never clear another editor. */
+export function useCommercialSession() {
+  const { user, isLoading } = useAuth();
+  const identity = JSON.stringify([user?.id, user?.role, user?.department,
+    user?.isActive, user?.allowedSections, user?.toolPermissions, !!isLoading]);
+  const scope = useRef({ identity, generation: 0 });
+  if (scope.current.identity !== identity)
+    scope.current = { identity, generation: scope.current.generation + 1 };
+  const [session, setSession] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void getLocalSessionId().then(value => { if (alive) setSession(value); });
+    return () => { alive = false; };
+  }, [user, isLoading]);
+  return `${identity}:${scope.current.generation}:${session || ""}`;
+}
+
+export function confirmedCommercialResponse(result: any, action: string, data: OpData, record?: OpRecord) {
+  // The shared client validates the full authoritative state/event/command receipt
+  // before replacing its snapshot. This local gate also protects embedded callers.
+  const saved = result?.record as OpRecord | undefined;
+  if (!saved?.id || !saved.reference || !saved.kind || !saved.data ||
+    !Number.isSafeInteger(saved.version) || typeof result.idempotent !== "boolean" ||
+    (record && (saved.id !== record.id || saved.version <= record.version))) return false;
+  const expected: Record<string, string> = {
+    "sales.save": "sales_order", "sales.send": "sales_order", "sales.approve": "sales_order",
+    "sales.reject": "sales_order", "sales.sendWarehouse": "sales_order", "sales.file": "sales_order",
+    "sales.deliver": "sales_order", "invoice.save": "invoice", "customer.save": "customer",
+    "collection.save": "collection", "stock.receive": "stock_entry",
+  };
+  if (expected[action] && saved.kind !== expected[action]) return false;
+  if (action === "sales.send" && !["sent", "approved", "partial", "delivered"].includes(saved.status)) return false;
+  if (action === "sales.approve" && (saved.status !== (record && commercialV2(record) ? "approved_returned" : "approved") ||
+    saved.data.approvalSignature !== data.signature || !saved.data.approvedAt || !saved.data.approvedBy)) return false;
+  if (action === "sales.reject" && (saved.status !== "rejected" || saved.data.reason !== data.reason || saved.data.rejectionSignature !== data.signature)) return false;
+  if (action === "sales.sendWarehouse" && (saved.status !== "approved" || !saved.data.warehouseReceivedAt || !saved.data.dueAt ||
+    saved.data.approvalSignature !== record?.data.approvalSignature || saved.data.approvedBy !== record?.data.approvedBy)) return false;
+  if (action === "sales.file" && saved.status !== "filed") return false;
+  if (["sales.save", "invoice.save", "collection.save", "customer.save"].includes(action)) {
+    if (saved.data.signature !== data.signature) return false;
+    if (data.customerId && saved.data.customerId !== data.customerId) return false;
+  }
+  if (action === "sales.save" && (!linesOf(saved).length || linesOf(saved).some(line => !required(line.barcode)))) return false;
+  if (action === "invoice.save" && (saved.status !== "issued" || saved.data.invoiceNumber !== data.invoiceNumber ||
+    saved.data.invoiceDate !== data.invoiceDate || number(saved.data.amount) !== data.amount || number(saved.data.pairs) !== data.pairs ||
+    saved.data.paymentMethod !== data.paymentMethod || !saved.data.attachments?.length)) return false;
+  if (action === "collection.save" && (saved.data.receiptNumber !== data.receiptNumber || saved.data.receiptDate !== data.receiptDate ||
+    number(saved.data.amount) !== data.amount || !saved.data.receiptAttachments?.length)) return false;
+  if (action === "sales.deliver" && record && commercialV2(record) && !["partial", "delivered"].includes(saved.status)) return false;
+  return true;
+}
+
+/** Every callback is awaited; an incomplete response never closes the signed form. */
+export function useCommands(run: PanelProps["run"], busy: boolean, scopeKey = "") {
   const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState("");
+  const [confirmation, setConfirmation] = useState("");
   const [errorContext, setErrorContext] = useState<{
     action: string;
     recordId?: string;
     index?: number;
   }>();
   const lock = useRef(false);
+  const current = useRef({ scopeKey, generation: 0, mounted: true });
+  if (current.current.scopeKey !== scopeKey)
+    current.current = { scopeKey, generation: current.current.generation + 1, mounted: true };
+  useEffect(() => {
+    current.current.mounted = true;
+    return () => { current.current.mounted = false; current.current.generation++; };
+  }, []);
   const execute = async (
     action: string,
     data: OpData,
@@ -201,19 +305,28 @@ export function useCommands(run: PanelProps["run"], busy: boolean) {
     setLocalBusy(true);
     setError("");
     setErrorContext(undefined);
+    const generation = current.current.generation;
+    const valid = () => current.current.mounted && current.current.generation === generation;
     try {
+      const session = scopeKey ? await getLocalSessionId() : null;
+      if (!valid()) return;
       const result = await run({
         key: `${Date.now()}-${Math.random()}`,
         action,
         ...(record ? { id: record.id, version: record.version } : {}),
         data,
       });
-      if (result == null || result === false)
+      if (!valid()) return;
+      if (scopeKey && session !== await getLocalSessionId()) return;
+      if (!valid()) return;
+      if (!confirmedCommercialResponse(result, action, data, record))
         throw new Error(
           "تعذر تأكيد الإجراء؛ احتُفظ بالنموذج والتوقيع لإعادة المحاولة.",
         );
       done?.(result);
+      setConfirmation(`${action.includes("send") ? "تم الإرسال" : "تم الحفظ"} — ${result.record.reference}${result.idempotent ? " (تم تنفيذه مسبقًا دون تكرار)" : ""}`);
     } catch (err) {
+      if (!valid()) return;
       // run has already received the rejection; a local notice also covers callers that rethrow.
       setError(
         err instanceof Error
@@ -227,7 +340,7 @@ export function useCommands(run: PanelProps["run"], busy: boolean) {
       });
     } finally {
       lock.current = false;
-      setLocalBusy(false);
+      if (current.current.mounted) setLocalBusy(false);
     }
   };
   const errorFor = (actions: string[], record?: OpRecord, index?: number) =>
@@ -237,7 +350,54 @@ export function useCommands(run: PanelProps["run"], busy: boolean) {
     errorContext.index === index
       ? error
       : "";
-  return { execute, disabled: busy || localBusy, error, errorFor };
+  return { execute, disabled: busy || localBusy, error, errorFor,
+    confirmation, dismissConfirmation: () => setConfirmation("") };
+}
+
+export function CommandConfirmation({ commands }: { commands: ReturnType<typeof useCommands> }) {
+  if (!commands.confirmation) return null;
+  return <Modal visible transparent animationType="fade" onRequestClose={commands.dismissConfirmation}>
+    <View style={{ flex: 1, backgroundColor: "#0007", alignItems: "center", justifyContent: "center", padding: 18 }}>
+      <View style={[styles.item, { maxWidth: 480, backgroundColor: "white" }]}>
+        <Notice text={commands.confirmation} tone="success" />
+        <Button title="إغلاق تأكيد الحفظ والإرسال" onPress={commands.dismissConfirmation} />
+      </View>
+    </View>
+  </Modal>;
+}
+
+export const privateDocument = (file: any, imageOnly = false) => !!file &&
+  typeof file.key === "string" && /^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp|pdf)$/i.test(file.key) &&
+  (!imageOnly || /\.(png|jpe?g|webp)$/i.test(file.key));
+
+/** Read-only private attachments: never expose delete controls or use arbitrary supplied URLs. */
+export function SavedDocuments({ files = [], title = "المستندات المحفوظة" }: { files?: any[]; title?: string }) {
+  const scope = useCommercialSession();
+  const current = useRef(scope); current.current = scope;
+  const [preview, setPreview] = useState("");
+  const [error, setError] = useState("");
+  return <View style={styles.stack}>
+    <Text style={styles.meta}>{title}</Text>
+    <Row>{files.filter(file => privateDocument(file)).map((file, index) =>
+      <Button key={`${file.key}:${index}`} title={file.name || "عرض المستند"} secondary onPress={async () => {
+        try {
+          const url = await openOperationsFile(file.key);
+          if (current.current !== scope) return;
+          if (!/^https?:\/\//i.test(url)) throw new Error("تعذر فتح المستند الخاص.");
+          setError("");
+          if (privateDocument(file, true)) setPreview(url);
+          else await Linking.openURL(url);
+        } catch (cause) { if (current.current === scope) setError(cause instanceof Error ? cause.message : "تعذر فتح المستند."); }
+      }} />)}</Row>
+    {preview ? <><Image source={{ uri: preview }} accessibilityLabel={title} resizeMode="contain" style={{ width: "100%", height: 230 }} /><Button title="إخفاء المستند" onPress={() => setPreview("")} secondary /></> : null}
+    {error ? <Notice text={error} tone="error" /> : null}
+  </View>;
+}
+
+export function CommercialTabs({ tabs, value, onChange }: { tabs: { value: string; label: string }[]; value: string; onChange: (value: string) => void }) {
+  return <View style={{ width: "100%", minWidth: 0, flexDirection: "row", direction: "rtl", flexWrap: "wrap", gap: 6, paddingVertical: 4 }}>
+    {tabs.map(tab => <Button key={tab.value} title={tab.label} secondary={value !== tab.value} onPress={() => onChange(tab.value)} />)}
+  </View>;
 }
 
 export function RecordMeta({
@@ -335,8 +495,9 @@ export function SendRecord({
     [record.kind === "return" ? "return.send" : "sales.send"],
     sendBase,
   );
+  const stale = sendBase.id !== record.id || sendBase.version !== record.version;
   const send = async () => {
-    if (!signature) return;
+    if (!signature || stale) return;
     await commands.execute(
       record.kind === "return" ? "return.send" : "sales.send",
       { signature },
@@ -360,7 +521,7 @@ export function SendRecord({
             <Button
               title={title}
               onPress={send}
-              disabled={commands.disabled || !signature}
+              disabled={commands.disabled || !signature || stale}
             />
             <Button
               title="إلغاء الإرسال"
@@ -370,12 +531,14 @@ export function SendRecord({
             />
           </Row>
           {commandError ? <Notice text={commandError} tone="error" /> : null}
+          {stale ? <Notice text="تغيرت نسخة الطلب؛ أغلق الإرسال وراجعه مجددًا بتوقيع جديد." tone="error" /> : null}
         </>
       ) : (
         <Button
           title={title}
           onPress={() => {
             setSendBase(record);
+            setSignature("");
             setOpen(true);
           }}
           secondary

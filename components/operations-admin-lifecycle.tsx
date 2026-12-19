@@ -36,6 +36,9 @@ const kinds: Record<RecordKind, string> = {
   batch: "دفعة إنتاج",
   stage: "مرحلة تصنيع",
   sales_order: "طلب بيع",
+  customer: "ملف عميل",
+  stock_entry: "إضافة مخزون مستودع",
+  sales_dispatch: "تسليم مستودع فعلي",
   invoice: "فاتورة",
   collection: "تحصيل",
   return: "مرتجع",
@@ -57,7 +60,8 @@ const moduleKinds: Partial<Record<OpModule, RecordKind[]>> = {
     "shift",
   ],
   stages: ["stage", "label"],
-  sales: ["sales_order", "invoice", "collection"],
+  sales: ["sales_order", "sales_dispatch", "invoice", "collection", "customer", "stock_entry"],
+  warehouse: ["stock_entry", "sales_order", "sales_dispatch", "customer"],
   returns: ["return"],
 };
 const lifecycleLabels = {
@@ -97,6 +101,8 @@ const statusLabels: Record<string, string> = {
   returned: "معاد إلى منشئه للمعالجة",
   filed: "محفوظ دون تنفيذ",
   approved: "معتمد",
+  approved_returned: "معتمد — عاد للمندوب للإرسال",
+  needs_review: "مستورد — يحتاج استكمالًا ومراجعة",
   rejected: "مرفوض",
   partial: "جزئي",
   partially_delivered: "تسليم جزئي",

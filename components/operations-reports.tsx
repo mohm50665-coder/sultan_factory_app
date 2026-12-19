@@ -86,6 +86,9 @@ const kindNames: Record<string, string> = {
   batch: "دفعة إنتاج",
   stage: "مرحلة تصنيع",
   sales_order: "طلب عميل",
+  sales_dispatch: "صرف مبيعات فعلي — ليس فاتورة",
+  customer: "عميل مسجل",
+  stock_entry: "إدخال مخزون فعلي",
   invoice: "فاتورة",
   collection: "تحصيل",
   return: "مرتجع",
@@ -112,7 +115,12 @@ const actionNames: Record<string, string> = {
   "sales.send": "إرسال طلب العميل",
   "sales.approve": "اعتماد طلب العميل",
   "sales.reject": "رفض طلب العميل",
-  "sales.deliver": "صرف وفوترة",
+  "sales.deliver": "صرف فعلي (المسار القديم يشمل الفوترة)",
+  "sales.sendWarehouse": "إرسال صريح للمستودع بعد الاعتماد",
+  "sales.file": "أرشفة طلب مرفوض دون أثر",
+  "invoice.save": "إصدار فاتورة فعلية مستقلة",
+  "customer.save": "حفظ عميل مسجل",
+  "stock.receive": "استلام مخزون فعلي",
   "sales.toProduction": "طلب إنتاج للنقص",
   "collection.save": "حفظ التحصيل",
   "return.save": "حفظ المرتجع",
@@ -410,6 +418,7 @@ function SectionView({
       <Row>
         <Button
           title={`طباعة ${section.title}`}
+          icon="print"
           secondary
           disabled={busy}
           onPress={() => void printReport(report, section.id)}
@@ -974,6 +983,7 @@ function ReportsWorkspace({
             <MetricCards report={report} open={setSources} />
             <Button
               title="طباعة التقرير الشامل — جميع الصفوف والفلاتر"
+              icon="print"
               disabled={busy}
               onPress={() => void printReport(report)}
             />
@@ -1016,7 +1026,7 @@ function ReportsWorkspace({
             value={sectionId}
             onChange={setSectionId}
             options={[
-              { label: "التقرير الشامل — الوحدات الثماني", value: "" },
+              { label: "التقرير الشامل — كل الوحدات والتقارير التجارية", value: "" },
               ...report.sections.map((s) => ({ label: s.title, value: s.id })),
             ]}
           />

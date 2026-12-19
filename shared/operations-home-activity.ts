@@ -34,6 +34,12 @@ const ACTION_NAMES: Record<string, string> = {
   "sales.approve": "اعتماد طلب العميل",
   "sales.reject": "رفض طلب العميل",
   "sales.deliver": "صرف طلب العميل وإصدار الفاتورة",
+  "sales.sendWarehouse": "إرسال المندوب الطلب المعتمد للمستودعات",
+  "sales.file": "حفظ طلب العميل للاطلاع دون أثر",
+  "invoice.save": "تسجيل فاتورة البيع الفعلية",
+  "customer.save": "حفظ بيانات العميل ومستنداته",
+  "customer.importBatch": "استيراد دليل العملاء للمراجعة",
+  "stock.receive": "إضافة مخزون المستودعات الفعلي",
   "sales.toProduction": "تحويل نواقص طلب العميل إلى الإنتاج",
   "collection.save": "تسجيل التحصيل",
   "return.save": "حفظ طلب المرتجع",
@@ -91,6 +97,11 @@ export function dailyActivityEntries(
       text("رقم أمر الإنتاج", data.orderNumber);
       text("الباركود", data.barcode);
       text("العميل", data.customer?.name);
+      text("رقم الفاتورة", data.invoiceNumber);
+      text("تاريخ الفاتورة", data.invoiceDate);
+      text("رقم سند القبض", data.receiptNumber);
+      text("تاريخ سند القبض", data.receiptDate);
+      text("موعد السداد", data.dueDate);
       text("المرحلة", STAGE_NAMES[data.stage]);
       for (const [field, label] of [
         ["pairs", "الكمية"],
@@ -144,9 +155,14 @@ export function dailyActivityEntries(
         value: signed ? "موثق مع الإجراء" : "غير مسجل",
       });
       const files: HomeActivityEntry["files"] = [];
-      for (const file of Array.isArray(data.attachments)
-        ? data.attachments
-        : []) {
+      const candidates = [
+        ...(Array.isArray(data.attachments) ? data.attachments : []),
+        ...(Array.isArray(data.receiptAttachments) ? data.receiptAttachments : []),
+        ...(Array.isArray(data.transferAttachments) ? data.transferAttachments : []),
+        ...Object.values(data.documents && typeof data.documents === "object" ? data.documents : {})
+          .flatMap(value => Array.isArray(value) ? value : []),
+      ];
+      for (const file of candidates) {
         if (
           file &&
           privateFile(file.key) &&
@@ -188,6 +204,10 @@ export function dailyActivityEntries(
           data.approvalWorkflowVersion === 1 &&
           ["order.submit", "order.send"].includes(event.action)
             ? "إرسال أمر الإنتاج إلى التسويق والمبيعات للتعميد"
+            : event.action === "sales.deliver" && data.commercialWorkflowVersion === 2
+              ? "تسليم المستودع الفعلي دون إنشاء فاتورة مالية"
+              : event.action === "sales.approve" && data.commercialWorkflowVersion === 2
+                ? "اعتماد طلب العميل وإعادته للمندوب للإرسال"
             : (ACTION_NAMES[event.action] ?? "إجراء موثق على السجل"),
         reference: record.reference,
         fields,

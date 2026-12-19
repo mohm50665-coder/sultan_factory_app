@@ -70,3 +70,27 @@ export function storedProductionOrderPairs(
     .filter((m) => m.type === "in" && m.batchId && batches.has(m.batchId))
     .reduce((sum, movement) => sum + movement.pairs, 0);
 }
+
+/** Completion follows the real end of storage, not the original requested total.
+ * A stage can lose recorded damaged pairs; neither missing stock nor damage is
+ * invented to force equality. A finished first machine never closes other work.
+ */
+export function productionOrderStorageIsFinished(
+  state: Pick<OpState, "records" | "movements">,
+  orderId: string,
+): boolean {
+  const alive = (record: OpRecord) => record.status !== "deleted" && record.data.adminLifecycle?.state !== "deleted";
+  const batches = state.records.filter(record => record.kind === "batch" && record.data.orderId === orderId && alive(record));
+  if (!batches.length) return false;
+  return batches.every(batch => {
+    if (batch.status !== "sent") return false;
+    const stages = state.records.filter(record => record.kind === "stage" && record.data.batchId === batch.id && alive(record));
+    const storage = stages.filter(record => record.data.stage === "storage");
+    if (!storage.length || stages.some(stage => stage.data.stage !== "storage" && stage.status !== "delivered")) return false;
+    return storage.every(stage => {
+      if (stage.status !== "stored" || stage.data.remainingFirstPairs !== 0 || stage.data.remainingSecondPairs !== 0) return false;
+      const labels = state.records.filter(record => record.kind === "label" && record.data.stageId === stage.id && alive(record));
+      return labels.length > 0 && labels.every(label => label.status === "transferred" && label.data.labelsAttached === true);
+    });
+  });
+}

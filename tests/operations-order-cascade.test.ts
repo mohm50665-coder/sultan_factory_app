@@ -206,4 +206,55 @@ describe("production order full cascade pure reducer", () => {
     expect(result.state.records.find(row => row.id === sale.id)!.data.invoicedAmount).toBe(0);
     expect(stockBalance(result.state, identity)).toBe(24);
   });
+  it("removes v2 dispatch quantities once across partial invoices and exact allocated collections, preserving mixed actual amounts", () => {
+    const f = fixture();
+    const sale = record("sales_order", "op-22-1", { commercialWorkflowVersion: 2, lines: [{ ...identity, pairs: 12, deliveredPairs: 12 }], invoicedAmount: 120 }, "delivered");
+    const a = { ...identity, pairs: 6, batchId: f.batches[0].id, movementId: "move-28-1" };
+    const b = { ...identity, pairs: 6, batchId: f.otherBatch.id, movementId: "move-28-2" };
+    const dispatch = record("sales_dispatch", "op-23-1", { commercialWorkflowVersion: 2, saleId: sale.id, pairs: 12, lines: [{ ...identity, index: 0, pairs: 12, allocations: [a, b] }] }, "dispatched");
+    const first = record("invoice", "op-24-1", { commercialWorkflowVersion: 2, saleId: sale.id, pairs: 2, amount: 20, lines: [{ ...identity, index: 0, pairs: 2, allocations: [{ ...a, dispatchId: dispatch.id, pairs: 2, offsetPairs: 0 }] }] }, "issued");
+    const mixed = record("invoice", "op-25-1", { commercialWorkflowVersion: 2, saleId: sale.id, pairs: 10, amount: 100, lines: [{ ...identity, index: 0, pairs: 10, allocations: [{ ...a, dispatchId: dispatch.id, pairs: 4, offsetPairs: 2 }, { ...b, dispatchId: dispatch.id, offsetPairs: 0 }] }] }, "issued");
+    const paidFirst = record("collection", "op-26-1", { invoiceId: first.id, amount: 20 }, "collected");
+    const paidMixed = record("collection", "op-27-1", { invoiceId: mixed.id, amount: 50 }, "collected");
+    const external = record("invoice", "op-28-1", { commercialWorkflowVersion: 2, customerId: "same-customer", pairs: 7, amount: 777, lines: [] }, "issued");
+    const added = [sale, dispatch, first, mixed, paidFirst, paidMixed, external];
+    f.state.records.push(...added); f.state.events.push(...added.map(r => event(r)));
+    f.state.movements.push(movement(a.movementId, dispatch, "sale", 6, { batchId: f.batches[0].id, salesOrderId: sale.id }), movement(b.movementId, dispatch, "sale", 6, { batchId: f.otherBatch.id, salesOrderId: sale.id }));
+    const review = productionOrderDeletionPlan(f.state, f.order.id, { preview: true });
+    expect(review.financialRequirements).toEqual(expect.arrayContaining([
+      expect.objectContaining({ recordId: first.id, removedAmount: 20, remainingAmount: 0 }),
+      expect.objectContaining({ recordId: mixed.id, requiresAmount: true, removedAmount: null }),
+      expect.objectContaining({ recordId: paidFirst.id, removedAmount: 20, remainingAmount: 0 }),
+      expect.objectContaining({ recordId: paidMixed.id, requiresAmount: true, removedAmount: null }),
+    ]));
+    expect(() => erase(f.state, f.order)).toThrow("اعتماد توزيع");
+    const result = erase(f.state, f.order, { financialAdjustments: [{ recordId: mixed.id, amount: 30 }, { recordId: paidMixed.id, amount: 20 }] });
+    expect(result.state.records.some(r => r.id === first.id || r.id === paidFirst.id)).toBe(false);
+    expect(result.state.records.find(r => r.id === dispatch.id)).toMatchObject({ data: { pairs: 6, lines: [{ pairs: 6, allocations: [b] }] } });
+    expect(result.state.records.find(r => r.id === mixed.id)).toMatchObject({ data: { pairs: 6, amount: 70 } });
+    expect(result.state.records.find(r => r.id === paidMixed.id)).toMatchObject({ data: { amount: 30 } });
+    expect(result.state.records.find(r => r.id === external.id)).toEqual(external);
+    expect(result.state.records.find(r => r.id === sale.id)).toMatchObject({ status: "partial", data: { invoicedAmount: 70, invoicedPairs: 6, lines: [{ deliveredPairs: 6, invoicedPairs: 6 }] } });
+    expect(stockBalance(result.state, identity)).toBe(18);
+  });
+
+  it("shifts surviving v2 partial invoice offsets when a legacy shared movement loses its exact FIFO prefix", () => {
+    const f = fixture();
+    const sale = record("sales_order", "op-22-1", { commercialWorkflowVersion: 2, lines: [{ ...identity, pairs: 30, deliveredPairs: 30 }] }, "delivered");
+    const allocation = { ...identity, pairs: 30, batchId: null, movementId: "move-28-1" };
+    const dispatch = record("sales_dispatch", "op-23-1", { commercialWorkflowVersion: 2, saleId: sale.id, pairs: 30, lines: [{ ...identity, index: 0, pairs: 30, allocations: [allocation] }] }, "dispatched");
+    const invoice = (id: string, start: number, pairs: number, amount: number) => record("invoice", id, { commercialWorkflowVersion: 2, saleId: sale.id, pairs, amount, lines: [{ ...identity, index: 0, pairs, allocations: [{ ...allocation, dispatchId: dispatch.id, offsetPairs: start, pairs }] }] }, "issued");
+    const first = invoice("op-24-1", 0, 10, 100), mixed = invoice("op-25-1", 10, 15, 150), last = invoice("op-26-1", 25, 5, 50);
+    const added = [sale, dispatch, first, mixed, last]; f.state.records.push(...added); f.state.events.push(...added.map(r => event(r)));
+    f.state.movements.push(movement("move-28-1", dispatch, "sale", 30, { salesOrderId: sale.id }));
+    const result = erase(f.state, f.order, { financialAdjustments: [{ recordId: mixed.id, amount: 140 }] });
+    expect(result.state.records.some(r => r.id === first.id)).toBe(false);
+    const keptMixed = result.state.records.find(r => r.id === mixed.id)!, keptLast = result.state.records.find(r => r.id === last.id)!;
+    expect(keptMixed.data).toMatchObject({ pairs: 1, amount: 10, lines: [{ allocations: [{ offsetPairs: 0, pairs: 1 }] }] });
+    expect(keptLast.data).toMatchObject({ pairs: 5, amount: 50, lines: [{ allocations: [{ offsetPairs: 1, pairs: 5 }] }] });
+    const id = keptMixed.data.lines[0].allocations[0].movementId;
+    expect(id).not.toBe("move-28-1"); expect(keptLast.data.lines[0].allocations[0].movementId).toBe(id);
+    expect(result.state.movements.find(m => m.id === id)?.pairs).toBe(6);
+    expect(result.state.records.find(r => r.id === sale.id)).toMatchObject({ data: { invoicedPairs: 6, invoicedAmount: 60, lines: [{ deliveredPairs: 6 }] } });
+  });
 });

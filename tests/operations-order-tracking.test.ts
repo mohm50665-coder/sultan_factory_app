@@ -55,6 +55,7 @@ function fixture(
   orderKind = "product",
   type = "رياضي",
   colorNumber?: string,
+  machineQuotas?: number[],
 ) {
   let state = EMPTY_OP_STATE(),
     index = 0;
@@ -122,8 +123,18 @@ function fixture(
   });
   const machine = run("machine.save", { name: "RB1" }),
     shift = run("shift.save", { name: "صباحية" });
+  const reservedBatches: OpRecord[] = [];
+  if (machineQuotas) {
+    const machines = machineQuotas.map((_, i) => i === 0 ? machine : run("machine.save", { name: `RB${i + 1}` }));
+    run("batch.startGroup", {
+      machineIds: machines.map(row => row.id),
+      machineAllocations: machines.map((row, i) => ({ machineId: row.id, plannedPairs: machineQuotas[i] })),
+      products: [{ orderId: order.id }], shiftId: shift.id, signature,
+    });
+    reservedBatches.push(...machines.map(row => state.records.find(record => record.kind === "batch" && record.data.machineId === row.id)!));
+  }
   const batch = (first: number, second = 0, damage = 0, convert = 0) => {
-    const b = run("batch.start", {
+    const b = reservedBatches.shift() ?? run("batch.start", {
       orderId: order.id,
       machineId: machine.id,
       shiftId: shift.id,
@@ -359,7 +370,7 @@ describe("production order number, date and warehouse completion", () => {
     },
   );
   it("waits for all batches and partial labels, without counting storage or printing as entry", () => {
-    const h = fixture(36),
+    const h = fixture(36, "product", "رياضي", undefined, [24, 12]),
       first = h.batch(24),
       second = h.batch(12);
     const a = h.label(first.stage),
@@ -391,23 +402,29 @@ describe("production order number, date and warehouse completion", () => {
     ).toThrow();
     expect(h.state).toEqual(state);
   });
-  it("keeps received instructions valid while storing one batch before starting the next", () => {
-    const h = fixture(36);
+  it("keeps received instructions valid while storing one machine before finishing its reserved sibling", () => {
+    const h = fixture(36, "product", "رياضي", undefined, [12, 24]);
     const first = h.batch(12);
     h.transfer(first.stage, [h.label(first.stage)]);
     expect(h.current(h.order).data.storedPairs).toBe(12);
+    expect(h.current(h.order).status).toBe("sent");
+    expect(h.state.records.filter(row => row.kind === "batch" && row.status === "running")).toHaveLength(1);
     const second = h.batch(24);
     h.transfer(second.stage, [h.label(second.stage), h.label(second.stage)]);
     expect(h.current(h.order).status).toBe("completed");
   });
-  it("does not treat damaged pairs as stored, but preserves first-to-second conversion totals", () => {
+  it("ends at finished storage with documented damage while preserving actual stock and conversion totals", () => {
     const damaged = fixture(24),
       a = damaged.batch(24, 0, 12);
     damaged.transfer(a.stage, [damaged.label(a.stage)]);
     expect(damaged.current(damaged.order)).toMatchObject({
-      status: "sent",
+      status: "completed",
       data: { storedPairs: 12, remainingPairs: 12 },
     });
+    expect(storedProductionOrderPairs(damaged.state, damaged.order.id)).toBe(12);
+    expect(damaged.current(damaged.order).data.completedAt).toBe(damaged.current(a.stage).data.transferredAt);
+    const beforeRetry = structuredClone(damaged.state);
+    expect(applyCommand(damaged.state, damaged.history.at(-1)!, admin).state).toEqual(beforeRetry);
     const converted = fixture(24),
       b = converted.batch(24, 0, 0, 12);
     converted.transfer(b.stage, [
@@ -417,7 +434,7 @@ describe("production order number, date and warehouse completion", () => {
     expect(converted.current(converted.order).status).toBe("completed");
   });
   it("shows the order identity to the assigned stage worker without the private parent", () => {
-    const h = fixture(),
+    const h = fixture(12),
       { batch } = h.batch(12);
     const stage = h.state.records.find(
       (r) =>
@@ -442,7 +459,7 @@ describe("production order number, date and warehouse completion", () => {
     expect(visibleStage.data.customer).toBeUndefined();
   });
   it("resolves older authorized stages read-only rather than mutating old records or guessing a date", () => {
-    const h = fixture(),
+    const h = fixture(12),
       { batch } = h.batch(12);
     const original = structuredClone(h.state);
     for (const r of original.records.filter(
@@ -692,8 +709,23 @@ describe.skipIf(!isolated)(
       },
       60000,
     );
+    it("persists storage completion with real damage and keeps actual pairs on retry", async () => {
+      const h = fixture(24), { stage } = h.batch(24, 0, 12);
+      h.transfer(stage, [h.label(stage)]);
+      await replay(h.history);
+      const before = await getOperationsSnapshot(admin, db);
+      expect(before.records.find(row => row.id === h.order.id)).toMatchObject({
+        status: "completed", data: { pairs: 24, storedPairs: 12, remainingPairs: 12 },
+      });
+      expect(before.movements.reduce((sum, movement) => sum + movement.pairs, 0)).toBe(12);
+      expect(before.records.find(row => row.kind === "stage" && row.data.stage === "rosso")!.data.damagedFirstPairs).toBe(12);
+      const retry = await runOperationsCommand(h.history.at(-1)!, admin, db);
+      expect(retry.idempotent).toBe(true);
+      const after = await getOperationsSnapshot(admin, db);
+      expect(after).toMatchObject({ records: before.records, events: before.events, movements: before.movements, revision: before.revision });
+    }, 60000);
     it("keeps partial entry open and serializes two batch entries into one completion", async () => {
-      const h = fixture(36),
+      const h = fixture(36, "product", "رياضي", undefined, [24, 12]),
         first = h.batch(24),
         second = h.batch(12);
       const a = h.label(first.stage),

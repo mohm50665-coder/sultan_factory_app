@@ -10,6 +10,7 @@ const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg x
 const admin: OpActor = { id: 1, name: "أدمن", role: "admin", isActive: 1 };
 const otherAdmin: OpActor = { ...admin, id: 2, name: "أدمن آخر" };
 const director: OpActor = { id: 3, name: "مدير الإنتاج", role: "manager", department: "production", isActive: 1 };
+const reviewer: OpActor = { id: 4, name: "مدير التسويق", role: "manager", department: "sales", isActive: 1 };
 const now = new Date("2026-12-19T01:00:00Z");
 const basics = { name: "جورب", size: "M", color: "أبيض", colorNumber: "01", type: "رياضي", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] };
 const orderData = { ...basics, pairs: 36, source: "warehouse", customer: { name: "عميل", phone: "0500000000" }, dueAt: "2026-12-20T11:30:00Z", attachments: [{ key: "private/operations/1/design.pdf" }], signature, receiverId: director.id };
@@ -21,7 +22,7 @@ function harness() {
   const current = (row: OpRecord) => state.records.find(item => item.id === row.id)!;
   const run = (action: string, data: OpData = {}, row?: OpRecord, actor = admin) => {
     const target = row ? current(row) : undefined;
-    const result = applyCommand(state, { key: `life-${++n}`, action, data: { ...(action === "record.delete" && target?.kind === "production_order" ? { confirmCascade: true, expectedRevision: state.revision } : {}), ...data }, ...(target ? { id: target.id, version: target.version } : {}) }, actor, now);
+    const result = applyCommand(state, { key: `life-${++n}`, action, data: { ...(action === "record.delete" && target?.kind === "production_order" ? { confirmCascade: true, expectedRevision: state.revision } : {}), ...data }, ...(target ? { id: target.id, version: target.version } : {}) }, actor, now, { staff: [admin, director, reviewer], productionReceiverId: director.id });
     state = result.state; return result.record!;
   };
   return { run, current, get state() { return state; } };
@@ -173,7 +174,7 @@ describe("admin lifecycle pure policy and reducer", () => {
   });
 
   it("guards ordinary direct actions and inherited references on execution, receipt and raw stock identities", () => {
-    const h = harness(); const order = h.run("order.submit", orderData); h.run("order.receive", { signature }, order, director);
+    const h = harness(); const order = h.run("order.submit", orderData); h.run("order.approve", { signature }, order, reviewer); h.run("order.receive", { signature }, order, director);
     const machine = h.run("machine.save", { name: "M" }), shift = h.run("shift.save", { name: "S" });
     const batch = h.run("batch.start", { orderId: order.id, machineId: machine.id, shiftId: shift.id, signature }, undefined, director);
     const before = structuredClone(h.state.records.filter(row => row.id !== order.id));
@@ -181,7 +182,7 @@ describe("admin lifecycle pure policy and reducer", () => {
     expect(h.state.records.filter(row => row.id !== order.id)).toEqual(before);
     for (const [action, data, row] of [["batch.finish", { firstPairs: 12, secondPairs: 0, signature }, batch], ["batch.start", { orderId: order.id, machineId: machine.id, shiftId: shift.id, signature }, undefined], ["return.save", { ...basics, barcode: batch.data.barcode, grade: "first", pairs: 1, reason: "معيب", customer: orderData.customer, signature }, undefined]] as const) expect(() => h.run(action, data, row, director)).toThrow();
     h.run("record.restore", { reason: "استئناف", signature }, order);
-    expect(h.run("batch.finish", { firstPairs: 12, secondPairs: 0, needles: 0, yarnUsedGrams: 0, wasteGrams: 0, components: [], signature }, batch, director).status).toBe("finished");
+    expect(h.run("batch.finish", { firstPairs: 36, secondPairs: 0, needles: 0, yarnUsedGrams: 0, wasteGrams: 0, components: [], signature }, batch, director).status).toBe("finished");
   });
 
   it("filters all catalog constructors without resurrecting legacy products and ignores injected lifecycle metadata", () => {
@@ -190,6 +191,7 @@ describe("admin lifecycle pure policy and reducer", () => {
     expect(product.data.adminLifecycle).toBeUndefined();
     const order = h.run("order.submit", { ...orderData, productId: product.id, productVersion: product.version, adminLifecycle: { state: "disabled" } });
     expect(order.data.adminLifecycle).toBeUndefined();
+    h.run("order.approve", { signature }, order, reviewer);
     const disabled = h.run("record.disable", { reason: "إيقاف", signature }, product);
     expect(buildProductCatalog(h.state.records)).toEqual([]); expect(operationProductCatalog([], h.state.records)).toEqual([]);
     expect(operationalSnapshot({ ...snapshotOf(h.state), productCatalog: [disabled] }).records).toEqual([]);

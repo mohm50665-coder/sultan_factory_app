@@ -39,10 +39,13 @@ function harness(run: (command: OpCommand) => Promise<any>) {
         if (!(index in states)) states[index] = { current: initial };
         return states[index];
       },
+      useEffect: () => {},
     },
     "react/jsx-runtime": require("react/jsx-runtime"),
     "react-native": { StyleSheet: { create: (value: any) => value } },
     "@/lib/auth-context": {},
+    "@/lib/local-session": { getLocalSessionId: async () => "session-test" },
+    "@/lib/operations-client": {},
     "@/shared/operations-model": {},
     "@/shared/operations-engine": {},
     "@/shared/operations-reports": {},
@@ -128,13 +131,13 @@ describe("commercial command feedback scope", () => {
     await render().execute("sales.send", {}, record);
     expect(render().errorFor(["sales.send"], record)).toBe("خطأ سابق");
     const done = vi.fn();
-    const retry = render().execute("sales.approve", {}, otherRecord, done);
+    const retry = render().execute("sales.send", {}, otherRecord, done);
     expect(render().error).toBe("");
     expect(render().errorFor(["sales.send"], record)).toBe("");
     expect(render().disabled).toBe(true);
     await render().execute("sales.reject", {}, record);
     expect(run).toHaveBeenCalledTimes(2);
-    const result = { record: otherRecord };
+    const result = { record: { ...otherRecord, kind: "sales_order", reference: "SO-2", version: 4, status: "sent", data: {} }, idempotent: false };
     complete(result);
     await retry;
     expect(done).toHaveBeenCalledOnce();
@@ -154,7 +157,7 @@ describe("commercial command feedback scope", () => {
     expect(render().error).toBe("");
   });
 
-  it.each([null, false])(
+  it.each([null, false, {}, { record }, { record, idempotent: false }])(
     "keeps the existing unconfirmed-result handling for %s",
     async (result) => {
       const render = harness(async () => result);

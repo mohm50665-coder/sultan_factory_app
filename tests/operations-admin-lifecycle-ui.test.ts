@@ -15,6 +15,7 @@ import * as timeline from "../shared/operations-order-timeline";
 import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as cascade from "../shared/operations-order-cascade";
 import * as cascadeResponse from "../shared/operations-order-cascade-response";
+import * as commercialResponse from "../shared/operations-commercial-response";
 import { operationDepartment } from "../shared/operations-engine";
 import { readApiJson } from "../lib/api-response";
 import type {
@@ -198,6 +199,7 @@ function harness(
     "StagesPanel",
     "PlanningPanel",
     "SalesPanel",
+    "WarehousePanel",
     "ReturnsPanel",
     "ReportsPanel",
     "KpisPanel",
@@ -236,6 +238,7 @@ function harness(
     "../../shared/operations-order-cascade": cascade,
     "../../shared/operations-order-cascade-response": cascadeResponse,
     "@/shared/operations-order-cascade-response": cascadeResponse,
+    "@/shared/operations-commercial-response": commercialResponse,
     "@/shared/operations-admin-lifecycle": lifecycle,
     "../../shared/operations-order-tracking": tracking,
     "../../shared/operations-order-input": orderInput,
@@ -972,6 +975,7 @@ describe("module root raw/operational snapshot boundaries", () => {
         production: "ProductionPanel",
         stages: "StagesPanel",
         sales: "SalesPanel",
+        warehouse: "WarehousePanel",
         returns: "ReturnsPanel",
         reports: "ReportsPanel",
         kpis: "KpisPanel",
@@ -982,7 +986,7 @@ describe("module root raw/operational snapshot boundaries", () => {
       expect(management.props.snapshot).toBe(correction.props.snapshot);
       expect(management.props.snapshot.records).toHaveLength(2);
       expect(management.props.snapshot.productCatalog).toHaveLength(2);
-      if (module === "production" || module === "orders") {
+      if (["production", "orders", "sales", "warehouse"].includes(module)) {
         expect(panel.props.accountingSnapshot).toBe(management.props.snapshot);
         expect(panel.props.accountingSnapshot.records).toHaveLength(2);
       } else {

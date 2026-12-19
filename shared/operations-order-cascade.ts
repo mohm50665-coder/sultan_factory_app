@@ -198,16 +198,26 @@ export function productionOrderDeletionPlan(state: OpState, orderId: string, opt
     Object.assign(update(row).data, { productionConsumedGrams: balance.consumedGrams,
       productionRemainingGrams: balance.remainingGrams });
   }
-  // Invoices are shared financial documents. Retain unrelated lines/allocations.
-  for (const row of state.records.filter(row => row.kind === "invoice")) {
-    let removed = 0;
+  // Dispatches carry stock provenance; invoices carry actual money and may consume
+  // disjoint slices of the SAME dispatch movement. Never remove the full movement
+  // quantity from every partial invoice or derive money from those quantities.
+  for (const row of state.records.filter(row => ["sales_dispatch", "invoice"].includes(row.kind))) {
+    let removed = 0, allocationChanged = false;
     const lines = rows(row.data.lines).flatMap(line => {
       const allocations = rows(line.allocations);
       if (!allocations.length) return [structuredClone(line)];
       const next = allocations.flatMap(allocation => {
-        const count = portions.get(allocation.movementId) ?? (direct(allocation, owned) ? Number(allocation.pairs) : 0);
+        const portion = portions.get(allocation.movementId);
+        const offset = allocation.offsetPairs ?? 0;
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(allocation.pairs) || allocation.pairs < 0)
+          throw new Error("تخصيص كميات المستند غير صالح؛ راجعه قبل حذف أمر الإنتاج");
+        const count = portion === undefined
+          ? (direct(allocation, owned) ? allocation.pairs : 0)
+          : Math.min(allocation.pairs, Math.max(0, portion - offset));
+        if ((portion ?? 0) > 0 || count > 0) allocationChanged = true;
         removed += count;
-        return count >= allocation.pairs ? [] : [{ ...allocation, pairs: allocation.pairs - count }];
+        return count >= allocation.pairs ? [] : [{ ...allocation, pairs: allocation.pairs - count,
+          ...(allocation.offsetPairs === undefined ? {} : { offsetPairs: Math.max(0, offset - (portion ?? 0)) }) }];
       });
       const pairs = sum(next, "pairs");
       return pairs > 0 ? [{ ...line, pairs, allocations: next }] : [];
@@ -216,12 +226,15 @@ export function productionOrderDeletionPlan(state: OpState, orderId: string, opt
     const actualRemoved = state.movements.filter(m => m.recordId === row.id && m.type === "sale")
       .reduce((n, m) => n + (portions.get(m.id) ?? 0), 0);
     removed = Math.max(removed, actualRemoved);
-    if (!removed) continue;
+    if (!removed) {
+      if (allocationChanged) update(row).data.lines = lines;
+      continue;
+    }
     const original = Number(row.data.pairs), remaining = original - removed;
-    const amount = financial(row, remaining <= 0);
+    const amount = row.kind === "invoice" ? financial(row, remaining <= 0) : null;
     if (remaining <= 0) owned.add(row.id);
     else {
-      if (sum(lines, "pairs") !== remaining) throw new Error("تخصيصات الفاتورة القديمة لا توثق أثر الأمر؛ يلزم مراجعتها قبل الحذف");
+      if (sum(lines, "pairs") !== remaining) throw new Error("تخصيصات المستند لا توثق أثر الأمر؛ يلزم مراجعتها قبل الحذف");
       const next = update(row);
       Object.assign(next.data, { lines, pairs: remaining, ...(amount === null ? {} : { amount }) });
     }
@@ -241,8 +254,10 @@ export function productionOrderDeletionPlan(state: OpState, orderId: string, opt
       else Object.assign(update(row).data, { pairs: remaining, ...(amount === null ? {} : { amount }) });
     }
   }
-  for (const row of state.records.filter(row => row.kind === "collection" && supplied.has(row.id))) {
-    const amount = financial(row, false)!;
+  for (const row of state.records.filter(row => row.kind === "collection" &&
+      (supplied.has(row.id) || (row.data.invoiceId && financialRequirements.some(effect => effect.recordId === row.data.invoiceId))))) {
+    const amount = financial(row, Boolean(row.data.invoiceId && owned.has(row.data.invoiceId)));
+    if (amount === null) continue;
     if (amount === 0) owned.add(row.id);
     else update(row).data.amount = amount;
   }
@@ -290,9 +305,14 @@ export function productionOrderDeletionPlan(state: OpState, orderId: string, opt
     const next = update(row);
     const invoices = state.records.filter(r => r.kind === "invoice" && r.data.saleId === row.id && !owned.has(r.id) && !voided.has(r.id))
       .map(r => updates.get(r.id) ?? r);
+    const deliveries = row.data.commercialWorkflowVersion === 2
+      ? state.records.filter(r => r.kind === "sales_dispatch" && r.data.saleId === row.id && !owned.has(r.id) && !voided.has(r.id)).map(r => updates.get(r.id) ?? r)
+      : invoices;
     next.data.lines = rows(next.data.lines).map((line, index) => ({ ...line,
-      deliveredPairs: invoices.reduce((n, inv) => n + sum(rows(inv.data.lines).filter(l => l.index === index), "pairs"), 0) }));
+      deliveredPairs: deliveries.reduce((n, delivery) => n + sum(rows(delivery.data.lines).filter(l => l.index === index), "pairs"), 0),
+      ...(row.data.commercialWorkflowVersion === 2 ? { invoicedPairs: invoices.reduce((n, inv) => n + sum(rows(inv.data.lines).filter(l => l.index === index), "pairs"), 0) } : {}) }));
     next.data.invoicedAmount = invoices.reduce((n, inv) => n + Number(inv.data.amount), 0);
+    if (row.data.commercialWorkflowVersion === 2) next.data.invoicedPairs = invoices.reduce((n, inv) => n + Number(inv.data.pairs), 0);
     next.data.shortages = next.data.lines.map((line: OpData, index: number) => ({ ...line, index, missingPairs: line.pairs - line.deliveredPairs }))
       .filter((line: OpData) => line.missingPairs > 0);
     const delivered = sum(next.data.lines, "deliveredPairs");

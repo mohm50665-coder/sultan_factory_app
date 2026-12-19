@@ -11,6 +11,7 @@ import {
 import {
   PlanningPanel,
   SalesPanel,
+  WarehousePanel,
   ReturnsPanel,
 } from "@/components/operations-commercial";
 import { ReportsPanel, KpisPanel } from "@/components/operations-reports";
@@ -29,6 +30,7 @@ const panels = {
   production: ProductionPanel,
   stages: StagesPanel,
   sales: SalesPanel,
+  warehouse: WarehousePanel,
   returns: ReturnsPanel,
   reports: ReportsPanel,
   kpis: KpisPanel,
@@ -62,13 +64,26 @@ export default function OperationsModuleScreen() {
     "batch.finishAndSend",
     "machine.syncApproved",
     "stage.deliver",
+    "sales.save",
+    "sales.send",
+    "sales.approve",
+    "sales.reject",
+    "sales.sendWarehouse",
+    "sales.file",
+    "sales.deliver",
+    "sales.toProduction",
+    "invoice.save",
+    "customer.save",
+    "customer.importBatch",
+    "stock.receive",
+    "collection.save",
   ].includes(lastAction.current);
   const valid = OP_MODULES.includes(module);
   const Panel = valid ? panels[module] : null;
   // Never filter the raw snapshot used for reports, KPIs, corrections or administration.
   const panelSnapshot =
     snapshot &&
-    ["planning", "orders", "production", "stages", "sales", "returns"].includes(
+    ["planning", "orders", "production", "stages", "sales", "warehouse", "returns"].includes(
       module,
     )
       ? operationalSnapshot(snapshot)
@@ -114,7 +129,7 @@ export default function OperationsModuleScreen() {
           panelSnapshot && (
             <Panel
               snapshot={panelSnapshot}
-              {...(["production", "orders"].includes(module)
+              {...(["production", "orders", "sales", "warehouse"].includes(module)
                 ? { accountingSnapshot: snapshot }
                 : {})}
               run={execute}

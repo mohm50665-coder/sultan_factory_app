@@ -29,7 +29,7 @@ export function OrderWarehouseProgress({ record }: { record: OpRecord }) {
         <Text style={styles.text}>
           المخزن:{" "}
           {data.storedPairs != null ? pairsText(Number(data.storedPairs)) : "—"}{" "}
-          · المتبقي من الطلب:{" "}
+          · {record.status === "completed" ? "الفرق عن المطلوب" : "المتبقي من الطلب"}:{" "}
           {data.remainingPairs != null
             ? pairsText(Number(data.remainingPairs))
             : "—"}
@@ -38,6 +38,7 @@ export function OrderWarehouseProgress({ record }: { record: OpRecord }) {
       {record.status === "completed" && data.completedAt ? (
         <Text style={styles.muted}>
           وقت إنهاء الطلب: {time(data.completedAt)}
+          {data.completionBasis === "storage_finished" ? " · انتهت مرحلة التخزين؛ الكميات المعروضة فعلية" : ""}
         </Text>
       ) : null}
     </>

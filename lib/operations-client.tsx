@@ -5,6 +5,7 @@ import type { OpCommand, OpSnapshot } from "@/shared/operations-model";
 import { readApiJson } from "@/lib/api-response";
 import { validateProductionOrderDeletionResponse } from "@/shared/operations-order-cascade-response";
 import { validateStageDeliveryResponse } from "@/shared/operations-stage-delivery-response";
+import { isCommercialCommand, validateCommercialResponse } from "@/shared/operations-commercial-response";
 
 export async function operationsCall<T>(
   endpoint: string,
@@ -34,6 +35,8 @@ export async function operationsCall<T>(
       signal: controller.signal,
     });
     const result = await readApiJson(response);
+    if (session !== await getLocalSessionId())
+      throw new Error("تغير الحساب أثناء الطلب؛ لم تُعرض نتيجة الجلسة السابقة. افتح النموذج من الحساب الحالي مجددًا.");
     if (!response.ok || result.error) {
       const message =
         result.error?.json?.message ||
@@ -118,6 +121,10 @@ export function useOperations() {
           ...command,
           key,
         });
+        if (isCommercialCommand(command.action)) {
+          if (!snapshot) throw new Error("حدّث البيانات قبل تأكيد الإجراء التجاري");
+          validateCommercialResponse(result, { ...command, key }, snapshot);
+        }
         if (command.action === "stage.deliver") {
           if (!snapshot || !result?.snapshot)
             throw new Error(
@@ -186,7 +193,7 @@ export function useOperations() {
             command.action !== "stage.deliver" &&
             result.snapshot.productCatalog === undefined &&
             result.snapshot.permissions?.some((permission: string) =>
-              ["orders", "production"].includes(permission),
+              ["orders", "production", "sales"].includes(permission),
             )
           ) {
             // Idempotent retries intentionally avoid legacy reads in the command transaction.

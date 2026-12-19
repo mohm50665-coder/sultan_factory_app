@@ -547,6 +547,7 @@ describe("production order tracking in actual UI components", () => {
         storedPairs: 24,
         remainingPairs: 7,
         completedAt: actionDate,
+        completionBasis: "storage_finished",
       },
     });
     const content = text(
@@ -557,8 +558,9 @@ describe("production order tracking in actual UI components", () => {
     );
     expect(content).toContain(`المخزن: ${operationsModel.pairsText(24)}`);
     expect(content).toContain(
-      `المتبقي من الطلب: ${operationsModel.pairsText(7)}`,
+      `الفرق عن المطلوب: ${operationsModel.pairsText(7)}`,
     );
+    expect(content).toContain("انتهت مرحلة التخزين؛ الكميات المعروضة فعلية");
     expect(content).toContain(
       `وقت إنهاء الطلب: ${operationsModel.riyadhTime(actionDate)}`,
     );
@@ -664,7 +666,7 @@ describe("production order tracking in actual UI components", () => {
         `المخزن: ${operationsModel.pairsText(order.data.storedPairs)}`,
       );
       expect(content).toContain(
-        `المتبقي من الطلب: ${operationsModel.pairsText(order.data.remainingPairs)}`,
+        `${status === "completed" ? "الفرق عن المطلوب" : "المتبقي من الطلب"}: ${operationsModel.pairsText(order.data.remainingPairs)}`,
       );
       if (status === "completed")
         expect(content).toContain(
