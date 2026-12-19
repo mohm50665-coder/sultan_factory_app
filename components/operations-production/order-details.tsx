@@ -59,7 +59,11 @@ export function OrderDetails({
   });
   const receipt = currentProductionOrderReceipt(snapshot, record);
   const lastSend = timeline
-    .filter((entry) => ["order.submit", "order.send"].includes(entry.action))
+    .filter((entry) =>
+      data.approvalWorkflowVersion === 1
+        ? entry.action === "order.approve"
+        : ["order.submit", "order.send"].includes(entry.action),
+    )
     .at(-1);
   const product = orderTimelineProductValues(data);
   const savedProduct =
@@ -72,10 +76,12 @@ export function OrderDetails({
   return (
     <View style={{ gap: 6 }}>
       <Header record={record} snapshot={snapshot} />
-      {["returned", "filed"].includes(record.status) ? (
+      {["returned", "filed", "pending_approval", "approval_returned"].includes(
+        record.status,
+      ) ? (
         <Text style={styles.text}>
-          {orderLifecycleStatusLabel(record.status)} · لا تنفيذ أو حركة مخزون
-          بهذا القرار.
+          {orderLifecycleStatusLabel(record.status, data)} · لا تنفيذ أو حركة
+          مخزون بهذا القرار.
         </Text>
       ) : null}
       <Text style={styles.text}>
@@ -135,9 +141,8 @@ export function OrderDetails({
         </Text>
       ) : null}
       <Text style={styles.muted}>
-        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} ·{" "}
-        توقيع الإرسال الحالي:{" "}
-        {lastSend?.signature ? "موثق في حدث الإرسال" : "غير مسجل"} · عدد
+        توقيع الأمر: {data.signature ? "موثق" : "غير مسجل"} · توقيع الإرسال
+        الحالي: {lastSend?.signature ? "موثق في حدث الإرسال" : "غير مسجل"} · عدد
         الإرسالات: {data.sendCount ?? 0}
       </Text>
       {Object.entries(product)

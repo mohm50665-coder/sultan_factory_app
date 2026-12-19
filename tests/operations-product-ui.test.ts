@@ -11,6 +11,7 @@ import * as input from "../shared/operations-order-input";
 import * as tracking from "../shared/operations-order-tracking";
 import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
+import * as approval from "../shared/operations-order-approval";
 import * as timeline from "../shared/operations-order-timeline";
 import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as materials from "../shared/operations-materials";
@@ -43,6 +44,13 @@ const manager: OpActor = {
   name: "مدير الإنتاج",
   role: "manager",
   department: "production",
+  isActive: 1,
+};
+const approvalManager: OpActor = {
+  id: 4,
+  name: "مدير التسويق والمبيعات",
+  role: "manager",
+  department: "sales",
   isActive: 1,
 };
 const product = (overrides: Partial<OpRecord> = {}): OpRecord => ({
@@ -103,6 +111,7 @@ const snapshot = (
   events: [],
   permissions: ["orders", "production"],
   staff: [manager],
+  orderApprovalManagers: [approvalManager],
   serverTime: at,
   ...(products ? { productCatalog: products } : {}),
 });
@@ -169,6 +178,7 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-order-tracking": tracking,
     "../../shared/operations-order-quantity": quantity,
     "../../shared/operations-order-receipt": receipt,
+    "../../shared/operations-order-approval": approval,
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-materials": materials,
@@ -237,6 +247,7 @@ function harness(actor: OpActor = admin) {
             "./order-composition",
             "./order-quantity",
             "./order-deletion",
+            "./order-approval",
           ].includes(dependency)
         )
           return load(dependency.slice(2));
@@ -330,7 +341,20 @@ function texts(elements: React.ReactElement<any>[]) {
 function orderForm(actor = admin, current?: OpRecord, products = [product()]) {
   const ui = harness(actor);
   const run = vi.fn(async (command: OpCommand) => ({
-    record: order({ data: command.data }),
+    record: current
+      ? order({ data: command.data })
+      : order({
+          status: "pending_approval",
+          assigneeId: approvalManager.id,
+          data: {
+            ...command.data,
+            approvalWorkflowVersion: 1,
+            approvalCycle: 1,
+            approvalManagerId: approvalManager.id,
+            approvalSubmittedAt: at,
+            productionAssigneeId: manager.id,
+          },
+        }),
   }));
   const props = {
     record: current,
@@ -355,7 +379,7 @@ function orderForm(actor = admin, current?: OpRecord, products = [product()]) {
   const save = async () => {
     button(
       render(),
-      current ? "حفظ التعديل وإرساله لمدير الإنتاج" : "حفظ وإرسال أمر الإنتاج",
+      current ? "حفظ التعديل وإرساله لمدير الإنتاج" : "حفظ وإرسال للتعميد",
     ).props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
@@ -554,7 +578,7 @@ describe("order product selection UI", () => {
   it("prevents nonprivileged free product or sample creation", async () => {
     const form = orderForm(sales);
     form.change("Select", "نوع أمر الإنتاج", "sample");
-    expect(button(form.render(), "حفظ وإرسال أمر الإنتاج").props.disabled).toBe(
+    expect(button(form.render(), "حفظ وإرسال للتعميد").props.disabled).toBe(
       true,
     );
     expect(
@@ -604,6 +628,7 @@ describe("order product selection UI", () => {
     await form.save();
     expect(form.run).not.toHaveBeenCalled();
     form.change("Select", "المنتج المحفوظ", product().id);
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0].data.productVersion).toBe(2);
@@ -625,10 +650,12 @@ describe("order product selection UI", () => {
     form.change("Select", "المقاس", "M");
     form.change("Select", "نوع الخيط 1", "قطن ممشط");
     form.change("Field", "النسبة المئوية 1", "99.99");
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).not.toHaveBeenCalled();
     expect(texts(form.render())).toContain("100%");
     form.change("Field", "النسبة المئوية 1", "100");
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0].data).toMatchObject({
@@ -1303,7 +1330,20 @@ describe("production order review UI", () => {
     const ui = harness(admin);
     const run = vi.fn(
       async (_command: OpCommand): Promise<any> => ({
-        record: confirmedSend(current),
+        record: current
+          ? confirmedSend(current)
+          : order({
+              status: "pending_approval",
+              assigneeId: approvalManager.id,
+              data: {
+                ...order().data,
+                approvalWorkflowVersion: 1,
+                approvalCycle: 1,
+                approvalManagerId: approvalManager.id,
+                approvalSubmittedAt: at,
+                productionAssigneeId: manager.id,
+              },
+            }),
       }),
     );
     const props = {
@@ -1541,7 +1581,6 @@ describe("production order review UI", () => {
     panel.setActor({ ...admin, id: 92 });
     expect(visibleConfirmations(panel.render())).toHaveLength(0);
     panel.setActor(admin);
-    control(panel.render(), "Modal").props.onRequestClose();
     expect(visibleConfirmations(panel.render())).toHaveLength(0);
     expect(panel.run).toHaveBeenCalledOnce();
   });
@@ -1556,7 +1595,7 @@ describe("production order review UI", () => {
     ui.change("Field", "اسم العميل", "عميل");
     ui.change("Field", "رقم الجوال", "0500000000");
     ui.change("Attachments", undefined, order().data.attachments);
-    await ui.press("حفظ وإرسال أمر الإنتاج");
+    await ui.press("حفظ وإرسال للتعميد");
     expect(ui.run).not.toHaveBeenCalled();
     const unsigned = ui.render();
     expect(
@@ -1564,15 +1603,13 @@ describe("production order review UI", () => {
         (element) =>
           element.type === "Notice" && element.props.text === "التوقيع مطلوب",
       ),
-    ).toBeGreaterThan(
-      unsigned.indexOf(button(unsigned, "حفظ وإرسال أمر الإنتاج")),
-    );
+    ).toBeGreaterThan(unsigned.indexOf(button(unsigned, "حفظ وإرسال للتعميد")));
     expect(control(unsigned, "Field", "اسم العميل").props.value).toBe("عميل");
     expect(control(unsigned, "Signature").props.value).toBe("");
     expect(visibleConfirmations(unsigned)).toHaveLength(0);
     ui.change("Signature", undefined, "new-order-signature");
     expect(visibleConfirmations(ui.render())).toHaveLength(0);
-    await ui.press("حفظ وإرسال أمر الإنتاج");
+    await ui.press("حفظ وإرسال للتعميد");
     expect(ui.run).toHaveBeenCalledOnce();
     expect(ui.run.mock.calls[0][0]).toMatchObject({
       action: "order.submit",
@@ -1581,7 +1618,7 @@ describe("production order review UI", () => {
     expect(visibleConfirmations(ui.render())).toHaveLength(1);
     expect(confirmationText(ui.render())).toContain("تم الإرسال");
     expect(confirmationText(ui.render())).toContain(order().reference);
-    expect(confirmationText(ui.render())).toContain(manager.name);
+    expect(confirmationText(ui.render())).toContain(approvalManager.name);
     expect(button(ui.render(), "أمر إنتاج جديد")).toBeDefined();
   });
   it("opens panel send confirmation after a real edited OrderForm save without changing its reference", async () => {
@@ -1641,6 +1678,8 @@ describe("production order review UI", () => {
     expect(form.run).not.toHaveBeenCalled();
     expect(texts(form.render())).toContain("بيان معالجة الملاحظة مطلوب");
     form.change("Field", "بيان معالجة الملاحظة", "تمت مراجعة المقاس");
+    expect(control(form.render(), "Signature").props.value).toBe("");
+    form.change("Signature", undefined, "new-resolution-signature");
     form.run.mockResolvedValueOnce({ record: returned() });
     await form.save();
     expect(control(form.render(), "Signature").props.value).toBe(

@@ -4,6 +4,7 @@ import { directoryRestorationCommands } from "../shared/operations-directory";
 import { validateOrderComposition } from "../shared/operations-order-composition";
 import { operationalBlockers } from "../shared/operations-admin-lifecycle";
 import { isRetiredProductionOrderCommand } from "../shared/operations-order-cascade";
+import { isSalesApprovalManager, productionOrderRequiresApproval } from "../shared/operations-order-approval";
 import {
   imageReference,
   orderMediaForRecord,
@@ -415,6 +416,7 @@ function snapshot(
       role,
       position,
     })),
+    orderApprovalManagers: staff.filter(isSalesApprovalManager).map(person => ({ ...person })),
     permissions: permissionsFor(actor),
     serverTime: new Date().toISOString(),
     ...(productCatalog !== undefined && canReadOperationProductCatalog(actor)
@@ -501,6 +503,23 @@ function validateTargets(
       );
     return target;
   };
+  if (["order.approve", "order.reject"].includes(command.action)) {
+    const target = staff.find(person => person.id === record?.data.approvalManagerId);
+    if (!record || record.kind !== "production_order" || !productionOrderRequiresApproval(record) ||
+      record.status !== "pending_approval" || record.assigneeId !== actor.id ||
+      target?.id !== actor.id || !isSalesApprovalManager(actor) || !isSalesApprovalManager(target))
+      throw new OperationsError("FORBIDDEN", "الاعتماد أو الرفض لمدير التسويق والمبيعات النشط المعيّن والمخوّل فقط");
+  }
+  if (["order.save", "order.submit", "order.send", "sales.toProduction"].includes(command.action)) {
+    if (d.approvalManagerId !== undefined && !isSalesApprovalManager(find(d.approvalManagerId)))
+      throw new OperationsError("BAD_REQUEST", "مدير الاعتماد يجب أن يكون مدير تسويق ومبيعات نشطًا ومخوّلًا");
+    if (d.productionAssigneeId !== undefined && d.productionAssigneeId !== null) {
+      const target = find(d.productionAssigneeId);
+      if (!permissionsFor(target).includes("orders") || !(target.role === "admin" ||
+        (operationDepartment(target) === "production" && ["manager", "supervisor"].includes(target.role))))
+        throw new OperationsError("BAD_REQUEST", "مستلم الإنتاج المقصود ليس مدير إنتاج مفعّلًا ومخوّلًا");
+    }
+  }
   if (command.action === "order.receive" || command.action === "order.return") {
     if (!record || record.kind !== "production_order")
       throw new OperationsError("NOT_FOUND", "أمر الإنتاج غير موجود");
@@ -647,8 +666,8 @@ async function validatePrivateFiles(
       orderAttachments.push(...order.data.attachments);
     }
   };
-  if (["order.save", "order.submit", "order.send"].includes(command.action)) {
-    const attachments = command.action === "order.send"
+  if (["order.save", "order.submit", "order.send", "order.approve"].includes(command.action)) {
+    const attachments = ["order.send", "order.approve"].includes(command.action)
       ? existing?.data.attachments
       : command.data.attachments ?? existing?.data.attachments;
     if (Array.isArray(attachments)) orderAttachments.push(...attachments);
@@ -836,6 +855,7 @@ export async function runOperationsCommand(
       const staff = await activeStaff(tx),
         actor = authenticatedActor(staff, suppliedActor);
       let productionReceiverId: number | undefined;
+      let approvalManagerId: number | undefined;
       let productCatalog: OpRecord[] | undefined;
       let orderMediaFiles: ReadonlyMap<string, OrderMediaFile> | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
@@ -855,22 +875,36 @@ export async function runOperationsCommand(
           canReadOperationProductCatalog(actor)
         )
           productCatalog = await loadProductCatalog(tx, before);
+        const existing = before.records.find((r) => r.id === command.id);
+        const approvalSubmission = ["order.save", "order.submit", "order.send", "sales.toProduction"].includes(command.action) &&
+          (command.action === "sales.toProduction" || !existing || productionOrderRequiresApproval(existing));
+        if (approvalSubmission) {
+          const candidates = staff.filter(isSalesApprovalManager);
+          const explicit = command.data.approvalManagerId;
+          const assigned = candidates.find(person => person.id === existing?.data.approvalManagerId);
+          const target = explicit !== undefined
+            ? candidates.find(person => person.id === explicit)
+            : assigned ?? (candidates.length === 1 ? candidates[0] : undefined);
+          if (!target) throw new OperationsError("BAD_REQUEST", candidates.length > 1
+            ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
+            : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا");
+          approvalManagerId = target.id;
+        }
         if (
-          ["order.submit", "order.send", "sales.toProduction"].includes(
-            command.action,
-          )
+          approvalSubmission || ["order.submit", "order.send", "order.approve"].includes(command.action)
         ) {
           const isDirector = (a: OpActor) =>
-            permissionsFor(a).includes("orders") &&
+            a.isActive === 1 && permissionsFor(a).includes("orders") &&
             (a.role === "admin" ||
               (operationDepartment(a) === "production" &&
                 ["manager", "supervisor"].includes(a.role)));
-          const existing = before.records.find((r) => r.id === command.id);
           const requested =
+            command.data.productionAssigneeId ??
             command.data.assigneeId ??
             command.data.receiverId ??
             (existing?.kind === "production_order"
-              ? (existing.assigneeId ?? undefined)
+              ? (productionOrderRequiresApproval(existing)
+                ? existing.data.productionAssigneeId ?? undefined : existing.assigneeId ?? undefined)
               : undefined);
           const target =
             requested !== undefined
@@ -881,18 +915,19 @@ export async function runOperationsCommand(
                     ["manager", "supervisor"].includes(a.role) &&
                     isDirector(a),
                 );
-          if (!target)
+          if (!target && (!approvalSubmission || requested !== undefined))
             throw new OperationsError(
               "BAD_REQUEST",
               "لا يوجد مدير إنتاج مفعّل؛ عيّن مستلمًا صالحًا",
             );
           // Preserve an existing recipient unless the caller explicitly requests a change.
           // Keep the submitted command and the loaded before-state immutable for retry/persistence checks.
-          productionReceiverId = target.id;
+          productionReceiverId = target?.id;
         }
       }
       const result = applyCommand(before, command, actor, new Date(), {
         productionReceiverId,
+        approvalManagerId,
         productCatalog,
         staff,
         orderMediaFiles,

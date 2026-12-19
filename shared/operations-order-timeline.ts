@@ -19,6 +19,8 @@ export const ORDER_TIMELINE_ACTION_NAMES: Record<string, string> = {
   ...ADMIN_LIFECYCLE_ACTION_NAMES,
   "order.submit": "إرسال أمر الإنتاج إلى المدير",
   "order.send": "إرسال / إعادة إرسال أمر الإنتاج",
+  "order.approve": "تعميد التسويق والمبيعات وإرسال الأمر إلى الإنتاج",
+  "order.reject": "رفض التسويق والمبيعات وإعادة الأمر للمرسل",
   "order.receive": "استلام مدير الإنتاج",
   "order.return": "إعادة أمر الإنتاج إلى منشئه للمعالجة",
   "order.file": "حفظ أمر الإنتاج دون تنفيذ",
@@ -58,7 +60,9 @@ export function productionExecutionValues(
       ? savedPlan
       : null;
   const products =
-    Array.isArray(data.products) && data.products.length ? data.products : [data];
+    Array.isArray(data.products) && data.products.length
+      ? data.products
+      : [data];
   const counts: (number | null)[] = products.flatMap((product: unknown) => [
     numeric(object(product).firstPairs),
     numeric(object(product).secondPairs),
@@ -130,15 +134,24 @@ export function adminLifecycleEventValues(
   };
 }
 
-export function orderLifecycleStatusLabel(status: string, data?: OpData): string {
+export function orderLifecycleStatusLabel(
+  status: string,
+  data?: OpData,
+): string {
   if (status === "sent") {
-    return orderReceiptIsCurrent({ kind: "production_order", status, data: data ?? {} })
+    return orderReceiptIsCurrent({
+      kind: "production_order",
+      status,
+      data: data ?? {},
+    })
       ? "تم الاستلام والحفظ"
       : "مرسل — بانتظار الاستلام والموافقة";
   }
   return (
     {
       draft: "مسودة",
+      pending_approval: "بانتظار تعميد مدير التسويق والمبيعات",
+      approval_returned: "مرفوض من التسويق — معاد للمرسل دون تنفيذ",
       returned: "تم الحفظ بدون تنفيذ",
       filed: "محفوظ دون تنفيذ",
       completed: "منتهي",
@@ -162,6 +175,39 @@ export function orderSignatureHtml(value: unknown): string {
       : "غير مسجل";
 }
 
+/** Per-delivery quantities and defect reason come from the same immutable source event. */
+export function stageSettlementEventValues(
+  event: OpEvent,
+): Record<string, string | number | null> {
+  if (
+    event.recordKind !== "stage" ||
+    event.action !== "stage.deliver" ||
+    event.snapshot._status === "pending"
+  )
+    return {};
+  const command = object(event.snapshot._command);
+  const input =
+    command.action === event.action && command.id === event.recordId
+      ? object(command.data)
+      : {};
+  const explicitlyUndamaged =
+    Object.hasOwn(input, "damagedFirstPairs") &&
+    Object.hasOwn(input, "damagedSecondPairs") &&
+    numeric(input.damagedFirstPairs) === 0 &&
+    numeric(input.damagedSecondPairs) === 0;
+  return {
+    "تسليم نخب أول (زوج)": numeric(input.firstPairs),
+    "تسليم نخب ثاني (زوج)": numeric(input.secondPairs),
+    "تالف نخب أول (زوج)": numeric(input.damagedFirstPairs),
+    "تالف نخب ثاني (زوج)": numeric(input.damagedSecondPairs),
+    "تحويل نخب أول إلى نخب ثاني (زوج)": numeric(input.convertPairs),
+    "سبب التالف": explicitlyUndamaged
+      ? null
+      : (string(input.damageReason) ?? string(event.snapshot.damageReason)),
+    "إجمالي التالف التراكمي (زوج)": numeric(event.snapshot.damagedPairs),
+  };
+}
+
 /** Decision fields are whitelisted from this immutable event only, never current order data. */
 export function orderTimelineDecisionValues(
   event: OpEvent,
@@ -171,7 +217,32 @@ export function orderTimelineDecisionValues(
   const filed = event.action === "order.file";
   const received = event.action === "order.receive";
   const sent = ["order.submit", "order.send"].includes(event.action);
+  const submittedForApproval = sent && data.approvalWorkflowVersion === 1;
+  const approved = event.action === "order.approve";
+  const rejected = event.action === "order.reject";
   return {
+    "جهة الإرسال": submittedForApproval
+      ? "مدير التسويق والمبيعات للتعميد"
+      : approved
+        ? "مدير الإنتاج بعد التعميد"
+        : null,
+    "دورة التعميد":
+      data.approvalWorkflowVersion === 1 ? numeric(data.approvalCycle) : null,
+    "وقت الإرسال للتعميد": submittedForApproval ? event.at : null,
+    "المرسل للتعميد": submittedForApproval ? event.actorName : null,
+    "مدير التعميد المعيّن": submittedForApproval
+      ? numeric(data.approvalManagerId)
+      : null,
+    "وقت التعميد": approved ? event.at : null,
+    "مسؤول التعميد": approved ? event.actorName : null,
+    "إصدار الأمر المعتمد": approved ? numeric(data.approvedVersion) : null,
+    "ملاحظات التعميد": approved ? string(data.approvalNotes) : null,
+    "سبب رفض التسويق والمبيعات": rejected
+      ? string(data.approvalReturnReason)
+      : null,
+    "ملاحظات رفض التسويق": rejected ? string(data.approvalReturnNotes) : null,
+    "وقت رفض التسويق": rejected ? event.at : null,
+    "المعيد من التسويق": rejected ? event.actorName : null,
     "سبب الإعادة": returned ? string(data.returnReason) : null,
     "ملاحظات الإعادة": returned ? string(data.returnNotes) : null,
     المعيد: returned ? event.actorName : null,
@@ -188,6 +259,7 @@ export function orderTimelineDecisionValues(
     "وقت الحفظ دون تنفيذ": filed ? event.at : null,
     "مسؤول الحفظ دون تنفيذ": filed ? event.actorName : null,
     "ملاحظات الاستلام": received ? string(data.receiptNotes) : null,
+    ...stageSettlementEventValues(event),
     ...adminLifecycleEventValues(event),
   };
 }
@@ -438,7 +510,11 @@ export function buildProductionOrderTimeline(
       recordKind: record.kind,
       reference: record.reference,
       action: event.action,
-      actionLabel: ORDER_TIMELINE_ACTION_NAMES[event.action],
+      actionLabel:
+        data.approvalWorkflowVersion === 1 &&
+        ["order.submit", "order.send"].includes(event.action)
+          ? "إرسال أمر الإنتاج إلى التسويق والمبيعات للتعميد"
+          : ORDER_TIMELINE_ACTION_NAMES[event.action],
       at: event.at,
       actorId: event.actorId,
       actorName: event.actorName,
@@ -528,7 +604,9 @@ export function currentProductionOrderReceipt(
     order.kind !== "production_order" ||
     isProductionOrderCascadeDeleted(order) ||
     !order.data.receivedAt ||
-    ["returned", "filed"].includes(order.status) ||
+    ["returned", "filed", "pending_approval", "approval_returned"].includes(
+      order.status,
+    ) ||
     order.data.returnPending === true
   )
     return null;
@@ -545,6 +623,8 @@ export function currentProductionOrderReceipt(
         [
           "order.submit",
           "order.send",
+          "order.approve",
+          "order.reject",
           "order.save",
           "order.return",
           "order.file",

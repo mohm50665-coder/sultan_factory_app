@@ -67,7 +67,8 @@ function harness(initial = EMPTY_OP_STATE()) {
       ...(current ? { id: current.id, version: current.version } : {}),
     };
     const result = applyCommand(state, command, actor, at, {
-      staff: [admin, production, { ...store, role: "manager" }],
+      staff: [admin, production, marketing, { ...store, role: "manager" }],
+      productionReceiverId: current?.data.productionAssigneeId ?? production.id,
     });
     state = result.state;
     return result.record!;
@@ -116,6 +117,7 @@ function setupBatch(
     order,
     production,
   );
+  h.run("order.approve", { signature }, order, marketing);
   h.run("order.receive", { signature }, order, production);
   const batch = h.run(
     "batch.start",
@@ -305,6 +307,7 @@ describe("operations engine", () => {
       undefined,
       production,
     );
+    h.run("order.approve", { signature }, order, marketing);
     h.run("order.receive", { signature }, order, production);
     const yarn = h.run(
       "yarn.save",
@@ -592,12 +595,20 @@ describe("operations engine", () => {
   it("conserves first/second conversion, damage and repeated partial handovers", () => {
     const h = harness();
     const batch = setupBatch(h, "رياضي", 10, 2);
-    const r = h.state.records.find((x) => x.kind === "stage")!;
+    let r = h.state.records.find((x) => x.kind === "stage")!;
+    for (const name of ["rosso", "qalb", "kawiya"]) {
+      const worker = { id: 10, name, role: "user", department: name, isActive: 1 };
+      h.run("stage.receive", { signature }, r, worker);
+      h.run("stage.deliver", {
+        firstPairs: 10, secondPairs: 2, receiverId: 10, signature,
+      }, r, worker);
+      r = h.state.records.find((x) => x.kind === "stage" && x.data.sourceId === r.id)!;
+    }
     const worker = {
       id: 10,
       name: "عامل",
       role: "user",
-      department: "rosso",
+      department: "inspection",
       isActive: 1,
     };
     h.run("stage.receive", { signature }, r, worker);
@@ -609,6 +620,7 @@ describe("operations engine", () => {
         damagedFirstPairs: 1,
         damagedSecondPairs: 0,
         convertPairs: 2,
+        damageReason: "عيب في النسيج أثناء الفحص",
         receiverId: 11,
         signature,
       },
@@ -651,7 +663,7 @@ describe("operations engine", () => {
     expect(current.status).toBe("delivered");
     expect(
       h.state.records
-        .filter((x) => x.kind === "stage" && x.data.stage === "qalb")
+        .filter((x) => x.kind === "stage" && x.data.stage === "packing")
         .reduce((sum, x) => sum + x.data.firstPairs + x.data.secondPairs, 0),
     ).toBe(11);
     expect(batch.data.wastePercentage).toBeNull();
@@ -696,6 +708,7 @@ describe("operations engine", () => {
     const start = () => {
       const order = h.run("order.save", orderData("رياضي", 1));
       h.run("order.send", { signature, assigneeId: admin.id }, order);
+      h.run("order.approve", { signature }, order, marketing);
       h.run("order.receive", { signature }, order);
       return h.run("batch.start", {
         machineId: machine.id,
@@ -744,6 +757,7 @@ describe("operations engine", () => {
     for (let i = 0; i < 6; i++) {
       const order = h.run("order.save", { ...orderData("رياضي", 1), name: `منتج-${i}` });
       h.run("order.send", { signature, assigneeId: admin.id }, order);
+      h.run("order.approve", { signature }, order, marketing);
       h.run("order.receive", { signature }, order);
       if (i === 5) {
         sixth = order;
@@ -800,6 +814,7 @@ describe("operations engine", () => {
       shift = h.run("shift.save", { name: "S" }),
       order = h.run("order.save", orderData("رياضي", 10));
     h.run("order.send", { signature, assigneeId: admin.id }, order);
+    h.run("order.approve", { signature }, order, marketing);
     h.run("order.receive", { signature }, order);
     const batch = h.run("batch.start", {
       machineId: machine.id,
@@ -1009,6 +1024,7 @@ describe("operations engine", () => {
       undefined,
       production,
     );
+    h.run("order.approve", { signature }, order, marketing);
     h.run("order.receive", { signature }, order, production);
     const yarn = h.run(
       "yarn.save",
@@ -1267,6 +1283,7 @@ function shortagePath(h: ReturnType<typeof harness>) {
       pairs: 6,
       type: "رياضي",
       dueAt: "2026-12-20T11:30:00.000Z",
+      yarnComposition: orderData().yarnComposition,
       attachments: orderData().attachments,
     },
     sale,
@@ -1276,6 +1293,7 @@ function shortagePath(h: ReturnType<typeof harness>) {
     (r) => r.kind === "production_order" && r.data.salesOrderId === sale.id,
   )!;
   h.run("order.send", { signature, assigneeId: admin.id }, order);
+  h.run("order.approve", { signature }, order, marketing);
   h.run("order.receive", { signature }, order);
   const machine = h.run("machine.save", { name: "SHORTAGE-M" });
   const shift = h.run("shift.save", { name: "SHORTAGE-S" });
@@ -1653,10 +1671,13 @@ describe("confirmed correction and identity acceptance", () => {
       ),
     ).toBe(true);
   });
-  it("safely amends future order/yarn quantities while preserving old production, issued and received effects", () => {
+  it("safely amends legacy order/yarn quantities while preserving old production, issued and received effects", () => {
     const h = harness(),
       batch = setupBatch(h, "رياضي", 994, 6),
       order = h.state.records.find((r) => r.id === batch.data.orderId)!;
+    // This branch deliberately exercises pre-approval historical records only.
+    // Marked orders are covered by approval-domain's explicit stale-approval amendment denial.
+    delete order.data.approvalWorkflowVersion;
     const correction = h.run(
       "record.correct",
       {

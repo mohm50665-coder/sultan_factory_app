@@ -45,6 +45,7 @@ const unrelated: OpActor = {
   department: "sales",
   isActive: 1,
 };
+const reviewer: OpActor = { id: 5, name: "مراجع صور معزول", role: "manager", department: "sales", isActive: 1 };
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
 const original = {
   key: "private/operations/1/order-original.png",
@@ -148,7 +149,7 @@ describe.skipIf(!isolated)(
         .split(";")
         .filter((part) => part.trim()))
         await pool.query(statement);
-      for (const person of [admin, director, rosso, unrelated])
+      for (const person of [admin, director, rosso, unrelated, reviewer])
         await pool.query(
           "INSERT INTO users(id,openId,name,username,email,password,role,department,isActive) VALUES (?,?,?,?,?,?,?,?,?)",
           [
@@ -242,7 +243,8 @@ describe.skipIf(!isolated)(
       return result;
     }
     async function setup() {
-      const order = (await run("order.submit", orderData())).record!;
+      let order = (await run("order.submit", orderData())).record!;
+      order = (await run("order.approve", { signature }, order, reviewer)).record!;
       await run("order.receive", { signature }, order, director);
       const machine = (await run("machine.save", { name: "RS1" })).record!;
       const shift = (await run("shift.save", { name: "صباحية" })).record!;
@@ -270,7 +272,7 @@ describe.skipIf(!isolated)(
         version: 1,
         orderId: f.order.id,
         reference: f.order.reference,
-        orderVersion: 1,
+        orderVersion: f.order.version,
         sendCount: 1,
         image: original,
         document: pdf,
@@ -431,6 +433,7 @@ describe.skipIf(!isolated)(
           f.order,
         )
       ).record!;
+      await run("order.approve", { signature }, order, reviewer);
       await run("order.receive", { signature }, order, director);
       const batch = await f.start();
       expect(batch.data.orderMediaSnapshot).toMatchObject({

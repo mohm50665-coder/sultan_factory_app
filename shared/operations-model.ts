@@ -153,7 +153,12 @@ export interface OpSnapshot extends OpState {
     department?: string | null;
     role: string;
     position?: string | null;
+    isActive?: number;
+    allowedSections?: unknown;
+    toolPermissions?: unknown;
   }[];
+  /** Authoritative active approvers, including their current operations permission claims. */
+  orderApprovalManagers?: OpSnapshot["staff"];
   permissions: OpModule[];
   serverTime: string;
 }

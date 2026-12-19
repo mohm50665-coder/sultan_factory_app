@@ -48,6 +48,8 @@ export default function OperationsModuleScreen() {
   const panelConfirmedAction = [
     "order.submit",
     "order.send",
+    "order.approve",
+    "order.reject",
     "order.deleteCascade",
     "record.delete",
     "record.disable",
@@ -59,6 +61,7 @@ export default function OperationsModuleScreen() {
     "batch.startGroup",
     "batch.finishAndSend",
     "machine.syncApproved",
+    "stage.deliver",
   ].includes(lastAction.current);
   const valid = OP_MODULES.includes(module);
   const Panel = valid ? panels[module] : null;

@@ -40,6 +40,13 @@ import {
 } from "./operations-admin-lifecycle";
 import { orderReceiptIsCurrent } from "./operations-order-receipt";
 import {
+  isSalesApprovalManager,
+  productionOrderRequiresApproval,
+  productionOrderApprovalIsCurrent,
+  SALES_APPROVAL_DEPARTMENT_ALIASES,
+  operationsSignatureError,
+} from "./operations-order-approval";
+import {
   executeProductionOrderDeletion,
   isProductionOrderCascadeDeleted,
   isRetiredProductionOrderCommand,
@@ -104,10 +111,7 @@ const aliases: Record<string, string> = {
   الإنتاج: "production",
   machines: "production",
   المكائن: "production",
-  المبيعات: "sales",
-  التسويق: "sales",
-  marketing: "sales",
-  representative: "sales",
+  ...SALES_APPROVAL_DEPARTMENT_ALIASES,
   المستودع: "warehouse",
   المستودعات: "warehouse",
   التخزين: "storage",
@@ -252,6 +256,12 @@ function canSee(r: OpRecord, a: OpActor): boolean {
   if (r.kind === "product")
     return permissionsFor(a).some((p) => p === "orders" || p === "production");
   if (!permissionsFor(a).includes(modules[r.kind])) return false;
+  if (r.kind === "production_order" && productionOrderRequiresApproval(r)) {
+    if (r.ownerId === a.id ||
+      (r.data.approvalManagerId === a.id && isSalesApprovalManager(a))) return true;
+    if (!productionOrderApprovalIsCurrent(r) || r.status === "filed" ||
+      ["pending_approval", "approval_returned"].includes(r.status)) return false;
+  }
   if (r.kind === "machine" || r.kind === "shift") return true;
   if (r.ownerId === a.id || r.assigneeId === a.id) return true;
   if (r.kind === "stage" || r.kind === "label") return productionManager(a);
@@ -391,32 +401,9 @@ function date(value: unknown, field: string): string {
   return v;
 }
 export function validateOperationsSignature(value: unknown): string {
-  const v = text(value, "التوقيع", 500_000);
-  if (/^data:image\/(png|jpe?g);base64,[A-Za-z0-9+/]+={0,2}$/.test(v)) return v;
-  check(
-    v.startsWith("data:image/svg+xml;charset=utf-8,"),
-    "صيغة التوقيع غير آمنة",
-  );
-  let svg: string;
-  try {
-    svg = decodeURIComponent(v.slice(v.indexOf(",") + 1));
-  } catch {
-    return fail("صيغة التوقيع غير صالحة");
-  }
-  check(/^<svg\b[\s\S]*<\/svg>\s*$/.test(svg), "صيغة التوقيع غير صالحة");
-  check(
-    !/<\s*(?:script|foreignObject|iframe|object|embed|image|use|style|animate|set)\b|\bon\w+\s*=|(?:href|src|style|xml:base)\s*=|url\s*\(|<!|<\?|[\u0000-\u0008\u000b\u000c\u000e-\u001f]/i.test(
-      svg,
-    ),
-    "التوقيع يحتوي محتوى غير آمن",
-  );
-  check(
-    !/<\/?(?!svg\b|path\b|rect\b|g\b|polyline\b|line\b|circle\b|ellipse\b)[a-z][^>]*>/i.test(
-      svg,
-    ),
-    "التوقيع يحتوي عناصر غير مسموحة",
-  );
-  return v;
+  const error = operationsSignatureError(value);
+  if (error) fail(error);
+  return (value as string).trim();
 }
 /** Same raster signatures as the private upload service; no SVG, URLs or MIME-only masquerading. */
 export function isSafeOperationsInlineRaster(value: unknown): value is string {
@@ -765,6 +752,8 @@ const actionKinds: Record<string, RecordKind> = {
   "order.save": "production_order",
   "order.submit": "production_order",
   "order.send": "production_order",
+  "order.approve": "production_order",
+  "order.reject": "production_order",
   "order.deleteCascade": "production_order",
   "order.receive": "production_order",
   "order.return": "production_order",
@@ -818,6 +807,21 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
       "إدارة الحذف والتعطيل وإعادة التفعيل للأدمن النشط فقط",
       "FORBIDDEN",
     );
+    return;
+  }
+  if (action === "order.approve" || action === "order.reject") {
+    check(!!r && productionOrderRequiresApproval(r) &&
+      r.status === "pending_approval" && r.assigneeId === a.id &&
+      r.data.approvalManagerId === a.id && isSalesApprovalManager(a),
+      "اعتماد أو رفض أمر الإنتاج لمدير التسويق والمبيعات النشط المعيّن والمخوّل فقط",
+      "FORBIDDEN");
+    return;
+  }
+  if (r && productionOrderRequiresApproval(r) &&
+    ["order.save", "order.submit", "order.send"].includes(action)) {
+    check(admin(a) || r.ownerId === a.id,
+      "تعديل وإعادة إرسال أمر الاعتماد للمنشئ أو الأدمن فقط", "FORBIDDEN");
+    check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
     return;
   }
   if (action === "order.receive" || action === "order.return") {
@@ -976,6 +980,8 @@ export function applyCommand(
   options: ProductionCommandOptions & {
     /** Authoritative private-file metadata supplied only by the locked repository. */
     orderMediaFiles?: ReadonlyMap<string, OrderMediaFile>;
+    /** Resolved from the authoritative directory inside the repository transaction. */
+    approvalManagerId?: number;
   } = {},
 ): ProductionCommandResult {
   check(command && typeof command === "object", "الأمر غير صالح");
@@ -1379,7 +1385,7 @@ export function applyCommand(
       (x) => x.orderId === orderId || x.recordId === orderId,
     );
   const orderNeedsResolution = (r: OpRecord) =>
-    r.status === "returned" || r.data.returnPending === true;
+    r.status === "returned" || r.status === "approval_returned" || r.data.returnPending === true;
   const resolveOrderReturn = (data: OpData, notes: string) => {
     Object.assign(data, {
       resolutionNotes: notes,
@@ -1397,6 +1403,59 @@ export function applyCommand(
       "تغيير مستلم أمر الإنتاج للمنشئ أو الأدمن فقط",
       "FORBIDDEN",
     );
+  };
+  const invalidateOrderApproval = (data: OpData) => {
+    for (const field of ["approvedAt", "approvedBy", "approvedByName", "approvalSignature",
+      "approvalNotes", "approvedCycle", "approvedVersion"]) delete data[field];
+  };
+  const submitOrderApproval = (order: OpRecord) => {
+    const candidates = (options.staff ?? []).filter(isSalesApprovalManager);
+    const requested = d.approvalManagerId ?? options.approvalManagerId ?? order.data.approvalManagerId;
+    const target = requested !== undefined
+      ? candidates.find(person => person.id === requested)
+      : candidates.length === 1 ? candidates[0] : undefined;
+    check(target, candidates.length > 1 && requested === undefined
+      ? "يوجد أكثر من مدير تسويق ومبيعات مؤهل؛ اختر مدير الاعتماد"
+      : "لا يوجد مدير تسويق ومبيعات مفعّل ومخوّل؛ اختر مدير اعتماد صالحًا");
+    const requestedProduction = d.productionAssigneeId ?? d.assigneeId ?? d.receiverId ??
+      options.productionReceiverId ?? order.data.productionAssigneeId ?? null;
+    if (requestedProduction !== null) {
+      positiveId(requestedProduction);
+      const receiver = options.staff?.find(person => person.id === requestedProduction &&
+        person.isActive === 1 && permissionsFor(person).includes("orders") &&
+        (admin(person) || productionManager(person)));
+      check(receiver, "مدير الإنتاج المقصود غير مفعّل أو غير مخوّل");
+    }
+    invalidateOrderReceipt(order.data);
+    invalidateOrderApproval(order.data);
+    Object.assign(order.data, {
+      approvalWorkflowVersion: 1,
+      approvalCycle: (order.data.approvalCycle ?? 0) + 1,
+      approvalManagerId: target.id,
+      productionAssigneeId: requestedProduction,
+      approvalSubmittedAt: at,
+      approvalSubmittedBy: actor.id,
+      approvalSubmittedByName: actor.name,
+    });
+    order.status = "pending_approval";
+    order.assigneeId = target.id;
+  };
+  const validateApprovalOrder = (order: OpRecord) => {
+    const actual = clone(order.data);
+    product(actual);
+    check(pairs(actual.pairs) > 0, "كمية الأمر مطلوبة");
+    check(["warehouse", "representative", "custom"].includes(actual.source), "مصدر الطلب غير صالح");
+    check(["product", "sample"].includes(actual.orderKind), "نوع أمر الإنتاج غير صالح");
+    requestedReceiptAt(actual.dueAt);
+    productionOrderCustomer(actual);
+    validateOperationsSignature(actual.signature);
+    attachments(actual, true);
+    try { validateOrderComposition(actual.yarnComposition); }
+    catch (error) { fail(error instanceof Error ? error.message : "استكمل تركيبة الخيوط 100%"); }
+    if (actual.colorNumber !== undefined)
+      check(typeof actual.colorNumber === "string" && actual.colorNumber.length <= 100, "رقم اللون غير صالح");
+    if (actual.instructions !== undefined)
+      check(typeof actual.instructions === "string" && actual.instructions.length <= 4000, "تعليمات التنفيذ غير صالحة");
   };
   const movement = (
     r: OpRecord,
@@ -1508,6 +1567,8 @@ export function applyCommand(
         deliveredFirstPairs: 0,
         deliveredSecondPairs: 0,
         damagedPairs: 0,
+        damagedFirstPairs: 0,
+        damagedSecondPairs: 0,
         convertedPairs: 0,
         remainingFirstPairs: first,
         remainingSecondPairs: second,
@@ -1851,8 +1912,9 @@ export function applyCommand(
     );
   } else if (a === "order.save" || a === "order.submit") {
     const needsResolution = !!record && orderNeedsResolution(record);
+    const requiresApproval = !record || productionOrderRequiresApproval(record);
     if (record) {
-      status(record, ["draft", "sent", "returned"]);
+      status(record, ["draft", "sent", "returned", "pending_approval", "approval_returned"]);
       check(
         !orderHasEffects(record.id),
         "لا يمكن تعديل أمر له آثار إنتاج أو صرف",
@@ -1861,7 +1923,7 @@ export function applyCommand(
     }
     signed();
     const resolutionNotes =
-      needsResolution && a === "order.submit"
+      needsResolution && (a === "order.submit" || requiresApproval)
         ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000)
         : undefined;
     check(
@@ -1983,7 +2045,10 @@ export function applyCommand(
     record = save("production_order", data);
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
-    if (a === "order.submit") {
+    if (requiresApproval) {
+      if (resolutionNotes !== undefined) resolveOrderReturn(record.data, resolutionNotes);
+      submitOrderApproval(record);
+    } else if (a === "order.submit") {
       const receiverId = positiveId(
         d.assigneeId ?? d.receiverId ?? options.productionReceiverId,
       );
@@ -1997,7 +2062,7 @@ export function applyCommand(
     } else if (needsResolution) record.data.returnPending = true;
     record.data.orderMediaSnapshot = orderSnapshot(record);
   } else if (a === "order.send") {
-    status(record!, ["draft", "sent", "returned"]);
+    status(record!, ["draft", "sent", "returned", "pending_approval", "approval_returned"]);
     check(
       !orderHasEffects(record!.id),
       "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف",
@@ -2007,25 +2072,74 @@ export function applyCommand(
     const resolutionNotes = orderNeedsResolution(record!)
       ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000)
       : undefined;
-    const receiverId = positiveId(
+    const requiresApproval = productionOrderRequiresApproval(record!);
+    const receiverId = requiresApproval ? undefined : positiveId(
       d.assigneeId ??
         d.receiverId ??
         options.productionReceiverId ??
         record!.assigneeId,
     );
-    authorizeOrderRecipientChange(record!, receiverId);
+    if (receiverId !== undefined) authorizeOrderRecipientChange(record!, receiverId);
     touch(record!);
     invalidateOrderReceipt(record!.data);
     if (resolutionNotes !== undefined)
       resolveOrderReturn(record!.data, resolutionNotes);
     record!.data.signature = d.signature;
-    record!.data.sentAt = at;
-    record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
-    record!.status = "sent";
-    record!.assigneeId = receiverId;
+    if (requiresApproval) submitOrderApproval(record!);
+    else {
+      record!.data.sentAt = at;
+      record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
+      record!.status = "sent";
+      record!.assigneeId = receiverId!;
+    }
     record!.data.orderMediaSnapshot = orderSnapshot(record!);
+  } else if (a === "order.approve" || a === "order.reject") {
+    status(record!, ["pending_approval"]);
+    check(record!.data.approvalWorkflowVersion === 1 &&
+      Number.isSafeInteger(record!.data.approvalCycle) && record!.data.approvalCycle > 0,
+      "دورة اعتماد أمر الإنتاج غير صالحة", "CONFLICT");
+    check(!orderHasEffects(record!.id), "لا يمكن اتخاذ قرار اعتماد لأمر له آثار إنتاج أو صرف", "CONFLICT");
+    check(Object.keys(d).every(key => (a === "order.approve"
+      ? ["signature", "notes"] : ["signature", "reason", "notes"]).includes(key)),
+      "قرار الاعتماد يقبل التوقيع والملاحظات وسبب الرفض فقط");
+    signed();
+    const notes = orderNotes(d.notes, "ملاحظات الاعتماد");
+    if (a === "order.approve") {
+      validateApprovalOrder(record!);
+      const receiverId = positiveId(options.productionReceiverId ?? record!.data.productionAssigneeId);
+      const receiver = options.staff?.find(person => person.id === receiverId && person.isActive === 1 &&
+        permissionsFor(person).includes("orders") && (admin(person) || productionManager(person)));
+      check(receiver, "مستلم أمر الإنتاج ليس مدير إنتاج مفعّلًا ومخوّلًا");
+      const approvedVersion = record!.version;
+      touch(record!);
+      Object.assign(record!.data, {
+        approvedAt: at, approvedBy: actor.id, approvedByName: actor.name,
+        approvalSignature: d.signature, approvalNotes: notes,
+        approvedCycle: record!.data.approvalCycle, approvedVersion,
+        productionAssigneeId: receiverId,
+        sentAt: at, sendCount: (record!.data.sendCount ?? 0) + 1,
+      });
+      invalidateOrderReceipt(record!.data);
+      record!.status = "sent";
+      record!.assigneeId = receiverId;
+      record!.data.orderMediaSnapshot = orderSnapshot(record!);
+    } else {
+      const reason = text(d.reason, "سبب رفض اعتماد أمر الإنتاج", 4000);
+      touch(record!);
+      invalidateOrderApproval(record!.data);
+      invalidateOrderReceipt(record!.data);
+      Object.assign(record!.data, {
+        approvalReturnReason: reason, approvalReturnNotes: notes,
+        approvalReturnedAt: at, approvalReturnedBy: actor.id,
+        approvalReturnedByName: actor.name, approvalReturnSignature: d.signature,
+        approvalReturnedCycle: record!.data.approvalCycle,
+      });
+      record!.status = "approval_returned";
+      record!.assigneeId = record!.ownerId;
+    }
   } else if (a === "order.receive") {
     status(record!, ["sent"]);
+    check(productionOrderApprovalIsCurrent(record!), "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية قبل استلام الإنتاج", "CONFLICT");
     check(
       !orderNeedsResolution(record!),
       "يجب معالجة الأمر المعاد وإعادة إرساله قبل الاستلام",
@@ -2060,8 +2174,9 @@ export function applyCommand(
       "CONFLICT",
     );
     if (
-      !record!.data.productId ||
-      /^legacy-product-\d+$/.test(record!.data.productId)
+      !productionOrderRequiresApproval(record!) &&
+      (!record!.data.productId ||
+      /^legacy-product-\d+$/.test(record!.data.productId))
     ) {
       for (const field of PRODUCT_IDENTITY_FIELDS)
         if (d[field] !== undefined && record!.data[field] !== undefined)
@@ -2111,6 +2226,7 @@ export function applyCommand(
     });
   } else if (a === "order.return") {
     status(record!, ["sent"]);
+    check(productionOrderApprovalIsCurrent(record!), "يلزم اعتماد التسويق والمبيعات لنسخة الأمر الحالية", "CONFLICT");
     check(
       !orderNeedsResolution(record!),
       "تمت إعادة الإرسال الحالي بالفعل",
@@ -2146,7 +2262,7 @@ export function applyCommand(
       returnPending: true,
     });
   } else if (a === "order.file") {
-    status(record!, ["returned"]);
+    status(record!, ["returned", "approval_returned"]);
     check(
       !orderHasEffects(record!.id),
       "لا يمكن حفظ أمر له آثار إنتاج أو صرف دون تنفيذ",
@@ -2156,6 +2272,10 @@ export function applyCommand(
     signed();
     touch(record!);
     invalidateOrderReceipt(record!.data);
+    if (record!.status === "approval_returned") {
+      record!.data.filingStage = "approval";
+      invalidateOrderApproval(record!.data);
+    }
     record!.status = "filed";
     Object.assign(record!.data, {
       filingReason,
@@ -3006,6 +3126,22 @@ export function applyCommand(
       convert = pairs(d.convertPairs ?? 0);
     const data = record!.data;
     check(
+      convert === 0 || data.stage === "inspection",
+      "التحويل من النخب الأول إلى الثاني متاح في مرحلة الفحص فقط",
+    );
+    check(
+      d.damageReason === undefined ||
+        (typeof d.damageReason === "string" &&
+          d.damageReason.length <= 2000 &&
+          !/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(d.damageReason)),
+      "سبب التالف يجب أن يكون نصًا صالحًا لا يتجاوز 2000 حرف",
+    );
+    const damageReason = (d.damageReason ?? "").trim();
+    check(
+      damageFirst + damageSecond === 0 || damageReason.length > 0,
+      "سبب التالف مطلوب عند تسجيل تالف النخب الأول أو الثاني",
+    );
+    check(
       first + damageFirst + convert <= data.remainingFirstPairs &&
         second + damageSecond <= data.remainingSecondPairs + convert,
       "الكميات تتجاوز المتبقي؛ التحويل يحفظ مجموع الأزواج",
@@ -3033,8 +3169,21 @@ export function applyCommand(
     data.remainingSecondPairs += convert - second - damageSecond;
     data.deliveredFirstPairs += first;
     data.deliveredSecondPairs += second;
+    // These are complete cumulative grade totals, not totals since this upgrade.
+    // Legacy aggregate-only damage cannot be split honestly: keep both grades unknown
+    // (null). A known zero aggregate is the only safe missing-counter baseline.
+    const previousDamageFirst = data.damagedFirstPairs ?? (data.damagedPairs === 0 ? 0 : null);
+    const previousDamageSecond = data.damagedSecondPairs ?? (data.damagedPairs === 0 ? 0 : null);
+    const knownDamageGrades = Number.isSafeInteger(previousDamageFirst) &&
+      previousDamageFirst >= 0 && Number.isSafeInteger(previousDamageSecond) &&
+      previousDamageSecond >= 0 && previousDamageFirst + previousDamageSecond === data.damagedPairs;
+    data.damagedFirstPairs = knownDamageGrades ? previousDamageFirst + damageFirst : null;
+    data.damagedSecondPairs = knownDamageGrades ? previousDamageSecond + damageSecond : null;
     data.damagedPairs += damageFirst + damageSecond;
     data.convertedPairs += convert;
+    // Current delivery only. Immutable event snapshots retain their own trimmed reason;
+    // _command.data retains the exact submitted payload for audit/idempotent retries.
+    data.damageReason = damageFirst + damageSecond > 0 ? damageReason : "";
     data.deliverySignature = d.signature;
     data.deliveredAt = at;
     record!.status =
@@ -3326,7 +3475,8 @@ export function applyCommand(
         (x) =>
           x.kind === "production_order" &&
           x.data.salesOrderId === record!.id &&
-          x.data.salesLineIndex === index,
+          x.data.salesLineIndex === index &&
+          !(productionOrderRequiresApproval(x) && x.status === "filed" && x.data.filingStage === "approval"),
       )
       .reduce((sum, x) => sum + x.data.pairs, 0);
     const deficit = Math.max(
@@ -3376,6 +3526,9 @@ export function applyCommand(
         name: line.name,
         size: line.size,
         color: line.color,
+        colorNumber: line.colorNumber ?? "",
+        ...(d.yarnComposition !== undefined ? { yarnComposition: validateOrderComposition(d.yarnComposition) } : {}),
+        orderKind: "product",
         pairs: count,
         type: d.type,
         source: "representative",
@@ -3397,12 +3550,12 @@ export function applyCommand(
           "grade",
         ]),
         planId: record!.data.planId,
-        sentAt: at,
-        sendCount: 1,
       },
-      "sent",
-      options.productionReceiverId ?? null,
+      "pending_approval",
     );
+    submitOrderApproval(shortageOrder);
+    shortageOrder.data.orderNumber = shortageOrder.reference;
+    shortageOrder.data.orderDate = shortageOrder.createdAt;
     shortageOrder.data.orderMediaSnapshot = orderSnapshot(shortageOrder);
   } else if (a === "collection.save") {
     check(
@@ -3699,6 +3852,9 @@ export function applyCommand(
         );
       }
     } else if (original.kind === "production_order") {
+      check(!productionOrderRequiresApproval(original),
+        "تصحيح الأمر الخاضع لاعتماد التسويق من هذا الفرع غير مدعوم؛ عدّله وأعده للاعتماد قبل الآثار",
+        "CONFLICT");
       status(original, ["sent"]);
       const patch = d.replacement;
       const allowed = ["pairs", "dueAt", "durationHours"];

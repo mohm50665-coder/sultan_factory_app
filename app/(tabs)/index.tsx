@@ -13,6 +13,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useOperations } from "@/lib/operations-client";
 import { DailyActivityCard } from "@/components/operations-home-activity";
 import { pendingProductionCustodies } from "@/shared/operations-production-inbox";
+import { pendingProductionOrderApprovals } from "@/shared/operations-order-approval";
 import {
   Page,
   Card,
@@ -40,7 +41,7 @@ export const MODULE_DETAILS: Record<
   orders: {
     label: "أمر إنتاج",
     icon: "assignment",
-    description: "طلب المنتج ومصدره وموعده وصندوق مدير الإنتاج",
+    description: "طلب المنتج ومصدره وموعده واعتماد التسويق ثم الإنتاج",
   },
   production: {
     label: "الإنتاج",
@@ -79,6 +80,10 @@ export default function HomeScreen() {
   const { width } = useWindowDimensions();
   const { snapshot, loading, error, reload } = useOperations();
   const pendingProduction = pendingProductionCustodies(snapshot, user).length;
+  const pendingApprovals = pendingProductionOrderApprovals(
+    snapshot,
+    user,
+  ).length;
   const columns = width >= 1050 ? 4 : width >= 700 ? 3 : 2;
   const moduleWidth =
     (Math.min(width, 1320) - (width < 600 ? 24 : 40) - 12 * (columns - 1)) /
@@ -93,6 +98,7 @@ export default function HomeScreen() {
           "received",
           "transferred",
           "closed",
+          "filed",
         ].includes(r.status),
     ) || [];
   const today = riyadhDate();
@@ -146,7 +152,12 @@ export default function HomeScreen() {
               <Text style={s.statValue}>{assigned.length}</Text>
               <Text style={s.subtitle}>في صندوقي</Text>
             </View>
-            <DailyActivityCard key={user?.id} snapshot={snapshot} day={today} style={s.stat} />
+            <DailyActivityCard
+              key={user?.id}
+              snapshot={snapshot}
+              day={today}
+              style={s.stat}
+            />
             <View style={s.stat}>
               <Text style={s.statValue}>{snapshot.permissions.length}</Text>
               <Text style={s.subtitle}>الوحدات المتاحة</Text>
@@ -157,24 +168,43 @@ export default function HomeScreen() {
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={MODULE_DETAILS[module].label}
-                accessibilityHint={module === "production" && pendingProduction > 0
-                  ? `لديك ${pendingProduction} عهدة جديدة بانتظار الاستلام والموافقة`
-                  : MODULE_DETAILS[module].description}
+                accessibilityHint={
+                  module === "production" && pendingProduction > 0
+                    ? `لديك ${pendingProduction} عهدة جديدة بانتظار الاستلام والموافقة`
+                    : module === "orders" && pendingApprovals > 0
+                      ? `لديك ${pendingApprovals} أمر إنتاج بانتظار تعميدك`
+                      : MODULE_DETAILS[module].description
+                }
                 key={module}
                 onPress={() => navigate(module)}
                 style={({ pressed }) => [
                   s.module,
                   { width: moduleWidth },
-                  module === "production" && pendingProduction > 0 && s.moduleAlert,
+                  module === "production" &&
+                    pendingProduction > 0 &&
+                    s.moduleAlert,
+                  module === "orders" && pendingApprovals > 0 && s.moduleAlert,
                   pressed && { backgroundColor: "#EEF4EF" },
                 ]}
               >
                 <View style={s.moduleTop}>
-                  <View style={[s.moduleIcon, module === "production" && pendingProduction > 0 && s.moduleIconAlert]}>
+                  <View
+                    style={[
+                      s.moduleIcon,
+                      ((module === "production" && pendingProduction > 0) ||
+                        (module === "orders" && pendingApprovals > 0)) &&
+                        s.moduleIconAlert,
+                    ]}
+                  >
                     <MaterialIcons
                       name={MODULE_DETAILS[module].icon as any}
                       size={25}
-                      color={module === "production" && pendingProduction > 0 ? palette.danger : palette.primary}
+                      color={
+                        (module === "production" && pendingProduction > 0) ||
+                        (module === "orders" && pendingApprovals > 0)
+                          ? palette.danger
+                          : palette.primary
+                      }
                     />
                   </View>
                   <MaterialIcons
@@ -190,7 +220,14 @@ export default function HomeScreen() {
                   {MODULE_DETAILS[module].description}
                 </Text>
                 {module === "production" && pendingProduction > 0 ? (
-                  <Text style={s.alertText}>{pendingProduction} عهدة جديدة بانتظار استلامك</Text>
+                  <Text style={s.alertText}>
+                    {pendingProduction} عهدة جديدة بانتظار استلامك
+                  </Text>
+                ) : null}
+                {module === "orders" && pendingApprovals > 0 ? (
+                  <Text style={s.alertText}>
+                    {pendingApprovals} أمر إنتاج بانتظار تعميدك
+                  </Text>
                 ) : null}
               </Pressable>
             ))}
@@ -296,7 +333,12 @@ const s = StyleSheet.create({
   },
   moduleAlert: { borderColor: palette.danger, backgroundColor: "#FFF5F5" },
   moduleIconAlert: { backgroundColor: "#FCE4E4" },
-  alertText: { color: palette.danger, fontSize: 12, fontWeight: "700", textAlign: "right" },
+  alertText: {
+    color: palette.danger,
+    fontSize: 12,
+    fontWeight: "700",
+    textAlign: "right",
+  },
   moduleTitle: {
     color: palette.text,
     fontSize: 16,

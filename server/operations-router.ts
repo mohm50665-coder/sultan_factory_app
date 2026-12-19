@@ -17,6 +17,8 @@ export const operationsCommandSchema = z
       "order.save",
       "order.submit",
       "order.send",
+      "order.approve",
+      "order.reject",
       "order.receive",
       "order.deleteCascade",
       "order.return",

@@ -1,8 +1,14 @@
-import React, { useState } from "react";
-import { Text, View } from "react-native";
+import React, { useEffect, useRef, useState } from "react";
+import { Modal, ScrollView, Text, View } from "react-native";
 import type { OpRecord } from "../../shared/operations-model";
 import { pairsText, STAGE_NAMES } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";
+import { useAuth } from "../../lib/auth-context";
+import {
+  isCompletedStageCustody,
+  validateStageDeliveryResponse,
+} from "../../shared/operations-stage-delivery-response";
+import type { OpCommand } from "../../shared/operations-model";
 import {
   Button,
   Card,
@@ -47,25 +53,75 @@ const antiSlipRoute = [
   "packing",
   "storage",
 ];
-function StageCard(props: PanelProps & { record: OpRecord }) {
+type DeliveryConfirmation = {
+  actorId: number;
+  record: OpRecord;
+  receiver: string;
+  repeated: boolean;
+};
+function StageCard(
+  props: PanelProps & {
+    record: OpRecord;
+    onSaved?: (confirmation: DeliveryConfirmation) => void;
+  },
+) {
   const { record, snapshot } = props;
   const [first, setFirst] = useState(0);
   const [second, setSecond] = useState(0);
   const [damagedFirst, setDamagedFirst] = useState(0);
   const [damagedSecond, setDamagedSecond] = useState(0);
   const [converted, setConverted] = useState(0);
+  const [damageReason, setDamageReason] = useState("");
   const [receiver, setReceiver] = useState("");
   const [signature, setSignature] = useState("");
-  const action = useAction(props.run, props.busy);
+  const { user } = useAuth();
+  const retry = useRef<{ fingerprint: string; command: OpCommand } | null>(
+    null,
+  );
+  const action = useAction(async (command) => {
+    if (command.action !== "stage.deliver") return props.run(command);
+    const fingerprint = JSON.stringify([
+      command.id,
+      command.version,
+      command.data,
+    ]);
+    if (retry.current?.fingerprint !== fingerprint)
+      retry.current = { fingerprint, command };
+    const submitted = retry.current!.command;
+    const result = await props.run(submitted);
+    validateStageDeliveryResponse(result, submitted, snapshot, user?.id);
+    retry.current = null;
+    return result;
+  }, props.busy);
+  const change =
+    <T,>(setter: (value: T) => void) =>
+    (value: T) => {
+      setter(value);
+      setSignature("");
+    };
+  const convertPairs = record.data.stage === "inspection" ? converted : 0;
+  const hasDamage = damagedFirst + damagedSecond > 0;
   const route =
     record.data.type === "مانع انزلاق" ? antiSlipRoute : normalRoute;
   const next = route[route.indexOf(record.data.stage) + 1];
   const remainingFirst = number(record.data.remainingFirstPairs);
   const remainingSecond = number(record.data.remainingSecondPairs);
-  const afterFirst = remainingFirst - first - damagedFirst - converted;
-  const afterSecond = remainingSecond + converted - second - damagedSecond;
+  const afterFirst = remainingFirst - first - damagedFirst - convertPairs;
+  const afterSecond = remainingSecond + convertPairs - second - damagedSecond;
   const canDeliver =
     !!record.data.receivedAt && ["received", "partial"].includes(record.status);
+  const lastDamageReason =
+    record.data.damageReason ||
+    snapshot.events
+      .filter(
+        (event) =>
+          event.recordId === record.id &&
+          event.action === "stage.deliver" &&
+          typeof event.snapshot.damageReason === "string" &&
+          event.snapshot.damageReason.trim(),
+      )
+      .sort((a, b) => b.version - a.version || b.at.localeCompare(a.at))[0]
+      ?.snapshot.damageReason;
   const receive = () =>
     action.perform(async () => {
       requireSignature(signature);
@@ -78,7 +134,9 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
       if (!canDeliver)
         throw new Error("استلم العهدة أولًا؛ لا تسليم قبل الاستلام");
       if (
-        ![first, second, damagedFirst, damagedSecond, converted].every(integer)
+        ![first, second, damagedFirst, damagedSecond, convertPairs].every(
+          integer,
+        )
       )
         throw new Error(
           "جميع كميات الأزواج يجب أن تكون أعدادًا صحيحة غير سالبة",
@@ -87,8 +145,20 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
         throw new Error(
           "الكميات تتجاوز الرصيد؛ التحويل يخصم من الأول ويضيف للثاني مرة واحدة",
         );
-      if (first + second + damagedFirst + damagedSecond + converted <= 0)
+      if (first + second + damagedFirst + damagedSecond + convertPairs <= 0)
         throw new Error("أدخل كمية للتسليم أو التالف أو التحويل");
+      if (hasDamage && !damageReason.trim())
+        throw new Error(
+          "سبب التالف مطلوب عند تسجيل تالف النخب الأول أو الثاني",
+        );
+      if (
+        hasDamage &&
+        (damageReason.length > 2000 ||
+          /[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(damageReason))
+      )
+        throw new Error(
+          "سبب التالف يجب أن يكون نصًا صالحًا لا يتجاوز 2000 حرف",
+        );
       if (
         !next ||
         !stageStaff(snapshot, next).some(
@@ -98,30 +168,47 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
         throw new Error(
           `اختر موظفًا من المرحلة التالية: ${STAGE_NAMES[next] ?? "—"}`,
         );
-      await action.issue(
+      const result = await action.issue(
         "stage.deliver",
         {
           firstPairs: first,
           secondPairs: second,
           damagedFirstPairs: damagedFirst,
           damagedSecondPairs: damagedSecond,
-          convertPairs: converted,
+          convertPairs,
+          damageReason: hasDamage ? damageReason.trim() : "",
           receiverId: Number(receiver),
           signature,
         },
         record,
       );
+      if (user && user.isActive !== 0)
+        props.onSaved?.({
+          actorId: user.id,
+          record: result.record,
+          repeated: result.idempotent,
+          receiver:
+            snapshot.staff.find((person) => person.id === Number(receiver))
+              ?.name ?? receiver,
+        });
       setFirst(0);
       setSecond(0);
       setDamagedFirst(0);
       setDamagedSecond(0);
       setConverted(0);
+      setDamageReason("");
       setSignature("");
     });
   return (
     <Card
       title={`${STAGE_NAMES[record.data.stage] ?? record.data.stage} · ${record.reference}`}
+      tone={isCompletedStageCustody(record) ? "success" : undefined}
     >
+      {isCompletedStageCustody(record) ? (
+        <Text style={styles.title}>تم الحفظ — أُنجزت العهدة</Text>
+      ) : record.status === "partial" ? (
+        <Text style={styles.title}>عهدة جزئية — لم تُنجز بعد</Text>
+      ) : null}
       <Header record={record} snapshot={snapshot} />
       <Text style={styles.text}>
         {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
@@ -150,6 +237,11 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
         {number(record.data.damagedPairs)} · محوّل إلى ثانٍ{" "}
         {number(record.data.convertedPairs)}
       </Text>
+      {lastDamageReason ? (
+        <Text style={styles.text}>
+          آخر سبب تالف محفوظ: {String(lastDamageReason)}
+        </Text>
+      ) : null}
       {record.status === "pending" ? (
         <>
           <Notice text="الإجراء المطلوب: توقيع استلام العهدة. لا يمكن إرسالها للمرحلة التالية قبل الاستلام." />
@@ -169,31 +261,41 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
           />
           <Row>
             <Quantity
-              label="تسليم أول — أزواج"
+              label="تسليم نخب أول"
               value={first}
-              onChange={setFirst}
+              onChange={change(setFirst)}
             />
             <Quantity
-              label="تسليم ثانٍ — أزواج"
+              label="تسليم نخب ثاني"
               value={second}
-              onChange={setSecond}
+              onChange={change(setSecond)}
             />
             <Quantity
-              label="تالف من الأول"
+              label="تالف نخب أول"
               value={damagedFirst}
-              onChange={setDamagedFirst}
+              onChange={change(setDamagedFirst)}
             />
             <Quantity
-              label="تالف من الثاني"
+              label="تالف نخب ثاني"
               value={damagedSecond}
-              onChange={setDamagedSecond}
+              onChange={change(setDamagedSecond)}
             />
-            <Quantity
-              label="تحويل أول إلى ثانٍ"
-              value={converted}
-              onChange={setConverted}
-            />
+            {record.data.stage === "inspection" ? (
+              <Quantity
+                label="تحويل نخب أول إلى نخب ثاني"
+                value={converted}
+                onChange={change(setConverted)}
+              />
+            ) : null}
           </Row>
+          {hasDamage ? (
+            <Field
+              label="سبب التالف"
+              multiline
+              value={damageReason}
+              onChange={change(setDamageReason)}
+            />
+          ) : null}
           <Text style={styles.text}>
             المتبقي بعد الإجراء المقترح: أول {afterFirst} زوج · ثانٍ{" "}
             {afterSecond} زوج
@@ -215,6 +317,8 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
                 setDamagedFirst(0);
                 setDamagedSecond(0);
                 setConverted(0);
+                setDamageReason("");
+                setSignature("");
               }}
             />
             <Button
@@ -227,13 +331,15 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
                 setDamagedFirst(0);
                 setDamagedSecond(0);
                 setConverted(0);
+                setDamageReason("");
+                setSignature("");
               }}
             />
           </Row>
           <Select
             label={`الموظف المستلم — ${STAGE_NAMES[next] ?? "—"}`}
             value={receiver}
-            onChange={setReceiver}
+            onChange={change(setReceiver)}
             options={workerOptions(stageStaff(snapshot, next))}
           />
           {!stageStaff(snapshot, next).length ? (
@@ -242,16 +348,18 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
               tone="warning"
             />
           ) : null}
+          {record.data.stage === "inspection" ? (
+            <Text style={styles.muted}>
+              التحويل إلى ثانٍ لا يضاعف الإنتاج. يمكن تسليم الأزواج المحوّلة ضمن
+              كمية الثاني أو إبقاؤها في رصيده.
+            </Text>
+          ) : null}
           <Signature value={signature} onChange={setSignature} />
           <Button
             title="حفظ التسوية وإرسال للمرحلة التالية"
             disabled={action.disabled || afterFirst < 0 || afterSecond < 0}
             onPress={() => void deliver()}
           />
-          <Text style={styles.muted}>
-            التحويل إلى ثانٍ لا يضاعف الإنتاج. يمكن تسليم الأزواج المحوّلة ضمن
-            كمية الثاني أو إبقاؤها في رصيده.
-          </Text>
         </>
       ) : (
         <Notice text="لا يوجد تسليم متاح لهذه الحالة؛ السجل مكتمل أو يحتاج استلامًا صحيحًا." />
@@ -266,6 +374,41 @@ export function StagesPanel(props: PanelProps) {
   const [status, setStatus] = useState("open");
   const [worker, setWorker] = useState("");
   const [search, setSearch] = useState("");
+  const { user } = useAuth();
+  const actorId = user && user.isActive !== 0 ? user.id : null;
+  const scope = useRef({ actorId, generation: 0 });
+  if (scope.current.actorId !== actorId)
+    scope.current = { actorId, generation: scope.current.generation + 1 };
+  const generation = scope.current.generation;
+  const mounted = useRef(true);
+  const [confirmation, setConfirmation] = useState<
+    (DeliveryConfirmation & { generation: number }) | null
+  >(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    setConfirmation(null);
+  }, [actorId]);
+  const saved = (receipt: DeliveryConfirmation) => {
+    if (
+      mounted.current &&
+      actorId !== null &&
+      receipt.actorId === actorId &&
+      scope.current.actorId === actorId &&
+      scope.current.generation === generation
+    )
+      setConfirmation({ ...receipt, generation });
+  };
+  const visibleConfirmation =
+    confirmation &&
+    confirmation.actorId === actorId &&
+    confirmation.generation === generation
+      ? confirmation
+      : null;
   const action = useAction(props.run, props.busy);
   const records = props.snapshot.records
     .filter(
@@ -386,12 +529,97 @@ export function StagesPanel(props: PanelProps) {
       ) : (
         records.map((record) => (
           <StageCard
-            key={`${record.id}:${record.version}`}
+            key={`${actorId}:${generation}:${record.id}:${record.version}`}
             {...props}
             record={record}
+            onSaved={saved}
           />
         ))
       )}
+      {visibleConfirmation ? (
+        <Modal
+          transparent
+          visible
+          animationType="fade"
+          onRequestClose={() => setConfirmation(null)}
+        >
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: "rgba(0,0,0,0.35)",
+              padding: 16,
+              justifyContent: "center",
+              alignItems: "center",
+            }}
+          >
+            <View
+              accessibilityViewIsModal
+              style={{
+                width: "100%",
+                maxWidth: 480,
+                maxHeight: "90%",
+                backgroundColor: "white",
+                borderRadius: 14,
+                padding: 20,
+                gap: 12,
+                direction: "rtl",
+              }}
+            >
+              <ScrollView contentContainerStyle={{ gap: 12 }}>
+                <Text accessibilityRole="alert" style={styles.title}>
+                  تم الحفظ
+                </Text>
+                <Text style={styles.text}>
+                  {visibleConfirmation.repeated
+                    ? "سبق حفظ هذه التسوية؛ لم يتكرر التسليم أو خصم العهدة."
+                    : "تم حفظ تسوية العهدة وتوثيقها."}
+                </Text>
+                <Text style={styles.text}>
+                  مرجع العهدة: {visibleConfirmation.record.reference}
+                </Text>
+                <Text style={styles.text}>
+                  {isCompletedStageCustody(visibleConfirmation.record)
+                    ? "تم الحفظ — أُنجزت العهدة"
+                    : "الحالة: جزئية — لم تُنجز العهدة بعد"}
+                </Text>
+                <Text style={styles.text}>
+                  وقت الحفظ: {time(visibleConfirmation.record.data.deliveredAt)}
+                </Text>
+                <Text style={styles.text}>
+                  المستلم المعيّن: {visibleConfirmation.receiver}
+                </Text>
+                <Text style={styles.text}>
+                  المتبقي: نخب أول{" "}
+                  {pairsText(
+                    visibleConfirmation.record.data.remainingFirstPairs,
+                  )}{" "}
+                  · نخب ثاني{" "}
+                  {pairsText(
+                    visibleConfirmation.record.data.remainingSecondPairs,
+                  )}
+                </Text>
+                <Text style={styles.muted}>
+                  هذه النتيجة تخص العهدة فقط، ولا تعني اكتمال أمر الإنتاج.
+                </Text>
+              </ScrollView>
+              {isCompletedStageCustody(visibleConfirmation.record) ? (
+                <Button
+                  title="عرض العهدة المنجزة"
+                  secondary
+                  onPress={() => {
+                    setStatus("delivered");
+                    setConfirmation(null);
+                  }}
+                />
+              ) : null}
+              <Button
+                title="إغلاق تأكيد الحفظ"
+                onPress={() => setConfirmation(null)}
+              />
+            </View>
+          </View>
+        </Modal>
+      ) : null}
     </View>
   );
 }

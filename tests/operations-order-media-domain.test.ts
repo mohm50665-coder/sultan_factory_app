@@ -33,7 +33,8 @@ const rosso: OpActor = {
   department: "rosso",
   isActive: 1,
 };
-const options = { staff: [admin, director, rosso], productionReceiverId: 2 };
+const reviewer: OpActor = { id: 4, name: "مراجع تسويق", role: "manager", department: "sales", isActive: 1 };
+const options = { staff: [admin, director, rosso, reviewer], productionReceiverId: 2 };
 const at = new Date("2026-12-20T07:00:00.000Z");
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
 const original = {
@@ -102,7 +103,8 @@ function fixture(type = "رياضي") {
     state = result.state;
     return { ...result, command };
   };
-  const order = run("order.submit", orderData(type)).record!;
+  let order = run("order.submit", orderData(type)).record!;
+  order = run("order.approve", { signature }, order, reviewer).record!;
   run("order.receive", { signature }, order, director);
   const machine = run("machine.save", { name: "RS1" }).record!;
   const shift = run("shift.save", { name: "صباحية" }).record!;
@@ -155,7 +157,7 @@ describe("order original media: pure domain", () => {
       version: 1,
       orderId: f.order.id,
       reference: f.order.reference,
-      orderVersion: 1,
+      orderVersion: f.order.version,
       sendCount: 1,
       image: original,
       document,
@@ -196,7 +198,7 @@ describe("order original media: pure domain", () => {
   });
   it("refreshes the server-owned snapshot after an actual edit/resend, ignoring client snapshots", () => {
     const f = fixture();
-    const updated = f.run(
+    const submitted = f.run(
       "order.submit",
       {
         ...orderData(),
@@ -205,6 +207,7 @@ describe("order original media: pure domain", () => {
       },
       f.order,
     ).record!;
+    const updated = f.run("order.approve", { signature }, submitted, reviewer).record!;
     expect(updated.data.orderMediaSnapshot).toMatchObject({
       orderId: f.order.id,
       orderVersion: updated.version,
@@ -212,11 +215,12 @@ describe("order original media: pure domain", () => {
       image: secondOriginal,
       document: null,
     });
-    const resent = f.run(
+    const pending = f.run(
       "order.send",
       { signature, orderMediaSnapshot: forged },
       updated,
     ).record!;
+    const resent = f.run("order.approve", { signature }, pending, reviewer).record!;
     expect(resent.data.orderMediaSnapshot).toMatchObject({
       orderVersion: resent.version,
       sendCount: 3,

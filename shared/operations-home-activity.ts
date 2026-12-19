@@ -49,19 +49,31 @@ const readable = (value: unknown): value is string =>
 const finite = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 const privateFile = (value: unknown): value is string =>
-  typeof value === "string" && /^private\/operations\/[^\s?#]+$/.test(value) &&
+  typeof value === "string" &&
+  /^private\/operations\/[^\s?#]+$/.test(value) &&
   !value.split("/").includes("..");
 
 /** Count and details share this authorized, Riyadh-calendar-day collection.
  * Never fetch a wider ledger or blend a newer record into an old event snapshot. */
-export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeActivityEntry[] {
-  const records = new Map(snapshot.records.map(record => [record.id, record]));
+export function dailyActivityEntries(
+  snapshot: OpSnapshot,
+  day: string,
+): HomeActivityEntry[] {
+  const records = new Map(
+    snapshot.records.map((record) => [record.id, record]),
+  );
   return snapshot.events
-    .filter(event => records.get(event.recordId)?.kind === event.recordKind &&
-      Number.isFinite(Date.parse(event.at)) && riyadhDate(event.at) === day)
+    .filter(
+      (event) =>
+        records.get(event.recordId)?.kind === event.recordKind &&
+        Number.isFinite(Date.parse(event.at)) &&
+        riyadhDate(event.at) === day,
+    )
     .slice()
-    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.id.localeCompare(b.id))
-    .map(event => {
+    .sort(
+      (a, b) => Date.parse(b.at) - Date.parse(a.at) || a.id.localeCompare(b.id),
+    )
+    .map((event) => {
       const record = records.get(event.recordId)!;
       const data = event.snapshot ?? {};
       const fields: HomeActivityEntry["fields"] = [];
@@ -69,7 +81,8 @@ export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeAct
         if (readable(value)) fields.push({ label, value: value.trim() });
       };
       const number = (label: string, value: unknown, unit: string) => {
-        if (finite(value)) fields.push({ label, value: `${value} ${unit}`.trim() });
+        if (finite(value))
+          fields.push({ label, value: `${value} ${unit}`.trim() });
       };
       text("الاسم", data.name);
       text("المقاس", data.size);
@@ -80,9 +93,13 @@ export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeAct
       text("العميل", data.customer?.name);
       text("المرحلة", STAGE_NAMES[data.stage]);
       for (const [field, label] of [
-        ["pairs", "الكمية"], ["firstPairs", "النخب الأول"], ["secondPairs", "النخب الثاني"],
-        ["deliveredFirstPairs", "المسلّم من النخب الأول"], ["deliveredSecondPairs", "المسلّم من النخب الثاني"],
-        ["remainingFirstPairs", "المتبقي من النخب الأول"], ["remainingSecondPairs", "المتبقي من النخب الثاني"],
+        ["pairs", "الكمية"],
+        ["firstPairs", "النخب الأول"],
+        ["secondPairs", "النخب الثاني"],
+        ["deliveredFirstPairs", "المسلّم من النخب الأول"],
+        ["deliveredSecondPairs", "المسلّم من النخب الثاني"],
+        ["remainingFirstPairs", "المتبقي من النخب الأول"],
+        ["remainingSecondPairs", "المتبقي من النخب الثاني"],
       ]) {
         const value = data[field];
         if (finite(value) && Number.isInteger(value) && value >= 0)
@@ -94,22 +111,58 @@ export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeAct
       number("الإبر المستخدمة", data.needlesUsed, "إبرة");
       number("الإبر التالفة أثناء الإنتاج", data.needles, "إبرة");
       for (const [field, label] of [
-        ["notes", "الملاحظات"], ["actions", "الإجراءات المتخذة"], ["reason", "السبب"],
-        ["receiptNotes", "ملاحظات الاستلام"], ["returnReason", "سبب الإعادة"],
-        ["returnNotes", "ملاحظات الإعادة"], ["resolutionNotes", "بيان المعالجة"],
-        ["filingReason", "سبب الحفظ دون تنفيذ"], ["instructions", "تعليمات التنفيذ"],
-      ]) text(label, data[field]);
-      text("سبب الإجراء الإداري", data.orderCascadeDeletion?.reason ?? data.adminLifecycle?.reason);
-      const signed = event.signature || data.signature;
-      fields.push({ label: "إصدار السجل عند الإجراء", value: String(event.version) });
-      fields.push({ label: "التوقيع", value: signed ? "موثق مع الإجراء" : "غير مسجل" });
-      const files: HomeActivityEntry["files"] = [];
-      for (const file of Array.isArray(data.attachments) ? data.attachments : []) {
-        if (file && privateFile(file.key) && !files.some(existing => existing.key === file.key))
-          files.push({ key: file.key, name: readable(file.name) ? file.name : "مرفق" });
+        ["notes", "الملاحظات"],
+        ["actions", "الإجراءات المتخذة"],
+        ["reason", "السبب"],
+        ["receiptNotes", "ملاحظات الاستلام"],
+        ["returnReason", "سبب الإعادة"],
+        ["returnNotes", "ملاحظات الإعادة"],
+        ["resolutionNotes", "بيان المعالجة"],
+        ["filingReason", "سبب الحفظ دون تنفيذ"],
+        ["instructions", "تعليمات التنفيذ"],
+      ])
+        text(label, data[field]);
+      if (event.action === "stage.deliver")
+        text("سبب التالف", data.damageReason);
+      if (event.action === "order.approve")
+        text("ملاحظات التعميد", data.approvalNotes);
+      if (event.action === "order.reject") {
+        text("سبب رفض التسويق والمبيعات", data.approvalReturnReason);
+        text("ملاحظات رفض التسويق", data.approvalReturnNotes);
       }
-      const executionKey = typeof data.image === "object" ? data.image?.key : data.image;
-      if (privateFile(executionKey) && !files.some(file => file.key === executionKey))
+      text(
+        "سبب الإجراء الإداري",
+        data.orderCascadeDeletion?.reason ?? data.adminLifecycle?.reason,
+      );
+      const signed = event.signature || data.signature;
+      fields.push({
+        label: "إصدار السجل عند الإجراء",
+        value: String(event.version),
+      });
+      fields.push({
+        label: "التوقيع",
+        value: signed ? "موثق مع الإجراء" : "غير مسجل",
+      });
+      const files: HomeActivityEntry["files"] = [];
+      for (const file of Array.isArray(data.attachments)
+        ? data.attachments
+        : []) {
+        if (
+          file &&
+          privateFile(file.key) &&
+          !files.some((existing) => existing.key === file.key)
+        )
+          files.push({
+            key: file.key,
+            name: readable(file.name) ? file.name : "مرفق",
+          });
+      }
+      const executionKey =
+        typeof data.image === "object" ? data.image?.key : data.image;
+      if (
+        privateFile(executionKey) &&
+        !files.some((file) => file.key === executionKey)
+      )
         files.push({ key: executionKey, name: "صورة المنتج" });
       if (data.orderMediaSnapshot?.version === 1) {
         for (const [field, name] of [
@@ -117,13 +170,28 @@ export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeAct
           ["document", "مرفق أمر الإنتاج الأصلي"],
         ]) {
           const file = data.orderMediaSnapshot[field];
-          if (file && privateFile(file.key) && !files.some(existing => existing.key === file.key))
-            files.push({ key: file.key, name: readable(file.name) ? `${name} — ${file.name}` : name });
+          if (
+            file &&
+            privateFile(file.key) &&
+            !files.some((existing) => existing.key === file.key)
+          )
+            files.push({
+              key: file.key,
+              name: readable(file.name) ? `${name} — ${file.name}` : name,
+            });
         }
       }
       return {
-        event, record, title: ACTION_NAMES[event.action] ?? "إجراء موثق على السجل",
-        reference: record.reference, fields, files,
+        event,
+        record,
+        title:
+          data.approvalWorkflowVersion === 1 &&
+          ["order.submit", "order.send"].includes(event.action)
+            ? "إرسال أمر الإنتاج إلى التسويق والمبيعات للتعميد"
+            : (ACTION_NAMES[event.action] ?? "إجراء موثق على السجل"),
+        reference: record.reference,
+        fields,
+        files,
         ...(isOrderSignatureImage(signed) ? { signature: signed } : {}),
       };
     });

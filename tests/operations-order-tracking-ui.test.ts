@@ -1,3 +1,4 @@
+import * as stageDeliveryResponse from "../shared/operations-stage-delivery-response";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { URL } from "node:url";
@@ -9,6 +10,7 @@ import * as operationsModel from "../shared/operations-model";
 import * as orderTracking from "../shared/operations-order-tracking";
 import * as orderTimeline from "../shared/operations-order-timeline";
 import * as orderReceipt from "../shared/operations-order-receipt";
+import * as approval from "../shared/operations-order-approval";
 import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as productionDetailReport from "../shared/operations-production-detail-report";
 import * as productModel from "../shared/operations-products";
@@ -63,6 +65,15 @@ const snapshot = (
     },
   ],
   serverTime: actionDate,
+  orderApprovalManagers: [
+    {
+      id: 4,
+      name: "مدير التسويق والمبيعات",
+      role: "manager",
+      department: "sales",
+      isActive: 1,
+    },
+  ],
   ...overrides,
 });
 const stage = (overrides: Partial<OpRecord> = {}) =>
@@ -189,10 +200,13 @@ function harness() {
     },
     "@expo/vector-icons": { MaterialIcons: "MaterialIcons" },
     "@react-native-community/datetimepicker": { default: "DateTimePicker" },
+    "../../shared/operations-stage-delivery-response": stageDeliveryResponse,
+    "@/shared/operations-stage-delivery-response": stageDeliveryResponse,
     "../../shared/operations-model": operationsModel,
     "../../shared/operations-order-tracking": orderTracking,
     "../../shared/operations-order-timeline": orderTimeline,
     "../../shared/operations-order-receipt": orderReceipt,
+    "../../shared/operations-order-approval": approval,
     "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-production-detail-report": productionDetailReport,
     "../../shared/operations-products": productModel,
@@ -211,7 +225,12 @@ function harness() {
       ...ui,
       printRecords,
       printHtml,
-      palette: { primary: "#123D32", danger: "#AA3434", accent: "#B8944D", border: "#DDE5DF" },
+      palette: {
+        primary: "#123D32",
+        danger: "#AA3434",
+        accent: "#B8944D",
+        border: "#DDE5DF",
+      },
       barcodeSvg: (value: string) => `<svg data-barcode="${value}"></svg>`,
     },
     "./yarn": { YarnPanel: "YarnPanel" },
@@ -263,6 +282,7 @@ function harness() {
               "./order-quantity",
               "./order-composition",
               "./order-deletion",
+              "./order-approval",
               "./product-catalog",
             ].includes(dependency)
           )
@@ -318,8 +338,15 @@ function button(elements: React.ReactElement<any>[], title: string) {
   expect(found, `Expected actual Button: ${title}`).toBeDefined();
   return found!;
 }
-function editOrderAction(elements: React.ReactElement<any>[], reference: string) {
-  const found = elements.find((element) => element.type === "Pressable" && element.props.accessibilityLabel === `تعديل أمر الإنتاج ${reference}`);
+function editOrderAction(
+  elements: React.ReactElement<any>[],
+  reference: string,
+) {
+  const found = elements.find(
+    (element) =>
+      element.type === "Pressable" &&
+      element.props.accessibilityLabel === `تعديل أمر الإنتاج ${reference}`,
+  );
   expect(found, "Expected actual accessible order edit action").toBeDefined();
   return found!;
 }
@@ -429,9 +456,7 @@ describe("production order tracking in actual UI components", () => {
     expect(content).toContain("عميل اختبار");
     expect(content).toContain("توقيع الأمر: موثق");
     expect(content).toContain("موعد الاستلام المطلوب: 2026-12-22 14:30");
-    expect(content).toContain(
-      "وقت التسليم الآلي: لا يوجد حدث إرسال متاح",
-    );
+    expect(content).toContain("وقت التسليم الآلي: لا يوجد حدث إرسال متاح");
     expect(content).toContain("التصميم أو صورة المنتج — إلزامي");
     expect(content).not.toContain("مدة التنفيذ");
     expect(content).not.toContain("ساعة");
@@ -659,7 +684,9 @@ describe("production order tracking in actual UI components", () => {
         run: vi.fn(),
         busy: false,
       });
-      expect(editOrderAction(output, order.reference).props.disabled).toBe(false);
+      expect(editOrderAction(output, order.reference).props.disabled).toBe(
+        false,
+      );
       expect(
         button(
           output,
@@ -805,7 +832,19 @@ function picker(elements: React.ReactElement<any>[], type: "date" | "time") {
 function formHarness(order?: OpRecord) {
   const ui = harness();
   const run = vi.fn(async (command: operationsModel.OpCommand) => ({
-    record: record({ data: command.data, status: "sent" }),
+    record: order
+      ? record({ data: command.data, status: "sent" })
+      : record({
+          status: "pending_approval",
+          assigneeId: 4,
+          data: {
+            ...command.data,
+            approvalWorkflowVersion: 1,
+            approvalCycle: 1,
+            approvalManagerId: 4,
+            approvalSubmittedAt: actionDate,
+          },
+        }),
   }));
   const props = {
     record: order,
@@ -831,7 +870,6 @@ function formHarness(order?: OpRecord) {
     selectReceipt();
     change("Field", "اسم العميل", "عميل اختبار");
     change("Field", "رقم الجوال", "0500000000");
-    change("Signature", undefined, "signed");
     change("Attachments", undefined, [
       {
         key: "private/operations/ui/design.pdf",
@@ -839,11 +877,12 @@ function formHarness(order?: OpRecord) {
         mime: "application/pdf",
       },
     ]);
+    change("Signature", undefined, "signed");
   };
   const save = async () => {
     button(
       render(),
-      order ? "حفظ التعديل وإرساله لمدير الإنتاج" : "حفظ وإرسال أمر الإنتاج",
+      order ? "حفظ التعديل وإرساله لمدير الإنتاج" : "حفظ وإرسال للتعميد",
     ).props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
   };
@@ -902,6 +941,7 @@ describe("production order-only linked dozen and total-pairs inputs", () => {
       expect(control(output, "Field", "درزن").props.value).toBe(dozens);
       expect(control(output, "Field", "زوج").props.value).toBe(pairs);
       expect(output.some((element) => element.type === "Quantity")).toBe(false);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.pairs).toBe(Number(pairs));
@@ -949,6 +989,7 @@ describe("production order-only linked dozen and total-pairs inputs", () => {
       form.change("Field", label, input);
       expect(control(form.render(), "Field", label).props.value).toBe(input);
       expect(form.errors()).not.toBe("");
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
       expect(form.errors()).toContain(
@@ -958,6 +999,7 @@ describe("production order-only linked dozen and total-pairs inputs", () => {
       expect(control(form.render(), "Signature").props.value).toBe("signed");
       form.change("Field", "زوج", "23");
       expect(control(form.render(), "Field", "درزن").props.value).toBe("1.11");
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.pairs).toBe(23);
@@ -1026,6 +1068,7 @@ describe("production order size and separate color fields in the actual UI", () 
       const form = formHarness();
       form.fill();
       form.change("Field", "رقم اللون", colorNumber);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data).toMatchObject({
@@ -1061,6 +1104,7 @@ describe("production order size and separate color fields in the actual UI", () 
     form.fill();
     form.change("Select", "المقاس", "FREE SIZE");
     form.change("Field", "اسم اللون", "أسود");
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0]).toMatchObject({
@@ -1163,7 +1207,7 @@ describe("production order receipt/customer/design in the actual order form", ()
     expect(text(output)).toContain("موعد الاستلام المطلوب — بتوقيت الرياض");
     expect(text(output)).toContain("الاسم والجوال إلزاميان");
     expect(text(output)).toContain(
-      "وقت التسليم الآلي: يسجله النظام عند حفظ وإرسال الأمر إلى مدير الإنتاج",
+      "وقت التسليم الآلي: يسجله النظام بعد التعميد عند إرساله فعليًا إلى مدير الإنتاج",
     );
     expect(text(output)).toContain("التصميم أو صورة المنتج — إلزامي");
     expect(control(output, "Attachments").props.value).toEqual([]);
@@ -1197,6 +1241,7 @@ describe("production order receipt/customer/design in the actual order form", ()
     form.change("Field", "الشخص المسؤول", "مسؤول العميل");
     form.change("Select", "نوع أمر الإنتاج", "sample");
     form.change("Field", "تعليمات ومواصفات التنفيذ", "تعليمات العينة");
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).toHaveBeenCalledOnce();
     const command = form.run.mock.calls[0][0];
@@ -1237,6 +1282,7 @@ describe("production order receipt/customer/design in the actual order form", ()
         form.change("Select", "مصدر الطلب", source);
         form.change("Field", "الشخص المسؤول", "مسؤول العميل");
         form.change("Field", missing, "  ");
+        form.change("Signature", undefined, "signed");
         await form.save();
         expect(form.run).not.toHaveBeenCalled();
         expect(form.errors()).toContain(`${missing} مطلوب`);
@@ -1252,6 +1298,7 @@ describe("production order receipt/customer/design in the actual order form", ()
       form.fill();
       form.change("Select", "مصدر الطلب", source);
       form.change("Select", "نوع المنتج", "تصنيع خاص");
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.customer).toEqual({
@@ -1268,6 +1315,7 @@ describe("production order receipt/customer/design in the actual order form", ()
       form.fill();
       form.change("Select", "مصدر الطلب", "custom");
       form.change("Field", "الشخص المسؤول", responsible);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
       expect(form.errors()).toContain("الشخص المسؤول مطلوب");
@@ -1280,6 +1328,7 @@ describe("production order receipt/customer/design in the actual order form", ()
       expect(control(form.render(), "Signature").props.value).toBe("signed");
       expect(control(form.render(), "Attachments").props.value).toHaveLength(1);
       form.change("Field", "الشخص المسؤول", "مسؤول العميل");
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.customer).toEqual({
@@ -1310,6 +1359,7 @@ describe("production order receipt/customer/design in the actual order form", ()
     const form = formHarness();
     form.fill();
     form.change("Attachments", undefined, []);
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).not.toHaveBeenCalled();
     expect(form.errors()).toContain("التصميم أو صورة المنتج إلزامي");
@@ -1326,6 +1376,7 @@ describe("production order receipt/customer/design in the actual order form", ()
       form.change("Attachments", undefined, [
         { key: "private/operations/ui/design", name: "design", mime },
       ]);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.attachments[0].mime).toBe(mime);
@@ -1513,6 +1564,7 @@ describe("production order receipt/customer/design in the actual order form", ()
     const form = formHarness();
     form.fill();
     form.change("Select", "هدف الإنتاج المرتبط (اختياري)", "unavailable-goal");
+    form.change("Signature", undefined, "signed");
     await form.save();
     expect(form.run).not.toHaveBeenCalled();
     expect(form.errors()).toContain("الهدف المختار غير متاح");
@@ -1708,6 +1760,7 @@ describe("production order yarn composition in actual components", () => {
         { name: "اسباندكس 70/40", percentage: "5" },
       ]);
       expect(text(form.render())).toContain(`مجموع النسب: ${total}%`);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
       expect(form.errors()).toContain("100% بالضبط");
@@ -1720,6 +1773,7 @@ describe("production order yarn composition in actual components", () => {
       );
       expect(control(form.render(), "Attachments").props.value).toHaveLength(1);
       form.change("Field", "النسبة المئوية 1", "80");
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([
@@ -1747,6 +1801,7 @@ describe("production order yarn composition in actual components", () => {
       const form = formHarness();
       form.fill();
       form.composition([{ name: "قطن ممشط", percentage }]);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
       expect(form.errors()).not.toBe("");
@@ -1770,6 +1825,7 @@ describe("production order yarn composition in actual components", () => {
         { name: "قطن ممشط", percentage: "80" },
         { name, percentage: "20" },
       ]);
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).not.toHaveBeenCalled();
       expect(form.errors()).toContain(
@@ -1797,6 +1853,7 @@ describe("production order yarn composition in actual components", () => {
       expect(text(form.render())).toContain(
         "المواصفات الفنية: قطن ممشط 33.33% + بامبو 33.33% + نايلون 33.34%",
       );
+      form.change("Signature", undefined, "signed");
       await form.save();
       expect(form.run).toHaveBeenCalledOnce();
       expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([
@@ -1900,6 +1957,7 @@ describe("production order yarn composition in actual components", () => {
       "new-signature",
     );
     form.composition([{ name: "اسبان", percentage: "100" }]);
+    form.change("Signature", undefined, "new-signature");
     await form.save();
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0].data.yarnComposition).toEqual([

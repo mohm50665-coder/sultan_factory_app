@@ -1,3 +1,4 @@
+import * as stageDeliveryResponse from "../shared/operations-stage-delivery-response";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
@@ -133,6 +134,8 @@ function harness() {
       Linking: { openURL },
       StyleSheet: { create: (value: any) => value },
     },
+    "../../shared/operations-stage-delivery-response": stageDeliveryResponse,
+    "@/shared/operations-stage-delivery-response": stageDeliveryResponse,
     "../../shared/operations-model": model,
     "../../shared/operations-engine": { operationDepartment },
     "../../shared/operations-order-tracking": tracking,

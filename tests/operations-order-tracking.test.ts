@@ -30,6 +30,13 @@ const admin: OpActor = {
   role: "admin",
   isActive: 1,
 };
+const reviewer: OpActor = {
+  id: 3,
+  name: "مدير تسويق مستقل",
+  role: "manager",
+  department: "sales",
+  isActive: 1,
+};
 const worker = (id: number, department: string): OpActor => ({
   id,
   name: department,
@@ -75,6 +82,7 @@ function fixture(
         productionReceiverId: 2,
         staff: [
           admin,
+          reviewer,
           {
             id: 2,
             name: "مدير استلام",
@@ -104,6 +112,7 @@ function fixture(
     signature,
     attachments: [orderAttachment],
   });
+  run("order.approve", { signature }, order, reviewer);
   run("order.receive", { signature }, order, {
     id: 2,
     name: "مدير استلام",
@@ -159,13 +168,19 @@ function fixture(
     for (const [i, name] of route.entries()) {
       run("stage.receive", { signature }, stage);
       if (name !== "storage") {
+        const damageHere = name === "rosso" ? damage : 0;
+        const convertHere = name === "inspection" ? convert : 0;
         run(
           "stage.deliver",
           {
-            firstPairs: first - damage - convert,
-            secondPairs: second + convert,
-            damagedFirstPairs: i === 0 ? damage : 0,
-            convertPairs: i === 0 ? convert : 0,
+            firstPairs:
+              stage.data.remainingFirstPairs - damageHere - convertHere,
+            secondPairs: stage.data.remainingSecondPairs + convertHere,
+            damagedFirstPairs: damageHere,
+            ...(damageHere > 0
+              ? { damageReason: "تالف موثق في اختبار التتبع" }
+              : {}),
+            convertPairs: convertHere,
             receiverId: 11 + i,
             signature,
           },
@@ -545,7 +560,7 @@ describe.skipIf(!isolated)(
         .filter((s) => s.trim()))
         await pool.query(statement);
       await pool.query(
-        "INSERT INTO users(id,openId,name,username,email,password,role,department,isActive) VALUES (1,'tracking-admin','أدمن مستقل','tracking-admin','admin@example.invalid','TEST_ONLY','admin',NULL,1),(2,'tracking-director','مدير مستقل','tracking-director','director@example.invalid','TEST_ONLY','manager','production',1)",
+        "INSERT INTO users(id,openId,name,username,email,password,role,department,isActive) VALUES (1,'tracking-admin','أدمن مستقل','tracking-admin','admin@example.invalid','TEST_ONLY','admin',NULL,1),(2,'tracking-director','مدير مستقل','tracking-director','director@example.invalid','TEST_ONLY','manager','production',1),(3,'tracking-reviewer','مدير تسويق مستقل','tracking-reviewer','reviewer@example.invalid','TEST_ONLY','manager','sales',1)",
       );
       for (const [i, department] of [
         "rosso",
@@ -603,15 +618,17 @@ describe.skipIf(!isolated)(
           command.data.receiverId = departments[++delivery];
         await runOperationsCommand(
           command,
-          command.action === "order.receive"
-            ? {
-                id: 2,
-                name: "مدير مستقل",
-                role: "manager",
-                department: "production",
-                isActive: 1,
-              }
-            : admin,
+          command.action === "order.approve"
+            ? reviewer
+            : command.action === "order.receive"
+              ? {
+                  id: 2,
+                  name: "مدير مستقل",
+                  role: "manager",
+                  department: "production",
+                  isActive: 1,
+                }
+              : admin,
           db,
         );
       }

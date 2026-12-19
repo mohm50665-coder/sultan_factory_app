@@ -2,6 +2,7 @@ import type { OpActor, OpRecord, OpSnapshot } from "./operations-model";
 import { operationDepartment } from "./operations-engine";
 import { operationalBlockers } from "./operations-admin-lifecycle";
 import { orderReceiptIsCurrent } from "./operations-order-receipt";
+import { productionOrderApprovalIsCurrent } from "./operations-order-approval";
 
 /** Pending reception, not unread clicks: only a confirmed receipt clears an alert. */
 export function pendingProductionCustodies(
@@ -18,6 +19,7 @@ export function pendingProductionCustodies(
     const data = record.data;
     if (record.kind === "production_order") {
       return record.status === "sent" && data.returnPending !== true &&
+        productionOrderApprovalIsCurrent(record) &&
         !orderReceiptIsCurrent(record) &&
         !snapshot.records.some(item =>
           (item.kind === "batch" && item.data.orderId === record.id) ||

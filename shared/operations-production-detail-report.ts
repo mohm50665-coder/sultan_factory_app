@@ -102,6 +102,8 @@ export function productionDetailTime(value: unknown): string {
 const states: Record<string, string> = {
   active: "نشط",
   draft: "مسودة",
+  pending_approval: "بانتظار تعميد مدير التسويق والمبيعات",
+  approval_returned: "مرفوض من التسويق — معاد للمرسل دون تنفيذ",
   sent: "مرسل",
   received: "مستلم",
   returned: "معاد للمعالجة — تم الحفظ بدون تنفيذ",
@@ -402,6 +404,10 @@ export function buildProductionDetailReport(
     ["resendNotes", "ملاحظات إعادة الإرسال", ["order.send"]],
     ["filingReason", "سبب الحفظ دون تنفيذ", ["order.file"]],
     ["correctionReason", "سبب التصحيح"],
+    ["approvalNotes", "ملاحظات التعميد", ["order.approve"]],
+    ["approvalReturnReason", "سبب رفض التسويق والمبيعات", ["order.reject"]],
+    ["approvalReturnNotes", "ملاحظات رفض التسويق", ["order.reject"]],
+    ["damageReason", "سبب التالف", ["stage.deliver"]],
     ["requestNotes", "ملاحظات طلب المواد"],
     ["warehouseReceiptNotes", "ملاحظات استلام المستودع"],
     ["warehouseNotes", "ملاحظات المستودع"],
@@ -422,11 +428,13 @@ export function buildProductionDetailReport(
     ...fact("إبر تالفة أثناء الإنتاج", count(data.needles)),
     ...fact("عدد الإبر المستخدمة في الإنتاج", count(data.needlesUsed)),
     ...fact("التالف (زوج)", count(data.damagedPairs)),
+    ...fact("تالف نخب أول التراكمي (زوج)", count(data.damagedFirstPairs)),
+    ...fact("تالف نخب ثاني التراكمي (زوج)", count(data.damagedSecondPairs)),
     ...fact("المحوّل إلى النخب الثاني (زوج)", count(data.convertedPairs)),
     ...fact("المتبقي أول (زوج)", count(data.remainingFirstPairs)),
     ...fact("المتبقي ثانٍ (زوج)", count(data.remainingSecondPairs)),
-    ...fact("التسليم التراكمي أول (زوج)", count(data.deliveredFirstPairs)),
-    ...fact("التسليم التراكمي ثانٍ (زوج)", count(data.deliveredSecondPairs)),
+    ...fact("تسليم نخب أول التراكمي (زوج)", count(data.deliveredFirstPairs)),
+    ...fact("تسليم نخب ثاني التراكمي (زوج)", count(data.deliveredSecondPairs)),
     ...fact("المخزن التراكمي أول (زوج)", count(data.transferredFirstPairs)),
     ...fact("المخزن التراكمي ثانٍ (زوج)", count(data.transferredSecondPairs)),
     ...fact(
@@ -488,6 +496,17 @@ export function buildProductionDetailReport(
     const significant = [...changed];
     for (const [field, label, onlyActions] of notesFields) {
       if (onlyActions && !onlyActions.includes(event.action)) continue;
+      // A next-stage creation is not a new defect event; never carry a prior reason
+      // into a delivery whose explicit quantities record no damage.
+      if (
+        field === "damageReason" &&
+        (data._status === "pending" ||
+          (Object.hasOwn(input, "damagedFirstPairs") &&
+            Object.hasOwn(input, "damagedSecondPairs") &&
+            count(input.damagedFirstPairs) === 0 &&
+            count(input.damagedSecondPairs) === 0))
+      )
+        continue;
       const value = text(input[field]) || text(data[field]);
       if (!value) continue;
       const key = `note:${field}`;
@@ -541,9 +560,9 @@ export function buildProductionDetailReport(
         quantity.push(`المطلوب: ${detailPairsText(count(data.pairs)!)}`);
     }
     for (const [field, label] of [
-      ["damagedFirstPairs", "تالف أول"],
-      ["damagedSecondPairs", "تالف ثانٍ"],
-      ["convertPairs", "تحويل إلى ثانٍ"],
+      ["damagedFirstPairs", "تالف نخب أول"],
+      ["damagedSecondPairs", "تالف نخب ثاني"],
+      ["convertPairs", "تحويل نخب أول إلى نخب ثاني"],
     ])
       if (count(input[field]) !== null)
         quantity.push(`${label}: ${detailPairsText(count(input[field])!)}`);
@@ -561,7 +580,10 @@ export function buildProductionDetailReport(
       action:
         pendingStage && ["stage.deliver", "batch.send"].includes(event.action)
           ? "إنشاء عهدة المرحلة ضمن التحويل"
-          : (actions[event.action] ??
+          : ((event.action.startsWith("order.")
+              ? entry?.actionLabel
+              : undefined) ??
+            actions[event.action] ??
             ADMIN_LIFECYCLE_ACTION_NAMES[event.action] ??
             "إجراء تشغيلي موثق"),
       at: productionDetailTime(event.at),
@@ -615,6 +637,32 @@ export function buildProductionDetailReport(
     ...fact("آخر تحديث", productionDetailTime(record.updatedAt)),
     ...fact("وقت البدء", productionDetailTime(current.startedAt)),
     ...fact("وقت الإنهاء", productionDetailTime(current.endedAt)),
+    ...(record.kind === "stage"
+      ? [
+          ...fact(
+            "تسليم نخب أول التراكمي (زوج)",
+            count(current.deliveredFirstPairs),
+          ),
+          ...fact(
+            "تسليم نخب ثاني التراكمي (زوج)",
+            count(current.deliveredSecondPairs),
+          ),
+          ...fact(
+            "تالف نخب أول التراكمي (زوج)",
+            count(current.damagedFirstPairs),
+          ),
+          ...fact(
+            "تالف نخب ثاني التراكمي (زوج)",
+            count(current.damagedSecondPairs),
+          ),
+          ...fact("إجمالي التالف (زوج)", count(current.damagedPairs)),
+          ...fact("المتبقي نخب أول (زوج)", count(current.remainingFirstPairs)),
+          ...fact(
+            "المتبقي نخب ثاني (زوج)",
+            count(current.remainingSecondPairs),
+          ),
+        ]
+      : []),
     ...fact(
       "موعد الاستلام المطلوب",
       productionDetailTime(current.dueAt ?? visibleOrder?.data.dueAt),

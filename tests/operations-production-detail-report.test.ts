@@ -467,10 +467,45 @@ describe("compact real production detail renderer", () => {
     const { model, html } = render(snapshot, stage);
     expect(model.events[0].quantity.join(" ")).toContain("أول: 5 زوج");
     expect(model.events[1].quantity.join(" ")).toContain("أول: 7 زوج");
-    expect(model.events[0].quantity.join(" ")).toContain("تالف أول: 1 زوج");
+    expect(model.events[0].quantity.join(" ")).toContain("تالف نخب أول: 1 زوج");
     expect(html).toContain("Anam Uddin");
     expect(html).toContain("الروسو");
     expect(html).toContain("المتبقي أول (زوج)");
+  });
+
+  it("prints each delivery defect reason and grade under its own event without carrying it to an undamaged delivery", () => {
+    const { batch, snapshot } = fixture();
+    const stage = record("defect-stage", "stage", {
+      ...batch.data, batchId: batch.id, stage: "rosso",
+      deliveredFirstPairs: 11, deliveredSecondPairs: 1,
+      damagedPairs: 3, damagedFirstPairs: 2, damagedSecondPairs: 1,
+      remainingFirstPairs: 0, remainingSecondPairs: 0,
+    });
+    stage.status = "delivered";
+    snapshot.records.push(stage);
+    const delivery = (id: string, version: number, first: number, damageFirst: number,
+      damageSecond: number, reason: string) => event(stage, id, "stage.deliver", {
+        ...stage.data, _status: version === 2 ? "partial" : "delivered",
+        damageReason: reason,
+        _command: { id: stage.id, action: "stage.deliver", data: {
+          firstPairs: first, secondPairs: 0,
+          damagedFirstPairs: damageFirst, damagedSecondPairs: damageSecond,
+          convertPairs: 0, damageReason: reason,
+        } },
+      }, version, version === 2 ? at : end);
+    snapshot.events = [
+      delivery("damage-delivery", 2, 5, 2, 1, "تمزق أثناء الروسو <تفصيل>"),
+      delivery("undamaged-delivery", 3, 6, 0, 0, "تمزق أثناء الروسو <تفصيل>"),
+    ];
+    const { model, html } = render(snapshot, stage);
+    expect(model.events[0].notes).toContainEqual({ label: "سبب التالف", value: "تمزق أثناء الروسو <تفصيل>" });
+    expect(model.events[0].quantity.join(" ")).toContain("تالف نخب أول: 2 زوج");
+    expect(model.events[0].quantity.join(" ")).toContain("تالف نخب ثاني: 1 زوج");
+    expect(model.events[1].notes.filter((row) => row.label === "سبب التالف")).toEqual([]);
+    expect(html).toContain("تمزق أثناء الروسو &lt;تفصيل&gt;");
+    expect(html).not.toContain("<تفصيل>");
+    expect(html).toContain("تسليم نخب أول التراكمي (زوج)");
+    expect(html).toContain("تالف نخب ثاني التراكمي (زوج)");
   });
 
   it("renders the real inert app stroke signature, rejects executable SVG/URLs and escapes provenance and image URLs", () => {

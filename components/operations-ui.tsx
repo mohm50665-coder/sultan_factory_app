@@ -66,12 +66,14 @@ export function Row({ children }: { children: React.ReactNode }) {
 export function Card({
   title,
   children,
+  tone,
 }: {
   title?: string;
   children: React.ReactNode;
+  tone?: "success";
 }) {
   return (
-    <View style={s.card}>
+    <View style={[s.card, tone === "success" && { backgroundColor: "#EFF8F1", borderColor: palette.success, borderWidth: 2 }]}>
       {title && <Text style={s.cardTitle}>{title}</Text>}
       {children}
     </View>

@@ -1,3 +1,4 @@
+import * as stageDeliveryResponse from "../shared/operations-stage-delivery-response";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { URL } from "node:url";
@@ -11,6 +12,7 @@ import * as input from "../shared/operations-order-input";
 import * as tracking from "../shared/operations-order-tracking";
 import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
+import * as approval from "../shared/operations-order-approval";
 import * as timeline from "../shared/operations-order-timeline";
 import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as materials from "../shared/operations-materials";
@@ -111,12 +113,15 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
     },
     "@/lib/api-response": { readApiJson },
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
+    "../../shared/operations-stage-delivery-response": stageDeliveryResponse,
+    "@/shared/operations-stage-delivery-response": stageDeliveryResponse,
     "../../shared/operations-model": model,
     "../../shared/operations-order-composition": composition,
     "../../shared/operations-order-input": input,
     "../../shared/operations-order-tracking": tracking,
     "../../shared/operations-order-quantity": quantity,
     "../../shared/operations-order-receipt": receipt,
+    "../../shared/operations-order-approval": approval,
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-materials": materials,
@@ -196,6 +201,7 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
             "./order-composition",
             "./order-quantity",
             "./order-deletion",
+            "./order-approval",
           ].includes(dependency)
         )
           return load(dependency.slice(2));

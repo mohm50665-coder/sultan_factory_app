@@ -4,6 +4,7 @@ import { getLocalSessionId } from "@/lib/local-session";
 import type { OpCommand, OpSnapshot } from "@/shared/operations-model";
 import { readApiJson } from "@/lib/api-response";
 import { validateProductionOrderDeletionResponse } from "@/shared/operations-order-cascade-response";
+import { validateStageDeliveryResponse } from "@/shared/operations-stage-delivery-response";
 
 export async function operationsCall<T>(
   endpoint: string,
@@ -117,15 +118,44 @@ export function useOperations() {
           ...command,
           key,
         });
+        if (command.action === "stage.deliver") {
+          if (!snapshot || !result?.snapshot)
+            throw new Error(
+              "لم يكتمل تأكيد حفظ تسوية العهدة من الخادم. أعد المحاولة.",
+            );
+          validateStageDeliveryResponse(result, { ...command, key }, snapshot);
+          // Preserve reference data without replacing the confirmed receipt with a later read.
+          if (
+            result.snapshot.productCatalog === undefined &&
+            snapshot.productCatalog !== undefined
+          )
+            result.snapshot = {
+              ...result.snapshot,
+              productCatalog: snapshot.productCatalog,
+            };
+        }
         if (command.action === "order.deleteCascade") {
-          if (!snapshot) throw new Error("حدّث البيانات قبل تأكيد حذف أمر الإنتاج");
-          validateProductionOrderDeletionResponse(result, { ...command, key }, snapshot);
+          if (!snapshot)
+            throw new Error("حدّث البيانات قبل تأكيد حذف أمر الإنتاج");
+          validateProductionOrderDeletionResponse(
+            result,
+            { ...command, key },
+            snapshot,
+          );
           // Deletion never changes the product directory. A retry can omit its legacy overlay;
           // keep the authorized directory without replacing the confirmed ledger with a later read.
-          if (result.snapshot.productCatalog === undefined && snapshot.productCatalog !== undefined)
-            result.snapshot = { ...result.snapshot, productCatalog: snapshot.productCatalog };
+          if (
+            result.snapshot.productCatalog === undefined &&
+            snapshot.productCatalog !== undefined
+          )
+            result.snapshot = {
+              ...result.snapshot,
+              productCatalog: snapshot.productCatalog,
+            };
         }
         const confirmedProductionAction = [
+          "order.approve",
+          "order.reject",
           "yarn.submit",
           "yarn.warehouseReceive",
           "yarn.issue",
@@ -133,6 +163,7 @@ export function useOperations() {
           "batch.startGroup",
           "batch.finishAndSend",
           "machine.syncApproved",
+          "stage.deliver",
         ].includes(command.action);
         if (
           confirmedProductionAction &&
@@ -152,6 +183,7 @@ export function useOperations() {
         }
         if (result.snapshot) {
           if (
+            command.action !== "stage.deliver" &&
             result.snapshot.productCatalog === undefined &&
             result.snapshot.permissions?.some((permission: string) =>
               ["orders", "production"].includes(permission),

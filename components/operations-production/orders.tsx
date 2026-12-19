@@ -49,6 +49,7 @@ import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
 import { OrderQuantity } from "./order-quantity";
 import { OrderComposition } from "./order-composition";
 import { ProductionOrderDeletion } from "./order-deletion";
+import { OrderApprovalDecision, OrderApprovalStatus } from "./order-approval";
 import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
 import {
   canManageProducts,
@@ -96,6 +97,7 @@ const blank = () => ({
   signature: "",
   attachments: [] as any[],
   assigneeId: "",
+  approvalManagerId: "",
   planId: "",
   orderKind: "product",
   instructions: "",
@@ -124,9 +126,12 @@ function OrderSendConfirmation({
   )
     return null;
   const { record, repeated } = confirmation;
-  const recipient = snapshot.staff.find(
-    (person) => person.id === record.assigneeId,
-  );
+  const approval = record.status === "pending_approval";
+  const rejected = record.status === "approval_returned";
+  const recipient = [
+    ...snapshot.staff,
+    ...(snapshot.orderApprovalManagers ?? []),
+  ].find((person) => person.id === record.assigneeId);
   return (
     <Modal transparent visible animationType="fade" onRequestClose={onClose}>
       <View
@@ -156,22 +161,47 @@ function OrderSendConfirmation({
               accessibilityRole="alert"
               style={[styles.title, { fontSize: 22, color: "#237451" }]}
             >
-              تم الإرسال
+              {rejected ? "تم الرفض والإعادة" : "تم الإرسال"}
             </Text>
             <Text style={styles.text}>
-              {repeated
-                ? "تم الإرسال مسبقًا؛ لم يتكرر الإرسال أو الإشعار."
-                : "تم إرسال أمر الإنتاج بنجاح إلى المستلم."}
+              {rejected
+                ? repeated
+                  ? "تم الرفض والإعادة مسبقًا؛ لم يتكرر الإجراء."
+                  : "أُعيد الأمر إلى المرسل مع سبب الرفض؛ لا أثر إنتاجي أو مخزني."
+                : repeated
+                  ? "تم الإرسال مسبقًا؛ لم يتكرر الإرسال أو الإشعار."
+                  : approval
+                    ? "تم إرسال أمر الإنتاج إلى مدير التسويق والمبيعات للتعميد؛ لم يُرسل إلى الإنتاج بعد."
+                    : "تم إرسال أمر الإنتاج بنجاح إلى المستلم."}
             </Text>
             <Text style={styles.text}>رقم الأمر: {record.reference}</Text>
+            {rejected ? (
+              <Text style={styles.text}>
+                سبب الرفض: {record.data.approvalReturnReason}
+              </Text>
+            ) : null}
             <Text style={styles.text}>
               المستلم:{" "}
               {recipient?.name ||
                 `المستلم المعيّن (${record.assigneeId ?? "غير مسجل"})`}
             </Text>
-            {record.data.sentAt ? (
+            {(
+              rejected
+                ? record.data.approvalReturnedAt
+                : approval
+                  ? record.data.approvalSubmittedAt
+                  : record.data.sentAt
+            ) ? (
               <Text style={styles.muted}>
-                وقت الإرسال: {time(record.data.sentAt)} — بتوقيت الرياض
+                وقت الإجراء:{" "}
+                {time(
+                  rejected
+                    ? record.data.approvalReturnedAt
+                    : approval
+                      ? record.data.approvalSubmittedAt
+                      : record.data.sentAt,
+                )}{" "}
+                — بتوقيت الرياض
               </Text>
             ) : null}
           </ScrollView>
@@ -216,7 +246,12 @@ function OrderForm({
       ),
       receiptDate: receipt.date,
       receiptTime: receipt.time,
-      assigneeId: String(record.assigneeId ?? ""),
+      assigneeId: String(
+        record.data.approvalWorkflowVersion === 1
+          ? (record.data.productionAssigneeId ?? "")
+          : (record.assigneeId ?? ""),
+      ),
+      approvalManagerId: String(record.data.approvalManagerId ?? ""),
       planId: String(record.data.planId ?? ""),
       signature: "",
       resolutionNotes: "",
@@ -224,6 +259,8 @@ function OrderForm({
   });
   const editBase = useRef(record);
   const { user } = useAuth();
+  const needsApproval = !record || record.data.approvalWorkflowVersion === 1;
+  const approvalManagers = snapshot.orderApprovalManagers ?? [];
   const privileged = canManageProducts(user);
   const products = catalogProducts(snapshot);
   const selectedProduct = products.find(
@@ -250,6 +287,7 @@ function OrderForm({
       color: String(product.data.color ?? ""),
       colorNumber: String(product.data.colorNumber ?? ""),
       type: String(product.data.type ?? ""),
+      signature: "",
       yarnComposition:
         Array.isArray(product.data.yarnComposition) &&
         product.data.yarnComposition.length
@@ -300,7 +338,11 @@ function OrderForm({
         (compositionLocked || (!form.productId && !privileged))
       )
         return previous;
-      return { ...previous, [field]: value };
+      return {
+        ...previous,
+        [field]: value,
+        ...(field !== "signature" ? { signature: "" } : {}),
+      };
     });
   const validate = () => {
     if (record) {
@@ -311,13 +353,16 @@ function OrderForm({
       if (orderHasVisibleEffects(accountingSnapshot ?? snapshot, record.id))
         throw new Error("لا يمكن تعديل أمر له آثار إنتاج أو صرف");
       if (
-        Number(form.assigneeId) !== record.assigneeId &&
+        Number(form.assigneeId) !==
+          (needsApproval
+            ? record.data.productionAssigneeId
+            : record.assigneeId) &&
         (!user ||
           user.isActive === 0 ||
           (user.role !== "admin" && record.ownerId !== user.id))
       )
         throw new Error("تغيير المستلم للمنشئ أو الأدمن فقط");
-      if (record.status === "returned") {
+      if (["returned", "approval_returned"].includes(record.status)) {
         if (
           !user ||
           user.isActive === 0 ||
@@ -360,6 +405,25 @@ function OrderForm({
       );
     const yarnComposition = validateOrderComposition(form.yarnComposition);
     const { receiptDate: _date, receiptTime: _time, ...payload } = form;
+    if (needsApproval) {
+      if (!approvalManagers.length)
+        throw new Error(
+          "لا يوجد مدير تسويق ومبيعات نشط مخول بالتعميد؛ اطلب من الإدارة ضبط الحساب والصلاحية",
+        );
+      if (
+        form.approvalManagerId &&
+        !approvalManagers.some(
+          (person) => person.id === Number(form.approvalManagerId),
+        )
+      )
+        throw new Error(
+          "اختر مدير التسويق والمبيعات المعتمِد من القائمة الحالية",
+        );
+      if (!form.approvalManagerId && approvalManagers.length > 1)
+        throw new Error(
+          "يوجد أكثر من مدير مخول؛ اختر مدير التسويق والمبيعات المعتمِد",
+        );
+    }
     return {
       ...payload,
       yarnComposition,
@@ -374,39 +438,86 @@ function OrderForm({
       },
       name: form.name.trim(),
       dueAt,
+      ...(needsApproval
+        ? {
+            approvalManagerId: form.approvalManagerId
+              ? Number(form.approvalManagerId)
+              : approvalManagers[0]?.id,
+            productionAssigneeId: form.assigneeId
+              ? Number(form.assigneeId)
+              : undefined,
+          }
+        : {}),
       ...(form.assigneeId
         ? { assigneeId: Number(form.assigneeId) }
         : { assigneeId: undefined }),
     };
   };
   const save = () =>
-    action.perform(async () => {
-      const saved = await action.issue(
-        "order.submit",
-        validate(),
-        editBase.current,
-      );
-      if (
-        !saved?.record?.id ||
-        saved.record.status !== "sent" ||
-        (record && saved.record.id !== record.id) ||
-        orderReceiptIsCurrent(saved.record)
-      )
-        throw new Error(
-          "تعذر تأكيد تحويل الأمر إلى مدير الإنتاج؛ بقي النموذج دون مسح",
+    action.perform(
+      async () => {
+        const saved = await action.issue(
+          "order.submit",
+          validate(),
+          editBase.current,
         );
-      editBase.current = saved.record;
-      if (!record) setForm(blank());
-      close?.();
-      if (saved.idempotent === true) onSaved?.(saved.record, true);
-      else onSaved?.(saved.record);
-    }, "تم حفظ الأمر وإرساله إلى مدير الإنتاج.");
+        if (
+          !saved?.record?.id ||
+          saved.record.status !==
+            (needsApproval ? "pending_approval" : "sent") ||
+          (needsApproval &&
+            (saved.record.data?.approvalWorkflowVersion !== 1 ||
+              !approvalManagers.some(
+                (person) => person.id === saved.record.assigneeId,
+              ) ||
+              saved.record.data?.approvalManagerId !==
+                saved.record.assigneeId ||
+              !Number.isSafeInteger(saved.record.data.approvalCycle) ||
+              saved.record.data.approvalCycle <= 0 ||
+              [
+                "receivedAt",
+                "receivedBy",
+                "receivedVersion",
+                "receivedSendCount",
+                "receiveSignature",
+              ].some(
+                (field) =>
+                  saved.record.data[field] != null &&
+                  saved.record.data[field] !== "",
+              ) ||
+              !saved.record.data.approvalSubmittedAt ||
+              !Number.isFinite(
+                Date.parse(saved.record.data.approvalSubmittedAt),
+              ))) ||
+          (record && saved.record.id !== record.id) ||
+          orderReceiptIsCurrent(saved.record)
+        )
+          throw new Error(
+            "تعذر تأكيد تحويل أمر الإنتاج إلى الجهة الصحيحة؛ بقي النموذج دون مسح",
+          );
+        editBase.current = saved.record;
+        if (!record) setForm(blank());
+        close?.();
+        if (saved.idempotent === true) onSaved?.(saved.record, true);
+        else onSaved?.(saved.record);
+      },
+      needsApproval
+        ? "تم حفظ الأمر وإرساله إلى مدير التسويق والمبيعات للتعميد؛ لم يصل إلى الإنتاج بعد."
+        : "تم حفظ الأمر وإرساله إلى مدير الإنتاج.",
+    );
   return (
     <View style={styles.panel}>
-      {record?.status === "returned" ? (
+      {record && ["returned", "approval_returned"].includes(record.status) ? (
         <>
           <OrderReviewDetails record={record} />
-          <Notice text="تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة. عدّل بيانات الأمر لمعالجة سبب عدم الموافقة وملاحظات التعديل، ثم اكتب بيان المعالجة ووقّع من جديد. الحفظ يعيد إرسال نفس المرجع ويطلب استلامًا جديدًا، دون تنفيذ إنتاج أو صرف." />
+          <OrderApprovalStatus record={record} snapshot={snapshot} />
+          <Notice
+            text={
+              needsApproval
+                ? "عالج سبب الإعادة ثم اكتب بيان المعالجة؛ الحفظ يعيد نفس المرجع إلى مدير التسويق والمبيعات لاعتماد النسخة المعدلة قبل الإنتاج."
+                : "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة. عدّل بيانات الأمر لمعالجة سبب عدم الموافقة وملاحظات التعديل، ثم اكتب بيان المعالجة ووقّع من جديد. الحفظ يعيد إرسال نفس المرجع ويطلب استلامًا جديدًا، دون تنفيذ إنتاج أو صرف."
+            }
+          />
         </>
       ) : null}
       <Select
@@ -612,7 +723,9 @@ function OrderForm({
         وقت التسليم الآلي:{" "}
         {record?.data.sentAt
           ? time(record.data.sentAt)
-          : "يسجله النظام عند حفظ وإرسال الأمر إلى مدير الإنتاج"}
+          : needsApproval
+            ? "يسجله النظام بعد التعميد عند إرساله فعليًا إلى مدير الإنتاج"
+            : "يسجله النظام عند حفظ وإرسال الأمر إلى مدير الإنتاج"}
       </Text>
       <Text style={styles.title}>
         بيانات العميل طالب الإنتاج — الاسم والجوال إلزاميان
@@ -630,8 +743,32 @@ function OrderForm({
           />
         ))}
       </Row>
+      {needsApproval ? (
+        <>
+          <Notice text="المسار: المرسل ← تعميد مدير التسويق والمبيعات ← استلام مدير الإنتاج ← التنفيذ. حفظ الأمر هنا لا يجيز الإنتاج قبل التعميد والاستلام." />
+          <Select
+            label="مدير التسويق والمبيعات المعتمِد"
+            value={form.approvalManagerId}
+            onChange={(value) => update("approvalManagerId", value)}
+            options={workerOptions(
+              approvalManagers,
+              "اختيار تلقائي عند وجود مدير واحد",
+            )}
+          />
+          {!approvalManagers.length ? (
+            <Notice
+              tone="warning"
+              text="لا يوجد مدير تسويق ومبيعات نشط مخول بالاعتماد في الدليل الحالي. اطلب ضبط حسابه وصلاحية أوامر الإنتاج؛ لا يُستعاض عنه بموظف غير مخول."
+            />
+          ) : null}
+        </>
+      ) : null}
       <Select
-        label="مدير الإنتاج المستلم"
+        label={
+          needsApproval
+            ? "مدير الإنتاج المستلم بعد التعميد"
+            : "مدير الإنتاج المستلم"
+        }
         value={form.assigneeId}
         onChange={(value) => update("assigneeId", value)}
         options={workerOptions(
@@ -670,7 +807,7 @@ function OrderForm({
         multiline
         placeholder="التفاصيل الإضافية المطلوبة للمنتج أو العينة"
       />
-      {record?.status === "returned" ? (
+      {record && ["returned", "approval_returned"].includes(record.status) ? (
         <Field
           label="بيان معالجة الملاحظة"
           value={form.resolutionNotes}
@@ -678,21 +815,25 @@ function OrderForm({
           multiline
         />
       ) : null}
-      <Signature
-        value={form.signature}
-        onChange={(value) => update("signature", value)}
-      />
       <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
       <Attachments
         value={form.attachments}
         onChange={(value) => update("attachments", value)}
       />
+      <Signature
+        value={form.signature}
+        onChange={(value) => update("signature", value)}
+      />
       <Row>
         <Button
           title={
-            record
-              ? "حفظ التعديل وإرساله لمدير الإنتاج"
-              : "حفظ وإرسال أمر الإنتاج"
+            needsApproval
+              ? record
+                ? "حفظ التعديل وإرساله للتعميد"
+                : "حفظ وإرسال للتعميد"
+              : record
+                ? "حفظ التعديل وإرساله لمدير الإنتاج"
+                : "حفظ وإرسال أمر الإنتاج"
           }
           onPress={() => void save()}
           disabled={action.disabled || (!form.productId && !privileged)}
@@ -709,7 +850,8 @@ function OrderForm({
       {action.notices}
       {!record ? (
         <Text style={styles.muted}>
-          الحفظ يرسل الأمر مباشرة إلى مدير الإنتاج. بعد استلام أمر الإنتاج
+          الحفظ يرسل الأمر إلى مدير التسويق والمبيعات أولًا. لا يصل إلى مدير
+          الإنتاج إلا بعد تعميد النسخة الحالية؛ وبعد استلام مدير الإنتاج
           بالتوقيع يبدأ التنفيذ من نفس الأمر، وطلب المواد الخام اختياري عند
           الحاجة.
         </Text>
@@ -728,7 +870,17 @@ function OrderCard(
   const { record, snapshot } = props;
   const [editing, setEditing] = useState(false);
   const [resending, setResending] = useState(false);
-  const [receiver, setReceiver] = useState(String(record.assigneeId ?? ""));
+  const approvalWorkflow = record.data.approvalWorkflowVersion === 1;
+  const [receiver, setReceiver] = useState(
+    String(
+      approvalWorkflow
+        ? (record.data.productionAssigneeId ?? "")
+        : (record.assigneeId ?? ""),
+    ),
+  );
+  const [approvalManager, setApprovalManager] = useState(
+    String(record.data.approvalManagerId ?? ""),
+  );
   const [signature, setSignature] = useState("");
   const [resolutionNotes, setResolutionNotes] = useState("");
   const [filing, setFiling] = useState(false);
@@ -744,7 +896,8 @@ function OrderCard(
   }, props.busy);
   const completed = record.status === "completed";
   const filed = record.status === "filed";
-  const returned = record.status === "returned";
+  const returned = ["returned", "approval_returned"].includes(record.status);
+  const approvalPending = record.status === "pending_approval";
   const hasEffects = orderHasVisibleEffects(
     props.accountingSnapshot ?? snapshot,
     record.id,
@@ -753,7 +906,12 @@ function OrderCard(
     !!user &&
     user.isActive !== 0 &&
     (user.role === "admin" || record.ownerId === user.id);
-  const mutable = !completed && !filed && !hasEffects && (!returned || creator);
+  const mutable =
+    !completed &&
+    !filed &&
+    !hasEffects &&
+    (!returned || creator) &&
+    (!approvalWorkflow || creator);
   const recipientDecision =
     record.status === "sent" &&
     record.data.returnPending !== true &&
@@ -766,7 +924,14 @@ function OrderCard(
         throw new Error(
           "لا يتيح هذا الأمر التعديل أو إعادة الإرسال؛ المعاد للمنشئ أو الأدمن فقط قبل الآثار، والنهائي للقراءة",
         );
-      if (receiver && Number(receiver) !== record.assigneeId && !creator)
+      if (
+        receiver &&
+        Number(receiver) !==
+          (approvalWorkflow
+            ? record.data.productionAssigneeId
+            : record.assigneeId) &&
+        !creator
+      )
         throw new Error("تغيير المستلم للمنشئ أو الأدمن فقط");
       if (returned) requireText(resolutionNotes, "بيان معالجة الملاحظة");
       requireSignature(signature);
@@ -775,6 +940,14 @@ function OrderCard(
         {
           signature,
           ...(receiver ? { assigneeId: Number(receiver) } : {}),
+          ...(approvalWorkflow
+            ? {
+                ...(receiver ? { productionAssigneeId: Number(receiver) } : {}),
+                ...(approvalManager
+                  ? { approvalManagerId: Number(approvalManager) }
+                  : {}),
+              }
+            : {}),
           ...(returned ? { resolutionNotes: resolutionNotes.trim() } : {}),
         },
         record,
@@ -782,7 +955,26 @@ function OrderCard(
       if (
         !result?.record ||
         result.record.id !== record.id ||
-        result.record.status !== "sent" ||
+        result.record.status !==
+          (approvalWorkflow ? "pending_approval" : "sent") ||
+        (approvalWorkflow &&
+          (result.record.data?.approvalWorkflowVersion !== 1 ||
+            result.record.assigneeId !== result.record.data.approvalManagerId ||
+            result.record.data.approvalCycle <= record.data.approvalCycle ||
+            [
+              "receivedAt",
+              "receivedBy",
+              "receivedVersion",
+              "receivedSendCount",
+              "receiveSignature",
+            ].some(
+              (field) =>
+                result.record.data[field] != null &&
+                result.record.data[field] !== "",
+            ) ||
+            !snapshot.orderApprovalManagers?.some(
+              (person) => person.id === result.record.assigneeId,
+            ))) ||
         orderReceiptIsCurrent(result.record)
       )
         throw new Error(
@@ -835,6 +1027,7 @@ function OrderCard(
         onClose={() => setSendConfirmation(null)}
       />
       <Header record={record} snapshot={snapshot} />
+      <OrderApprovalStatus record={record} snapshot={snapshot} />
       {editing && mutable ? (
         <OrderForm {...props} close={() => setEditing(false)} />
       ) : (
@@ -860,7 +1053,9 @@ function OrderCard(
                 ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة — غير جاهز للإنتاج"
                 : filed
                   ? "محفوظ دون تنفيذ — لا استلام أو إنتاج"
-                  : "مرسل — بانتظار الاستلام والموافقة"}
+                  : approvalPending
+                    ? "بانتظار تعميد مدير التسويق والمبيعات — لم يرسل للإنتاج"
+                    : "مرسل — بانتظار الاستلام والموافقة"}
           </Text>
           <Text style={styles.text}>
             المواصفات الفنية:{" "}
@@ -900,6 +1095,20 @@ function OrderCard(
               تعليمات التنفيذ: {record.data.instructions}
             </Text>
           ) : null}
+          {!resending && approvalPending ? (
+            <OrderApprovalDecision
+              {...props}
+              onDecided={(saved, repeated) => {
+                if (props.onSent) props.onSent(saved, repeated);
+                else if (user)
+                  setSendConfirmation({
+                    record: saved,
+                    actorId: user.id,
+                    repeated,
+                  });
+              }}
+            />
+          ) : null}
           {!resending ? (
             <ProductionOrderInboxCard {...props} decisionOnly />
           ) : null}
@@ -912,7 +1121,9 @@ function OrderCard(
               text={
                 returned
                   ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة؛ لا يملك حسابك صلاحية التعديل أو الحفظ النهائي دون تنفيذ. يتابعه المنشئ أو الأدمن فقط."
-                  : "لا يمكن تعديل الأمر أو إعادة إرساله لوجود آثار إنتاج أو صرف."
+                  : approvalPending
+                    ? "أمر معروض للمراجعة؛ قرار التعميد أو الرفض للمدير المخول المعيّن فقط، ولا يتيح هذا العرض تشغيله."
+                    : "لا يمكن تعديل الأمر أو إعادة إرساله لوجود آثار إنتاج أو صرف."
               }
               tone="warning"
             />
@@ -924,10 +1135,31 @@ function OrderCard(
                   tone="warning"
                 />
               ) : null}
+              {approvalWorkflow ? (
+                <Select
+                  label="مدير التسويق والمبيعات المعتمِد"
+                  value={approvalManager}
+                  onChange={(value) => {
+                    setApprovalManager(value);
+                    setSignature("");
+                  }}
+                  options={workerOptions(
+                    snapshot.orderApprovalManagers ?? [],
+                    "اختر مدير التعميد",
+                  )}
+                />
+              ) : null}
               <Select
-                label="مدير الإنتاج المستلم"
+                label={
+                  approvalWorkflow
+                    ? "مدير الإنتاج المستلم بعد التعميد"
+                    : "مدير الإنتاج المستلم"
+                }
                 value={receiver}
-                onChange={setReceiver}
+                onChange={(value) => {
+                  setReceiver(value);
+                  setSignature("");
+                }}
                 options={workerOptions(
                   directorStaff(snapshot),
                   "اختيار تلقائي حسب صلاحية الخادم",
@@ -937,7 +1169,10 @@ function OrderCard(
                 <Field
                   label="بيان معالجة الملاحظة"
                   value={resolutionNotes}
-                  onChange={setResolutionNotes}
+                  onChange={(value) => {
+                    setResolutionNotes(value);
+                    setSignature("");
+                  }}
                   multiline
                 />
               ) : null}
@@ -983,9 +1218,11 @@ function OrderCard(
                     <View style={styles.orderAction}>
                       <Button
                         title={
-                          record.status === "draft"
-                            ? "إرسال إلى مدير الإنتاج"
-                            : "إعادة إرسال وإشعار المستلم"
+                          approvalWorkflow
+                            ? "إعادة إرسال للتعميد"
+                            : record.status === "draft"
+                              ? "إرسال إلى مدير الإنتاج"
+                              : "إعادة إرسال وإشعار المستلم"
                         }
                         onPress={() => {
                           if (action.disabled || !mutable || filing) return;
@@ -1055,22 +1292,37 @@ export function OrdersPanel(props: PanelProps) {
   const [deletionMessage, setDeletionMessage] = useState("");
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const { user } = useAuth();
-  const [sendConfirmation, setSendConfirmation] =
-    useState<SendConfirmation | null>(null);
+  const actorId = user && user.isActive !== 0 ? user.id : null;
+  const scope = useRef({ actorId, generation: 0 });
+  if (scope.current.actorId !== actorId)
+    scope.current = { actorId, generation: scope.current.generation + 1 };
+  const generation = scope.current.generation;
+  const currentScope = () =>
+    actorId !== null &&
+    scope.current.actorId === actorId &&
+    scope.current.generation === generation;
+  const [sendConfirmation, setSendConfirmation] = useState<
+    (SendConfirmation & { generation: number }) | null
+  >(null);
   const sent = (record: OpRecord, repeated = false) => {
-    if (user) setSendConfirmation({ record, actorId: user.id, repeated });
+    if (currentScope())
+      setSendConfirmation({ record, actorId: actorId!, repeated, generation });
   };
   const deleted = (message: string, record: OpRecord) => {
+    if (!currentScope()) return;
     setDeletionMessage(message);
     setSavedMessage("");
     setDeletedIds((previous) => [...new Set([...previous, record.id])]);
   };
   const saved = (record: OpRecord, repeated = false) => {
+    if (!currentScope()) return;
     setNewOpen(false);
     setTab("orders");
     sent(record, repeated);
     setSavedMessage(
-      `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. تابع الاستلام والموافقة أو ملاحظات المستلم هنا؛ التنفيذ وطلب المواد من شاشة الإنتاج للمخوّلين.`,
+      record.status === "pending_approval"
+        ? `تم حفظ ${record.reference} وإرساله لتعميد مدير التسويق والمبيعات؛ لن يصل إلى الإنتاج قبل الاعتماد.`
+        : `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. تابع الاستلام والموافقة أو ملاحظات المستلم هنا؛ التنفيذ وطلب المواد من شاشة الإنتاج للمخوّلين.`,
     );
   };
   const orders = props.snapshot.records
@@ -1089,8 +1341,8 @@ export function OrdersPanel(props: PanelProps) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const followUp = orders.filter(
     (record) =>
-      tab !== "filed" &&
-      record.status === "returned" &&
+      tab === "orders" &&
+      ["returned", "approval_returned"].includes(record.status) &&
       !!user &&
       (record.ownerId === user.id || user.role === "admin"),
   );
@@ -1105,11 +1357,21 @@ export function OrdersPanel(props: PanelProps) {
       record.status !== "filed" &&
       !followUp.some((item) => item.id === record.id),
   );
-  const visibleOrders = tab === "filed" ? filedOrders : otherOrders;
+  const approvalOrders = orders.filter(
+    (record) => record.status === "pending_approval",
+  );
+  const visibleOrders =
+    tab === "filed"
+      ? filedOrders
+      : tab === "approvals"
+        ? approvalOrders
+        : otherOrders;
   return (
     <View style={styles.panel}>
       <OrderSendConfirmation
-        confirmation={sendConfirmation}
+        confirmation={
+          sendConfirmation?.generation === generation ? sendConfirmation : null
+        }
         snapshot={props.snapshot}
         onClose={() => setSendConfirmation(null)}
       />
@@ -1123,6 +1385,12 @@ export function OrdersPanel(props: PanelProps) {
           secondary={tab !== "orders"}
           disabled={props.busy}
           onPress={() => setTab("orders")}
+        />
+        <Button
+          title={`بانتظار التعميد (${approvalOrders.length})`}
+          secondary={tab !== "approvals"}
+          disabled={props.busy}
+          onPress={() => setTab("approvals")}
         />
         <Button
           title="الأوامر المحفوظة"
@@ -1166,7 +1434,9 @@ export function OrdersPanel(props: PanelProps) {
               text={
                 tab === "filed"
                   ? "لا توجد أوامر محفوظة نهائيًا تملك صلاحية عرضها."
-                  : "لا توجد أوامر إنتاج ضمن السجلات المخوّل بها."
+                  : tab === "approvals"
+                    ? "لا توجد أوامر بانتظار التعميد ضمن صندوقك المخوّل."
+                    : "لا توجد أوامر إنتاج ضمن السجلات المخوّل بها."
               }
             />
           ) : (

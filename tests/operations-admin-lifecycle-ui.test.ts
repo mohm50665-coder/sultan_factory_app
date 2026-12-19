@@ -1,3 +1,4 @@
+import * as stageDeliveryResponse from "../shared/operations-stage-delivery-response";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
@@ -229,6 +230,8 @@ function harness(
       useAuth: () => ({ user: actor, isLoading: authLoading }),
     },
     "@/shared/operations-model": model,
+    "../../shared/operations-stage-delivery-response": stageDeliveryResponse,
+    "@/shared/operations-stage-delivery-response": stageDeliveryResponse,
     "../../shared/operations-model": model,
     "../../shared/operations-order-cascade": cascade,
     "../../shared/operations-order-cascade-response": cascadeResponse,

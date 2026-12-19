@@ -743,6 +743,7 @@ function operationalPrintValues(data: OpData): OpData {
     "damagedPairs",
     "damagedFirstPairs",
     "damagedSecondPairs",
+    "damageReason",
     "convertedPairs",
     "remainingFirstPairs",
     "remainingSecondPairs",
@@ -847,6 +848,23 @@ function operationalPrintValues(data: OpData): OpData {
       )
       .map((field) => [field, data[field]]),
   );
+  for (const [field, label] of [
+    ["approvalCycle", "دورة التعميد"],
+    ["approvalSubmittedAt", "وقت التقديم للتعميد"],
+    ["approvalSubmittedByName", "المرسل للتعميد"],
+    ["approvedAt", "وقت التعميد"],
+    ["approvedByName", "مسؤول التعميد"],
+    ["approvalNotes", "ملاحظات التعميد"],
+    ["approvalReturnReason", "سبب رفض التسويق والمبيعات"],
+    ["approvalReturnNotes", "ملاحظات رفض التسويق"],
+    ["approvalReturnedAt", "وقت رفض التسويق"],
+    ["approvalReturnedByName", "المعيد من التسويق"],
+  ])
+    if (
+      data[field] != null &&
+      ["string", "number"].includes(typeof data[field])
+    )
+      values[label] = data[field];
   if (Array.isArray(data.lines))
     values["البنود المحفوظة"] = data.lines
       .map((line: OpData) => {
@@ -1088,8 +1106,26 @@ export function RecordPrint({
           .join("، ")
       : "غير مسجلة";
     const lastSend = timeline
-      .filter((entry) => ["order.submit", "order.send"].includes(entry.action))
+      .filter((entry) =>
+        record.data.approvalWorkflowVersion === 1
+          ? entry.action === "order.approve"
+          : ["order.submit", "order.send"].includes(entry.action),
+      )
       .at(-1);
+    if (record.data.approvalWorkflowVersion === 1) {
+      printableData["مرحلة التعميد"] = orderLifecycleStatusLabel(
+        record.status,
+        record.data,
+      );
+      printableData["المراجع المعيّن"] =
+        [...snapshot.staff, ...(snapshot.orderApprovalManagers ?? [])].find(
+          (person) => person.id === record.data.approvalManagerId,
+        )?.name ?? "غير متاح";
+      printableData["وقت التقديم للتعميد"] = record.data.approvalSubmittedAt
+        ? time(record.data.approvalSubmittedAt)
+        : "غير مسجل";
+      printableData["دورة التعميد"] = record.data.approvalCycle;
+    }
     printableData["وقت التسليم الآلي الفعلي"] =
       lastSend?.at ?? "لا حدث إرسال متاح";
     printableData["مسؤول الإرسال"] = lastSend?.actorName ?? "غير مسجل";
@@ -1097,7 +1133,9 @@ export function RecordPrint({
       ? "موثق في سجل الإرسال أدناه"
       : "غير مسجل";
     const decisions = timeline.filter((entry) =>
-      ["order.return", "order.file"].includes(entry.action),
+      ["order.return", "order.file", "order.approve", "order.reject"].includes(
+        entry.action,
+      ),
     );
     for (const entry of [decisions.at(-1), lastSend, receipt])
       if (entry)
