@@ -27,6 +27,8 @@ import {
   orderSignatureHtml,
   orderTimelineDecisionValues,
   orderTimelineProductValues,
+  productionExecutionValues,
+  isOrderSignatureImage,
 } from "./operations-order-timeline";
 
 export type ReportFilters = {
@@ -59,6 +61,8 @@ export interface ReportRow {
   id: string;
   values: Record<string, string | number | null>;
   sources: ReportSource[];
+  /** Authorized private key or inline raster, never an arbitrary image URL. */
+  image?: string;
 }
 export interface ReportSection {
   id: string;
@@ -381,13 +385,20 @@ function movementCreatingEvent(state: OpState, movement: OpMovement) {
       ? candidates[0]
       : undefined;
 }
-function batchFact(state: OpState, record: OpRecord) {
-  const events = recordEvents(state, record.id, "batch.finish");
+function batchFact(state: OpState, record: OpRecord, through?: string) {
+  const events = recordEvents(state, record.id, "batch.finish").filter(
+    (event) =>
+      !through || (operationsBusinessDate(event.at) ?? "9999") <= through,
+  );
   const event = events[events.length - 1];
-  const data = event ? { ...record.data, ...event.snapshot } : record.data;
+  const hasEvents = state.events.some(
+    (candidate) =>
+      candidate.recordId === record.id && candidate.action === "batch.finish",
+  );
+  const data = event ? event.snapshot : hasEvents ? {} : record.data;
   const date =
-    operationsBusinessDate(data.endedAt) ??
-    (event ? operationsBusinessDate(event.at) : null);
+    (event ? operationsBusinessDate(event.at) : null) ??
+    operationsBusinessDate(data.endedAt);
   return { record, event, data, date };
 }
 function invoiceResponsible(state: OpState, invoice: OpRecord): number {
@@ -637,7 +648,7 @@ export function buildOperationsReport(
   const shifts = state.records.filter((r) => r.kind === "shift");
   const allFacts = state.records
     .filter((r) => r.kind === "batch")
-    .map((r) => batchFact(state, r));
+    .map((r) => batchFact(state, r, to));
   const periodFacts = allFacts.filter(
     (f) =>
       inPeriod(f.date, from, to) &&
@@ -984,7 +995,10 @@ export function buildOperationsReport(
     .filter(
       (entry) =>
         inPeriod(operationsBusinessDate(entry.at), from, to) &&
-        matchesRecord(byId.get(entry.recordId)),
+        matchesRecord(byId.get(entry.recordId)) &&
+        (entry.action !== "yarn.consume" ||
+          !filtered ||
+          matchesRecord(byId.get(entry.batchId ?? ""))),
     )
     .map((entry) => {
       const record = byId.get(entry.recordId)!;
@@ -1076,6 +1090,7 @@ export function buildOperationsReport(
         orderTimelineDecisionValues({ action: "", snapshot: {} } as OpEvent),
       ),
       ...Object.keys(materialsWorkflowValues({})),
+      ...Object.keys(productionExecutionValues({})),
       "بنود المواد وكميات الجولة",
       "التوقيع",
     ],
@@ -1097,10 +1112,81 @@ export function buildOperationsReport(
     ...state,
     serverTime: (snapshot as OpState & { serverTime?: string }).serverTime,
   });
+  const custodyBefore = new Map<
+    string,
+    {
+      received: number | null;
+      consumed: number | null;
+      remaining: number | null;
+    }
+  >();
+  const custodyAtEnd = new Map<
+    string,
+    {
+      received: number | null;
+      consumed: number | null;
+      remaining: number | null;
+    }
+  >();
+  const optionalNumber = (value: unknown) =>
+    value != null && value !== "" && Number.isFinite(Number(value))
+      ? Number(value)
+      : null;
+  for (const entry of history) {
+    const day = operationsBusinessDate(entry.at);
+    if (
+      !day ||
+      day > to ||
+      entry.recordKind !== "yarn_request" ||
+      !matchesRecord(byId.get(entry.recordId))
+    )
+      continue;
+    const previous = custodyAtEnd.get(entry.recordId) ?? {
+      received: null,
+      consumed: null,
+      remaining: null,
+    };
+    let balance = previous;
+    if (entry.action === "yarn.consume") {
+      balance = {
+        received: optionalNumber(
+          entry.values["المستلم التراكمي من العهدة (جم)"],
+        ),
+        consumed: optionalNumber(
+          entry.values["المستهلك التراكمي من العهدة (جم)"],
+        ),
+        remaining: optionalNumber(entry.values["المتبقي من العهدة (جم)"]),
+      };
+    } else if (entry.action === "yarn.receive") {
+      const threads = entry.lines.filter((line) => line.section === "threads");
+      if (!threads.length) continue;
+      const received =
+        threads.length && threads.every((line) => line.received !== null)
+          ? sum(threads, (line) => line.received!)
+          : null;
+      balance = {
+        received,
+        consumed: previous.consumed,
+        remaining:
+          received !== null && previous.consumed !== null
+            ? materialAdd(received, -previous.consumed)
+            : null,
+      };
+    } else continue;
+    custodyAtEnd.set(entry.recordId, balance);
+    if (day < from) custodyBefore.set(entry.recordId, balance);
+  }
+  let custodyDelta = 0;
+  let custodyDeltaKnown = true;
   const materialHistoryRows = (entry: MaterialsRequestHistoryEntry) => {
     const r = byId.get(entry.recordId)!;
     if (
       !matchesRecord(r) ||
+      (entry.action === "yarn.consume" &&
+        filtered &&
+        !matchesRecord(
+          byId.get(String(entry.values["معرّف دفعة الخصم"] ?? "")),
+        )) ||
       !inPeriod(operationsBusinessDate(entry.at), from, to)
     )
       return;
@@ -1119,6 +1205,36 @@ export function buildOperationsReport(
       actorId: entry.actorId,
       signature: entry.signature,
     };
+    if (entry.action === "yarn.consume") {
+      const delta = optionalNumber(entry.values["دلتا خصم العهدة (جم)"]);
+      if (delta !== null) custodyDelta = materialAdd(custodyDelta, delta);
+      else custodyDeltaKnown = false;
+      const opening = custodyBefore.get(r.id);
+      yarnRows.push(
+        row(
+          entry.id,
+          {
+            المرجع: r.reference,
+            التاريخ: date,
+            "وقت الإجراء الفعلي": entry.at,
+            ...identityValues(entry.order),
+            ...entry.productValues,
+            ...entry.values,
+            "رصيد العهدة قبل الفترة (جم)": opening?.remaining ?? null,
+            "المستهلك قبل الفترة (جم)": opening?.consumed ?? null,
+            القسم: "استهلاك عهدة خيوط الإنتاج",
+            الوحدة: "جم",
+            الإجراء: entry.actionLabel,
+            "رمز الإجراء": entry.action,
+            المسؤول: entry.actorName,
+            الإصدار: entry.version,
+            التوقيع: entry.signature ? "موثق" : "غير مسجل",
+          },
+          [s],
+        ),
+      );
+      return;
+    }
     if (!administrative && !purchase) {
       const deficits = { grams: 0, materials: new Map<string, number>() };
       for (const line of entry.lines) {
@@ -1328,6 +1444,8 @@ export function buildOperationsReport(
       "الصرف الفعلي (جم)",
       "الاستلام (جم)",
       "الناقص عند الحدث (جم)",
+      "رصيد العهدة قبل الفترة (جم)",
+      "المستهلك قبل الفترة (جم)",
       ...Object.keys(materialsWorkflowValues({})),
       ...Object.keys(
         adminLifecycleEventValues({ action: "", snapshot: {} } as OpEvent),
@@ -1344,6 +1462,19 @@ export function buildOperationsReport(
       "المصروف (جم)": yarnIssuedGrams,
       "المستلم (جم)": yarnReceivedGrams,
       "آخر نقص للعهد النشطة بالفترة (جم)": yarnDeficitGrams,
+      "دلتا خصم العهدة خلال الفترة (جم)": custodyDeltaKnown
+        ? custodyDelta
+        : null,
+      "رصيد العهد قبل الفترة (جم)":
+        custodyBefore.size &&
+        [...custodyBefore.values()].every((value) => value.remaining !== null)
+          ? sum([...custodyBefore.values()], (value) => value.remaining!)
+          : null,
+      "رصيد العهد حتى نهاية الفترة (جم)":
+        custodyAtEnd.size &&
+        [...custodyAtEnd.values()].every((value) => value.remaining !== null)
+          ? sum([...custodyAtEnd.values()], (value) => value.remaining!)
+          : null,
       ...materialTotals,
     },
   );
@@ -1383,8 +1514,7 @@ export function buildOperationsReport(
             "أول (زوج)": first,
             "ثانٍ (زوج)": second,
             "المجموع (زوج)": first + second,
-            "إبر تالفة أثناء الإنتاج":
-              f.data.needles == null ? null : nonnegative(f.data.needles),
+            ...productionExecutionValues(f.data),
             الباركود: text(p.barcode ?? f.data.barcode),
             "أمر الإنتاج": orderValues(f.record, f.data)["رقم الطلب"],
             التوقيع: s.signature ? "موثق" : "غير مسجل",
@@ -1392,6 +1522,17 @@ export function buildOperationsReport(
           [s],
         ),
       );
+      // The execution photo is not the older catalogue/order photo.
+      productionRows[productionRows.length - 1].image =
+        typeof f.data.image === "string" &&
+        (/^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(
+          f.data.image,
+        ) ||
+          /^data:image\/(png|jpe?g|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(
+            f.data.image,
+          ))
+          ? f.data.image
+          : undefined;
     });
   }
   const productionPairs = firstPairs + secondPairs;
@@ -1422,6 +1563,8 @@ export function buildOperationsReport(
       "ثانٍ (زوج)",
       "المجموع (زوج)",
       "إبر تالفة أثناء الإنتاج",
+      "عدد الإبر المستخدمة في الإنتاج",
+      "صورة المنتج الفعلية",
       "الباركود",
       "أمر الإنتاج",
       "التوقيع",
@@ -2313,14 +2456,35 @@ const printableReportCell = (
   reportRow: ReportRow,
   column: string,
   section: string,
-) =>
-  column === "التوقيع" && ["orders", "orderTimeline", "yarn"].includes(section)
+  authorizedImages: ReadonlyMap<string, string>,
+) => {
+  if (column === "صورة المنتج الفعلية" && section === "production") {
+    const image = reportRow.image;
+    const resolved = isOrderSignatureImage(image)
+      ? image
+      : image &&
+          /^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(
+            image,
+          )
+        ? authorizedImages.get(image)
+        : undefined;
+    return resolved &&
+      (isOrderSignatureImage(resolved) || /^https?:\/\//.test(resolved))
+      ? `<img alt="صورة المنتج الفعلية" src="${escapeHtml(resolved)}" style="width:90px;height:90px;object-fit:contain" />`
+      : image
+        ? "صورة خاصة — تُفتح بصلاحية قبل الطباعة"
+        : "غير مسجلة";
+  }
+  return column === "التوقيع" &&
+    ["orders", "orderTimeline", "yarn", "production"].includes(section)
     ? orderSignatureHtml(reportRow.sources.find((s) => s.eventId)?.signature)
     : escapeHtml(display(reportRow.values[column]));
+};
 /** Text-based print document; includes every row, period, filters, totals and trace references. */
 export function renderOperationsReportHtml(
   report: OperationsReport,
   sectionId?: string,
+  authorizedImages: ReadonlyMap<string, string> = new Map(),
 ): string {
   const sections = sectionId
     ? report.sections.filter(
@@ -2333,7 +2497,7 @@ export function renderOperationsReportHtml(
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>تقارير العمليات</title><style>@page{size:A4 landscape;margin:12mm}body{font-family:Arial,sans-serif;color:#123D32;font-size:11px}h1{font-size:20px}h2{font-size:16px}table{width:100%;border-collapse:collapse;margin:10px 0}th,td{border:1px solid #bbb;padding:5px;text-align:right;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}section{margin-bottom:20px}.sources{font-size:9px;color:#444}.totals{font-weight:bold}</style></head><body><h1>الأهداف وإجراءات التنفيذ والمراقبة — تقارير العمليات</h1><p>الفترة: ${escapeHtml(report.from)} إلى ${escapeHtml(report.to)}</p><p>الماكينة: ${escapeHtml(report.filterLabels.machine)} | الوردية: ${escapeHtml(report.filterLabels.shift)} | الحالة: ${escapeHtml(report.filterLabels.status)}</p>${report.metricCards.map((m) => `<span>${escapeHtml(m.label)}: ${escapeHtml(display(m.value))} ${escapeHtml(m.unit)} | </span>`).join("")}${sections
     .map(
       (s) =>
-        `<section><h2>${escapeHtml(s.title)}</h2><table><thead><tr>${s.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>مراجع المصدر</th></tr></thead><tbody>${s.rows.length ? s.rows.map((r) => `<tr>${s.columns.map((c) => `<td>${printableReportCell(r, c, s.id)}</td>`).join("")}<td class="sources">${r.sources.map((x) => escapeHtml(printableSource(x))).join("<br>")}</td></tr>`).join("") : `<tr><td colspan="${s.columns.length + 1}">لا نشاط مسجل في الفترة والفلاتر المختارة.</td></tr>`}</tbody></table><p class="totals">${Object.entries(
+        `<section><h2>${escapeHtml(s.title)}</h2><table><thead><tr>${s.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("")}<th>مراجع المصدر</th></tr></thead><tbody>${s.rows.length ? s.rows.map((r) => `<tr>${s.columns.map((c) => `<td>${printableReportCell(r, c, s.id, authorizedImages)}</td>`).join("")}<td class="sources">${r.sources.map((x) => escapeHtml(printableSource(x))).join("<br>")}</td></tr>`).join("") : `<tr><td colspan="${s.columns.length + 1}">لا نشاط مسجل في الفترة والفلاتر المختارة.</td></tr>`}</tbody></table><p class="totals">${Object.entries(
           s.totals,
         )
           .map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(display(v))}`)

@@ -29,6 +29,7 @@ import {
   orderLifecycleStatusLabel,
   orderSignatureHtml,
   orderTimelineProductValues,
+  productionExecutionValues,
 } from "../../shared/operations-order-timeline";
 import { operationDepartment } from "../../shared/operations-engine";
 import { Button, Notice, Row, printHtml, printRecords } from "../operations-ui";
@@ -36,6 +37,8 @@ import { openOperationsFile } from "../../lib/operations-client";
 
 export interface PanelProps {
   snapshot: OpSnapshot;
+  /** Full authorized facts for read-only custody accounting, including disabled execution. */
+  accountingSnapshot?: OpSnapshot;
   run: (command: OpCommand) => Promise<any>;
   busy: boolean;
 }
@@ -94,6 +97,7 @@ export function command(
 }
 export function useAction(run: PanelProps["run"], busy: boolean) {
   const locked = useRef(false);
+  const repeated = useRef(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
@@ -103,12 +107,17 @@ export function useAction(run: PanelProps["run"], busy: boolean) {
   ) {
     if (busy || locked.current) return false;
     locked.current = true;
+    repeated.current = false;
     setPending(true);
     setError("");
     setMessage("");
     try {
       await work();
-      setMessage(success);
+      setMessage(
+        repeated.current
+          ? "تم تنفيذه مسبقًا؛ لم تتكرر الحركة أو خصم العهدة."
+          : success,
+      );
       return true;
     } catch (cause) {
       setError(
@@ -125,8 +134,11 @@ export function useAction(run: PanelProps["run"], busy: boolean) {
   return {
     disabled: busy || pending,
     perform,
-    issue: (action: string, data: OpData, record?: OpRecord) =>
-      run(command(action, data, record)),
+    issue: async (action: string, data: OpData, record?: OpRecord) => {
+      const result = await run(command(action, data, record));
+      if (result?.idempotent === true) repeated.current = true;
+      return result;
+    },
     notices: (
       <>
         {error ? <Notice text={error} tone="error" /> : null}
@@ -376,6 +388,23 @@ export function orderPrintHtml(
     )
     .join("")}`;
 }
+
+/** Only a raster or a private raster key reaches the existing authorized file opener. */
+export async function resolveExecutionPrintImage(
+  value: unknown,
+): Promise<string | undefined> {
+  if (isOrderSignatureImage(value)) return value;
+  if (
+    typeof value !== "string" ||
+    !/^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(value)
+  )
+    return undefined;
+  const resolved = await openOperationsFile(value);
+  if (!/^https?:\/\//.test(resolved))
+    throw new Error("رابط صورة المنتج الخاصة غير صالح");
+  return resolved;
+}
+
 /** Keep operational values and line quantities printable, never nested audit/command/customer snapshots. */
 function operationalPrintValues(data: OpData): OpData {
   const fields = [
@@ -458,6 +487,7 @@ function operationalPrintValues(data: OpData): OpData {
     "yarnUsedGrams",
     "wasteGrams",
     "needles",
+    "needlesUsed",
     "materialsWorkflowVersion",
     "requestNotes",
     "warehouseReceiptNotes",
@@ -553,6 +583,10 @@ function operationalPrintValues(data: OpData): OpData {
   if (values.needles != null) {
     values["إبر تالفة أثناء الإنتاج"] = values.needles;
     delete values.needles;
+  }
+  if (values.needlesUsed != null) {
+    values["عدد الإبر المستخدمة في الإنتاج"] = values.needlesUsed;
+    delete values.needlesUsed;
   }
   return values;
 }
@@ -659,7 +693,12 @@ export function RecordPrint({
             "دوام المستودعات":
               "الأحد–الخميس 10:00–19:00، الجمعة والسبت خارج الدوام — Asia/Riyadh",
           }
-        : operationalPrintValues(record.data);
+        : {
+            ...operationalPrintValues(record.data),
+            ...(record.kind === "batch"
+              ? productionExecutionValues(record.data)
+              : {}),
+          };
   const timeline =
     record.kind === "production_order"
       ? buildProductionOrderTimeline(snapshot, { orderId: record.id })
@@ -791,6 +830,9 @@ export function RecordPrint({
       التوقيع: event.signature ? "موثق" : "—",
       ...adminLifecycleEventValues(event),
       ...orderTimelineProductValues(event.snapshot),
+      ...(record.kind === "batch"
+        ? productionExecutionValues(event.snapshot)
+        : {}),
     }));
   const timelineHistory =
     record.kind === "production_order"
@@ -902,6 +944,32 @@ export function RecordPrint({
       ),
     );
   };
+  const printBatch = async (includeCurrent: boolean) => {
+    const events = snapshot.events.filter(
+      (event) => event.recordId === record.id,
+    );
+    const dataRows = includeCurrent
+      ? [record.data, ...events.map((event) => event.snapshot)]
+      : events.map((event) => event.snapshot);
+    const cache = new Map<string, string | undefined>();
+    const images: (string | undefined)[] = [];
+    for (const data of dataRows) {
+      const image = typeof data.image === "string" ? data.image : "";
+      if (!cache.has(image))
+        cache.set(image, await resolveExecutionPrintImage(image));
+      images.push(cache.get(image));
+    }
+    await printHtml(
+      orderPrintHtml(
+        `${includeCurrent ? "تفاصيل" : "سجل إجراءات"} ${record.reference}`,
+        includeCurrent ? [...detail, ...timelineHistory] : timelineHistory,
+        includeCurrent
+          ? [undefined, ...events.map((event) => event.signature)]
+          : events.map((event) => event.signature),
+        images,
+      ),
+    );
+  };
   return (
     <>
       {action.notices}
@@ -915,20 +983,22 @@ export function RecordPrint({
               () =>
                 isMaterials
                   ? printMaterials(true)
-                  : Promise.resolve(
-                      record.kind === "production_order"
-                        ? printHtml(
-                            orderPrintHtml(
-                              `تفاصيل ${record.reference}`,
-                              [...detail, ...timelineHistory],
-                              [
-                                undefined,
-                                ...timeline.map((entry) => entry.signature),
-                              ],
-                            ),
-                          )
-                        : printRecords(`تفاصيل ${record.reference}`, detail),
-                    ),
+                  : record.kind === "batch"
+                    ? printBatch(true)
+                    : Promise.resolve(
+                        record.kind === "production_order"
+                          ? printHtml(
+                              orderPrintHtml(
+                                `تفاصيل ${record.reference}`,
+                                [...detail, ...timelineHistory],
+                                [
+                                  undefined,
+                                  ...timeline.map((entry) => entry.signature),
+                                ],
+                              ),
+                            )
+                          : printRecords(`تفاصيل ${record.reference}`, detail),
+                      ),
               "تم فتح التفاصيل للطباعة.",
             )
           }
@@ -942,20 +1012,22 @@ export function RecordPrint({
               () =>
                 isMaterials
                   ? printMaterials(false)
-                  : Promise.resolve(
-                      record.kind === "production_order"
-                        ? printHtml(
-                            orderPrintHtml(
+                  : record.kind === "batch"
+                    ? printBatch(false)
+                    : Promise.resolve(
+                        record.kind === "production_order"
+                          ? printHtml(
+                              orderPrintHtml(
+                                `سجل إجراءات ${record.reference}`,
+                                timelineHistory,
+                                timeline.map((entry) => entry.signature),
+                              ),
+                            )
+                          : printRecords(
                               `سجل إجراءات ${record.reference}`,
                               timelineHistory,
-                              timeline.map((entry) => entry.signature),
                             ),
-                          )
-                        : printRecords(
-                            `سجل إجراءات ${record.reference}`,
-                            timelineHistory,
-                          ),
-                    ),
+                      ),
               "تم فتح سجل الإجراءات للطباعة.",
             )
           }

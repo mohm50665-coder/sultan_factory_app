@@ -67,6 +67,34 @@ export const operationsCommandSchema = z
   })
   .strict()
   .superRefine((command, ctx) => {
+    if (
+      [
+        "batch.start",
+        "batch.startGroup",
+        "batch.finish",
+        "batch.finishAndSend",
+      ].includes(command.action) &&
+      command.data.productionEntryVersion !== undefined &&
+      command.data.productionEntryVersion !== 3
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["data", "productionEntryVersion"],
+        message: "إصدار نموذج التنفيذ غير صالح",
+      });
+    if (
+      ["batch.finish", "batch.finishAndSend"].includes(command.action) &&
+      command.data.productionEntryVersion === 3 &&
+      (typeof command.data.needlesUsed !== "number" ||
+        !Number.isSafeInteger(command.data.needlesUsed) ||
+        command.data.needlesUsed < 0 ||
+        command.data.needlesUsed > 2_147_483_647)
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["data", "needlesUsed"],
+        message: "عدد الإبر المستخدمة مطلوب وصحيح وغير سالب",
+      });
     if (isRecordLifecycleAction(command.action)) {
       if (!command.id || command.version === undefined)
         ctx.addIssue({

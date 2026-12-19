@@ -104,7 +104,12 @@ export default function OperationsModuleScreen() {
         ) : (
           Panel &&
           panelSnapshot && (
-            <Panel snapshot={panelSnapshot} run={execute} busy={busy} />
+            <Panel
+              snapshot={panelSnapshot}
+              {...(module === "production" ? { accountingSnapshot: snapshot } : {})}
+              run={execute}
+              busy={busy}
+            />
           )
         ))}
       {snapshot && valid && snapshot.permissions.includes(module) && (

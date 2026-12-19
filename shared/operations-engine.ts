@@ -11,6 +11,11 @@ import {
 } from "./operations-production-commands";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
 import {
+  canonicalBatchYarnUsage,
+  getYarnCustodyBalance,
+  hasProductionYarnEffect,
+} from "./operations-yarn-custody";
+import {
   productionOrderIdentity,
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
@@ -396,6 +401,49 @@ export function validateOperationsSignature(value: unknown): string {
     "التوقيع يحتوي عناصر غير مسموحة",
   );
   return v;
+}
+/** Same raster signatures as the private upload service; no SVG, URLs or MIME-only masquerading. */
+export function isSafeOperationsInlineRaster(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 2_000_000) return false;
+  const match =
+    /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
+  if (!match || match[2].length % 4 !== 0) return false;
+  const alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes: number[] = [];
+  let bits = 0,
+    buffer = 0;
+  for (const character of match[2].slice(0, 24)) {
+    if (character === "=") break;
+    buffer = (buffer << 6) | alphabet.indexOf(character);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 255);
+    }
+  }
+  if (match[1] === "png")
+    return [137, 80, 78, 71, 13, 10, 26, 10].every(
+      (byte, i) => bytes[i] === byte,
+    );
+  if (match[1] === "jpeg")
+    return bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
+  return (
+    [82, 73, 70, 70].every((byte, i) => bytes[i] === byte) &&
+    [87, 69, 66, 80].every((byte, i) => bytes[i + 8] === byte)
+  );
+}
+export function validateOperationsProductImage(value: unknown): void {
+  if (isSafeOperationsInlineRaster(value)) return;
+  const key = typeof value === "string" ? value : (value as OpData | null)?.key;
+  check(
+    typeof key === "string" &&
+      key.startsWith("private/operations/") &&
+      !key.includes("..") &&
+      key.length <= 255,
+    "صورة المنتج مطلوبة: ارفع صورة raster خاصة معتمدة، وليس PDF أو رابطًا عامًا",
+  );
+  // Ownership and authoritative op_files MIME are repository checks under the same DB lock.
 }
 function attachments(data: OpData, required = false) {
   const values = data.attachments ?? [];
@@ -1014,6 +1062,7 @@ export function applyCommand(
       "CONFLICT",
     );
   const touched = new Set<string>();
+  let yarnConsumptionEvent: { requestId: string; snapshot: OpData } | undefined;
   let seq = 0;
   const get = (id: unknown, expected: RecordKind): OpRecord => {
     check(typeof id === "string", "المرجع المرتبط مطلوب");
@@ -2409,7 +2458,8 @@ export function applyCommand(
       "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة",
       "CONFLICT",
     );
-    get(d.machineId, "machine");
+    const machine = get(d.machineId, "machine");
+    status(machine, ["active"]);
     get(d.shiftId, "shift");
     check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
     for (const field of [...PRODUCT_IDENTITY_FIELDS, "productId"])
@@ -2475,10 +2525,17 @@ export function applyCommand(
     linkPlan(d);
     attachments(d);
     signed();
+    check(
+      d.productionEntryVersion === undefined || d.productionEntryVersion === 3,
+      "إصدار نموذج التنفيذ غير صالح",
+    );
     record = create(
       "batch",
       {
         machineId: d.machineId,
+        ...(d.productionEntryVersion === 3
+          ? { productionEntryVersion: 3 }
+          : {}),
         ...productionOrderIdentity(state.records, order),
         orderKind: order.data.orderKind ?? "product",
         instructions: order.data.instructions ?? "",
@@ -2523,8 +2580,25 @@ export function applyCommand(
       "CONFLICT",
     );
     signed();
-    for (const f of ["firstPairs", "secondPairs", "needles"]) pairs(d[f], f);
-    for (const f of ["yarnUsedGrams", "wasteGrams"]) number(d[f], f);
+    check(
+      d.productionEntryVersion === undefined || d.productionEntryVersion === 3,
+      "إصدار نموذج التنفيذ غير صالح",
+    );
+    const entryV3 =
+      d.productionEntryVersion === 3 ||
+      record!.data.productionEntryVersion === 3;
+    for (const f of ["firstPairs", "secondPairs"]) pairs(d[f], f);
+    if (!entryV3 || d.needles !== undefined) pairs(d.needles, "الإبر التالفة");
+    if (entryV3 || d.needlesUsed !== undefined)
+      pairs(d.needlesUsed, "الإبر المستخدمة");
+    number(d.wasteGrams, "الهدر");
+    if (d.attachments !== undefined) attachments(d);
+    const linkedCustody = !!record!.data.yarnRequestId;
+    const canonicalUsage =
+      entryV3 ||
+      linkedCustody ||
+      d.yarnUsageCalculation === "production_components";
+    if (!canonicalUsage) number(d.yarnUsedGrams, "الخيوط المستخدمة");
     check(d.firstPairs + d.secondPairs > 0, "كمية الإنتاج مطلوبة");
     let profile: ReturnType<typeof normalizeTechnicalProfile>;
     try {
@@ -2539,17 +2613,83 @@ export function applyCommand(
     }
     const components = profile.components,
       weight = profile.pairWeightGrams;
-    const automaticUsage =
-      d.yarnUsageCalculation === "production_components"
-        ? calculateProductionYarnUsage(
-            d.firstPairs,
-            d.secondPairs,
-            components,
-            d.wasteGrams,
-          )
-        : undefined;
+    const automaticUsage = canonicalUsage
+      ? calculateProductionYarnUsage(
+          d.firstPairs,
+          d.secondPairs,
+          components,
+          d.wasteGrams,
+        )
+      : undefined;
     if (automaticUsage) d.yarnUsedGrams = automaticUsage.yarnUsedGrams ?? 0;
+    if (entryV3) {
+      check(
+        automaticUsage?.yarnUsedGrams != null && weight > 0,
+        "أوزان خيوط الزوج الموجبة مطلوبة لحساب الاستهلاك",
+      );
+      for (const yarn of record!.data.yarnComposition ?? [])
+        if (yarn.percentage > 0)
+          check(
+            components.some(
+              (component) =>
+                component.name === yarn.name && component.grams > 0,
+            ),
+            `وزن موجب مطلوب للخيط ${yarn.name} في تركيبة الأمر`,
+          );
+      validateOperationsProductImage(
+        d.image !== undefined ? d.image : record!.data.image,
+      );
+    }
     const order = get(record!.data.orderId, "production_order");
+    if (linkedCustody) {
+      const request = get(record!.data.yarnRequestId, "yarn_request");
+      check(
+        !request.data.productionOrderId ||
+          request.data.productionOrderId === order.id,
+        "عهدة الخيوط غير مرتبطة بأمر الإنتاج",
+      );
+      const balance = getYarnCustodyBalance(state, request.id, record!.id);
+      const usage = automaticUsage?.yarnUsedGrams;
+      const previous = hasProductionYarnEffect(state, record!)
+        ? canonicalBatchYarnUsage(record!)
+        : 0;
+      check(
+        balance.receivedGrams !== null &&
+          balance.consumedGrams !== null &&
+          balance.remainingGrams !== null &&
+          usage != null &&
+          previous !== null,
+        "أثر استهلاك عهدة الخيوط غير محسوب؛ استكمل الأوزان أو راجع السجل التاريخي قبل الخصم",
+        "CONFLICT",
+      );
+      check(
+        usage <= balance.remainingGrams,
+        "استهلاك الخيوط يتجاوز المتبقي المستلم فعليًا من العهدة",
+        "CONFLICT",
+      );
+      const consumedGrams =
+        Math.round((balance.consumedGrams + usage) * 1_000_000) / 1_000_000;
+      const remainingGrams =
+        Math.round((balance.receivedGrams - consumedGrams) * 1_000_000) /
+        1_000_000;
+      touch(request);
+      Object.assign(request.data, {
+        productionConsumedGrams: consumedGrams,
+        productionRemainingGrams: remainingGrams,
+      });
+      yarnConsumptionEvent = {
+        requestId: request.id,
+        snapshot: {
+          batchId: record!.id,
+          previousBatchConsumedGrams: previous,
+          batchConsumedGrams: usage,
+          deltaGrams: Math.round((usage - previous) * 1_000_000) / 1_000_000,
+          receivedGrams: balance.receivedGrams,
+          consumedGrams,
+          remainingGrams,
+        },
+      };
+    }
     const completed = state.records
       .filter(
         (x) =>
@@ -2629,11 +2769,17 @@ export function applyCommand(
       pairWeightGrams: weight,
       firstPairs: d.firstPairs,
       secondPairs: d.secondPairs,
-      needles: d.needles,
+      ...(d.needles !== undefined ? { needles: d.needles } : {}),
+      ...(d.needlesUsed !== undefined ? { needlesUsed: d.needlesUsed } : {}),
+      ...(entryV3 ? { productionEntryVersion: 3 } : {}),
+      ...(d.image !== undefined ? { image: clone(d.image) } : {}),
+      ...(d.attachments !== undefined
+        ? { attachments: clone(d.attachments) }
+        : {}),
       yarnUsedGrams: automaticUsage
         ? automaticUsage.yarnUsedGrams
         : d.yarnUsedGrams,
-      ...(d.yarnUsageCalculation === "production_components"
+      ...(canonicalUsage
         ? { yarnUsageCalculation: "production_components" }
         : {}),
       wasteGrams: d.wasteGrams,
@@ -3627,6 +3773,19 @@ export function applyCommand(
     record.assigneeId = data.assigneeId;
   }
   check(record, "لم ينتج الإجراء سجلًا");
+  if (
+    a === "yarn.receive" &&
+    (record.data.productionConsumedGrams !== undefined ||
+      state.records.some(
+        (row) =>
+          row.data.yarnRequestId === record!.id &&
+          hasProductionYarnEffect(state, row),
+      ))
+  ) {
+    const balance = getYarnCustodyBalance(state, record.id);
+    record.data.productionConsumedGrams = balance.consumedGrams;
+    record.data.productionRemainingGrams = balance.remainingGrams;
+  }
   if (record.kind === "production_order" && !isRecordLifecycleAction(a)) {
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
@@ -3651,10 +3810,18 @@ export function applyCommand(
   ];
   for (const [index, r] of ordered.entries()) {
     if (!touched.has(r.id)) continue;
+    const consumption =
+      yarnConsumptionEvent?.requestId === r.id
+        ? yarnConsumptionEvent
+        : undefined;
     const event: OpEvent = {
       id: `event-${state.revision}-${index + 1}`,
-      key: index === 0 ? command.key : `${command.key}#${r.id}`,
-      action: a,
+      key: consumption
+        ? `${command.key}#yarn-consume`
+        : index === 0
+          ? command.key
+          : `${command.key}#${r.id}`,
+      action: consumption ? "yarn.consume" : a,
       recordId: r.id,
       recordKind: r.kind,
       at,
@@ -3665,6 +3832,7 @@ export function applyCommand(
         d.signature ?? (a === "goal.save" ? d.managerSignature : undefined),
       snapshot: {
         ...clone(r.data),
+        ...(consumption ? clone(consumption.snapshot) : {}),
         _status: r.status,
         _assigneeId: r.assigneeId,
         ...(isRecordLifecycleAction(a)

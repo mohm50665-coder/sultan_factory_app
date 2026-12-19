@@ -164,7 +164,7 @@ export function useOperations() {
         if (active.current)
           setMessage(
             result.idempotent
-              ? "العملية محفوظة مسبقًا؛ لم تُكرر الحركة."
+              ? "تم تنفيذه مسبقًا؛ لم تتكرر الحركة أو خصم العهدة."
               : "تم حفظ الإجراء وتحديث صندوق المسؤول بنجاح.",
           );
         return result;

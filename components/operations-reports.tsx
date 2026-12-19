@@ -20,7 +20,14 @@ import {
   orderTimelineProductValues,
   adminLifecycleEventValues,
   adminLifecycleRecordValues,
+  productionExecutionValues,
 } from "../shared/operations-order-timeline";
+import { openOperationsFile } from "../lib/operations-client";
+import {
+  ProductImage,
+  orderPrintHtml,
+  resolveExecutionPrintImage,
+} from "./operations-production/common";
 import {
   buildOperationsReport,
   operationsPeriod,
@@ -140,6 +147,7 @@ const fieldNames: Record<string, string> = {
   savedAt: "حفظ التحصيل",
   wasteGrams: "الهدر (جم)",
   needles: "إبر تالفة أثناء الإنتاج",
+  needlesUsed: "عدد الإبر المستخدمة في الإنتاج",
   yarnUsedGrams: "الخيوط المستخدمة (جم)",
   target: "المستهدف",
   startDate: "بداية الهدف",
@@ -162,6 +170,36 @@ const movementNames: Record<string, string> = {
   correction_in: "تصحيح وارد (تعويض)",
   correction_out: "تصحيح صادر (تعويض)",
 };
+async function printReport(report: OperationsReport, sectionId?: string) {
+  const authorizedImages = new Map<string, string>();
+  try {
+    if (!sectionId || sectionId === "production") {
+      for (const row of report.sections.find(
+        (section) => section.id === "production",
+      )?.rows ?? []) {
+        const image = row.image;
+        if (
+          !image ||
+          authorizedImages.has(image) ||
+          !/^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(
+            image,
+          )
+        )
+          continue;
+        const resolved = await openOperationsFile(image);
+        if (!/^https?:\/\//.test(resolved))
+          throw new Error("رابط صورة المنتج الخاصة غير صالح");
+        authorizedImages.set(image, resolved);
+      }
+    }
+  } catch {
+    // A denied image must not prevent printing the text/signature audit or gain a free URL.
+    authorizedImages.clear();
+  }
+  await printHtml(
+    renderOperationsReportHtml(report, sectionId, authorizedImages),
+  );
+}
 function dateNow(snapshot: OpSnapshot) {
   const date = new Date(snapshot.serverTime);
   return Number.isFinite(date.getTime()) ? date : new Date();
@@ -320,9 +358,7 @@ function SectionView({
           title={`طباعة ${section.title}`}
           secondary
           disabled={busy}
-          onPress={() =>
-            printHtml(renderOperationsReportHtml(report, section.id))
-          }
+          onPress={() => void printReport(report, section.id)}
         />
       </Row>
       {!section.rows.length ? (
@@ -342,6 +378,7 @@ function SectionView({
                   </Text>
                 ))}
               <Sources sources={r.sources} open={open} />
+              {r.image ? <ProductImage value={r.image} /> : null}
             </View>
           ))}
         </View>
@@ -365,6 +402,7 @@ function SectionView({
                 ))}
                 <View style={styles.sourceCell}>
                   <Sources sources={r.sources} open={open} />
+                  {r.image ? <ProductImage value={r.image} /> : null}
                 </View>
               </View>
             ))}
@@ -430,7 +468,7 @@ function SourceModal({
                   ["materials", "materials"],
                 ] as const
               ).flatMap(([field, section]) =>
-                Array.isArray(data[field])
+                event?.action !== "yarn.consume" && Array.isArray(data[field])
                   ? data[field].map((line: any, index: number) => {
                       const fact = material?.lines.find(
                         (saved) =>
@@ -494,6 +532,14 @@ function SourceModal({
       الأزواج:
         movement?.pairs ?? event?.snapshot.pairs ?? record?.data.pairs ?? "",
       التوقيع: s.signature ? "موثق" : "غير مسجل",
+      ...(record?.kind === "batch"
+        ? {
+            ...orderTimelineProductValues(event?.snapshot ?? record.data),
+            ...productionExecutionValues(event?.snapshot ?? record.data),
+            "أول (زوج)": (event?.snapshot ?? record.data).firstPairs ?? null,
+            "ثانٍ (زوج)": (event?.snapshot ?? record.data).secondPairs ?? null,
+          }
+        : {}),
       ...(record ? adminLifecycleRecordValues(record) : {}),
       ...(event ? adminLifecycleEventValues(event) : {}),
       "تفاصيل التصحيح":
@@ -512,6 +558,28 @@ function SourceModal({
           : "",
     }),
   );
+  const printSources = async () => {
+    if (!selected.some(({ record }) => record?.kind === "batch"))
+      return printRecords(
+        "سجلات المصدر — تواريخ الأعمال موضحة لكل سجل",
+        printable,
+      );
+    const images = await Promise.all(
+      selected.map(({ record, event }) =>
+        record?.kind === "batch"
+          ? resolveExecutionPrintImage((event?.snapshot ?? record.data).image)
+          : Promise.resolve(undefined),
+      ),
+    );
+    return printHtml(
+      orderPrintHtml(
+        "سجلات المصدر — تواريخ الأعمال موضحة لكل سجل",
+        printable,
+        selected.map(({ event }) => event?.signature),
+        images,
+      ),
+    );
+  };
   return (
     <Modal visible transparent animationType="fade" onRequestClose={close}>
       <View style={styles.overlay}>
@@ -522,12 +590,7 @@ function SourceModal({
             <Button
               title="طباعة المصادر المفتوحة"
               secondary
-              onPress={() =>
-                printRecords(
-                  "سجلات المصدر — تواريخ الأعمال موضحة لكل سجل",
-                  printable,
-                )
-              }
+              onPress={() => void printSources()}
             />
           </Row>
           <ScrollView contentContainerStyle={styles.stack}>
@@ -587,10 +650,26 @@ function SourceModal({
                           {label}: {value}
                         </Text>
                       ))}
+                    {record?.kind === "batch" ? (
+                      <>
+                        <Text style={styles.text}>
+                          عدد الإبر المستخدمة في الإنتاج:{" "}
+                          {display(
+                            productionExecutionValues(
+                              event?.snapshot ?? record.data,
+                            )["عدد الإبر المستخدمة في الإنتاج"],
+                          )}
+                        </Text>
+                        <ProductImage
+                          value={(event?.snapshot ?? record.data).image}
+                        />
+                      </>
+                    ) : null}
                     {Object.entries(fieldNames)
                       .filter(
                         ([k]) =>
                           (event?.snapshot ?? record?.data)?.[k] != null &&
+                          k !== "needlesUsed" &&
                           !(
                             ["yarn_request", "purchase_request"].includes(
                               record?.kind ?? "",
@@ -600,6 +679,9 @@ function SourceModal({
                               "issuedAt",
                               "receivedGrams",
                               "mode",
+                              ...(event?.action === "yarn.consume"
+                                ? ["receivedAt", "issuedAt"]
+                                : []),
                             ].includes(k)
                           ),
                       )
@@ -821,7 +903,7 @@ function ReportsWorkspace({
             <Button
               title="طباعة التقرير الشامل — جميع الصفوف والفلاتر"
               disabled={busy}
-              onPress={() => printHtml(renderOperationsReportHtml(report))}
+              onPress={() => void printReport(report)}
             />
           </Card>
           {kpis ? (

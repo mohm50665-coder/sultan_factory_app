@@ -15,6 +15,8 @@ import * as timeline from "../shared/operations-order-timeline";
 import * as machines from "../shared/operations-machines";
 import * as products from "../shared/operations-products";
 import * as calculations from "../shared/operations-production-calculations";
+import * as orderQuantity from "../shared/operations-order-quantity";
+import * as custody from "../shared/operations-yarn-custody";
 import type {
   OpActor,
   OpCommand,
@@ -80,6 +82,9 @@ const running = (data: Record<string, any> = {}, status = "running") =>
       firstPairs: 12,
       secondPairs: 0,
       needles: 0,
+      needlesUsed: 0,
+      image: "private/operations/2/actual-product.png",
+      attachments: [],
       wasteGrams: 6,
       components: [{ name: "قطن ممشط", grams: 10, unitPricePerKg: null }],
       ...data,
@@ -169,6 +174,8 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-machines": machines,
     "../../shared/operations-products": products,
     "../../shared/operations-production-calculations": calculations,
+    "../../shared/operations-order-quantity": orderQuantity,
+    "../../shared/operations-yarn-custody": custody,
     "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
     "../operations-ui": { ...controls, printRecords: vi.fn() },
@@ -203,7 +210,14 @@ function harness(actor: OpActor = admin) {
         crypto: { randomUUID: () => "multi-machine-ui-key" },
         require: (dependency: string) => {
           if (dependency in dependencies) return dependencies[dependency];
-          if (dependency === "./common") return load("common");
+          if (
+            [
+              "./common",
+              "./order-quantity",
+              "./production-order-fields",
+            ].includes(dependency)
+          )
+            return load(dependency.slice(2));
           throw new Error(`Unmapped actual UI dependency: ${dependency}`);
         },
       },
@@ -313,7 +327,16 @@ function startForm(extra: OpRecord[] = [], actor = admin) {
     label: string | undefined,
     value: any,
     index = 0,
-  ) => control(render(), type, label, index).props.onChange(value);
+  ) => {
+    if (type === "Quantity")
+      return control(
+        render(),
+        "Field",
+        "زوج",
+        label === "النخب الثاني" ? 1 : 0,
+      ).props.onChange(String(value));
+    return control(render(), type, label, index).props.onChange(value);
+  };
   const select = (...names: string[]) =>
     names.forEach((name) => checkbox(render(), name).props.onPress());
   const submit = async () => {
@@ -379,7 +402,16 @@ function finishForm(current = running(), extra: OpRecord[] = []) {
     label: string | undefined,
     value: any,
     index = 0,
-  ) => control(render(), type, label, index).props.onChange(value);
+  ) => {
+    if (type === "Quantity")
+      return control(
+        render(),
+        "Field",
+        "زوج",
+        label === "النخب الثاني" ? 1 : 0,
+      ).props.onChange(String(value));
+    return control(render(), type, label, index).props.onChange(value);
+  };
   const open = async () => {
     button(render(), "حفظ الكميات وإنهاء التشغيل الآن").props.onPress();
     await tick();
@@ -465,7 +497,10 @@ describe("registered machine helper and multi-machine actual UI", () => {
       checkbox(form.render(), "RS2").props.children[1].props.style[1]
         .writingDirection,
     ).toBe("ltr");
+    expect(checkbox(form.render(), "RS2").props["aria-checked"]).toBe(false);
+    expect(checkbox(form.render(), "RS2").props["aria-disabled"]).toBe(false);
     form.ready();
+    expect(checkbox(form.render(), "RS2").props["aria-checked"]).toBe(true);
     button(form.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
     form.change("Select", "أمر الإنتاج", "order-2", 1);
     form.change("Signature", undefined, "signed-last");
@@ -745,11 +780,19 @@ describe("actual automatic production consumption and quantity-first display", (
       output = form.render();
     expect(
       output
-        .filter((element) => element.type === "Quantity")
-        .map((element) => element.props.label),
+        .filter(
+          (element) =>
+            element.type === "View" &&
+            ["النخب الأول", "النخب الثاني"].includes(
+              element.props.accessibilityLabel,
+            ),
+        )
+        .map((element) => element.props.accessibilityLabel),
     ).toEqual(["النخب الأول", "النخب الثاني"]);
     expect(
-      output.findIndex((element) => element.type === "Quantity"),
+      output.findIndex(
+        (element) => element.props.accessibilityLabel === "النخب الأول",
+      ),
     ).toBeLessThan(
       output.findIndex(
         (element) =>
@@ -859,6 +902,9 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
         firstPairs: 12,
         secondPairs: 0,
         needles: 0,
+        needlesUsed: 0,
+        image: "private/operations/2/actual-product.png",
+        attachments: [],
         wasteGrams: 6,
         yarnUsedGrams: 126,
         signature: "signed",
@@ -891,7 +937,7 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
     await tick();
     expect(control(form.render(), "Signature").props.value).toBe("signed");
   });
-  it("accepts canonical null consumption for missing actual weights without clearing on an incomplete response", async () => {
+  it("blocks v3 finish with missing actual weights before review or API", async () => {
     const form = finishForm(
       running({
         components: [{ name: "قطن ممشط", grams: 0, unitPricePerKg: null }],
@@ -899,18 +945,11 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
       }),
     );
     await form.open();
-    form.change("Select", "موظف الروسو المستلم", "8");
-    form.sign();
-    await form.confirm();
-    expect(form.run).toHaveBeenCalledOnce();
-    expect(form.run.mock.calls[0][0].data).toMatchObject({
-      yarnUsedGrams: 0,
-      yarnUsageCalculation: "production_components",
-    });
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("يلزم وزن موجب");
     expect(form.render().some((element) => element.type === "Signature")).toBe(
       false,
     );
-    expect(notices(form.render())).not.toContain("غير مكتمل");
   });
   it.each([
     undefined,
@@ -1077,5 +1116,421 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
     button(legacy.render(), "إرسال الإنتاج إلى الروسو").props.onPress();
     await tick();
     expect(legacy.run.mock.calls[0][0].action).toBe("batch.send");
+  });
+});
+
+describe("v3 execution fields and finish safeguards in the actual UI", () => {
+  const actualImage = {
+    key: "private/operations/2/new-actual.webp",
+    mime: "image/webp",
+    name: "الصورة الفعلية",
+  };
+  const request = (receivedGrams = 1000) =>
+    make("custody-1", "yarn_request", {
+      productionOrderId: "order-1",
+      receivedGrams,
+    });
+  const fieldBox = (output: Elements, label: string) => {
+    const found = output.find(
+      (element) =>
+        element.type === "View" && element.props.accessibilityLabel === label,
+    );
+    expect(found, label).toBeDefined();
+    return found!;
+  };
+  it("renders exact read-only boxed identity and opens full details without writing", () => {
+    const current = running({
+      colorNumber: "00A7",
+      startedAt: now,
+      needlesUsed: undefined,
+    });
+    const form = finishForm(current, [machine("RS2"), shift]);
+    const output = form.render();
+    for (const label of [
+      "رقم أمر الإنتاج",
+      "تاريخ أمر الإنتاج",
+      "رقم الدفعة",
+      "المنتج",
+      "المقاس",
+      "اسم اللون",
+      "رقم اللون",
+      "كمية أمر الإنتاج",
+      "الماكينة",
+      "الوردية",
+      "بداية التشغيل",
+      "نهاية التشغيل",
+    ])
+      expect(fieldBox(output, label).props.style).toMatchObject({
+        borderWidth: 1,
+        direction: "rtl",
+      });
+    expect(flatten(fieldBox(output, "رقم اللون").props.children)).toContain(
+      "00A7",
+    );
+    expect(flatten(fieldBox(output, "نهاية التشغيل").props.children)).toContain(
+      "غير مسجل",
+    );
+    expect(output.some((element) => element.type === "OrderDetails")).toBe(
+      false,
+    );
+    button(output, "فتح التفاصيل الكاملة والتتبع").props.onPress();
+    expect(
+      form.render().some((element) => element.type === "OrderDetails"),
+    ).toBe(true);
+    expect(form.run).not.toHaveBeenCalled();
+    expect(
+      control(form.render(), "Field", "عدد الإبر المستخدمة في الإنتاج").props
+        .value,
+    ).toBe("");
+  });
+  it.each([
+    [13, "1.1"],
+    [23, "1.11"],
+    [24, "2"],
+  ])(
+    "synchronizes each grade total %s ↔ %s independently in both directions",
+    (pairs, dozens) => {
+      const form = finishForm();
+      form.change("Field", "زوج", String(pairs), 0);
+      expect(control(form.render(), "Field", "درزن", 0).props.value).toBe(
+        dozens,
+      );
+      expect(control(form.render(), "Field", "زوج", 1).props.value).toBe("0");
+      form.change("Field", "درزن", dozens, 1);
+      expect(control(form.render(), "Field", "زوج", 1).props.value).toBe(
+        String(pairs),
+      );
+      form.change("Field", "درزن", dozens, 0);
+      expect(control(form.render(), "Field", "زوج", 0).props.value).toBe(
+        String(pairs),
+      );
+      form.change("Field", "زوج", String(pairs), 1);
+      expect(control(form.render(), "Field", "درزن", 1).props.value).toBe(
+        dozens,
+      );
+      expect(text(form.render())).toContain(
+        `محسوبة آليًا: ${Number(pairs) * 2 * 10 + 6}`,
+      );
+    },
+  );
+  it("preserves OrderQuantity's default label and rejects invalid notation before API", async () => {
+    const ui = harness();
+    const output = ui.render(ui.load("order-quantity").OrderQuantity, {
+      value: 13,
+      onChange: vi.fn(),
+    });
+    expect(text(output)).toContain("الكمية بالأزواج");
+    expect(control(output, "Field", "درزن").props.value).toBe("1.1");
+    const form = finishForm();
+    form.change("Field", "درزن", "1.12");
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("أعداد صحيحة غير سالبة");
+  });
+  it("accepts an explicit zero used-needle entry but never defaults an absent historical value", async () => {
+    const form = finishForm(running({ needlesUsed: undefined }));
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain(
+      "عدد الإبر المستخدمة في الإنتاج مطلوب",
+    );
+    form.change("Field", "عدد الإبر المستخدمة في الإنتاج", "0");
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run.mock.calls[0][0].data).toMatchObject({
+      productionEntryVersion: 3,
+      needlesUsed: 0,
+      needles: 0,
+    });
+  });
+  it.each([
+    "",
+    "https://example.com/fake.png",
+    "private/operations/2/design.pdf",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+  ])("requires an actual raster image instead of %s", async (image) => {
+    const form = finishForm(running({ image, attachments: [] }));
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("صورة المنتج الفعلية مطلوبة");
+    form.change("Attachments", undefined, [
+      { key: "private/operations/2/file.pdf", mime: "application/pdf" },
+      actualImage,
+    ]);
+    expect(
+      control(
+        form.render(),
+        "Select",
+        "صورة المنتج الفعلية من المرفقات الخاصة",
+      ).props.options.map((item: any) => item.value),
+    ).toEqual(["", actualImage.key]);
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run.mock.calls[0][0].data).toMatchObject({
+      productionEntryVersion: 3,
+      image: actualImage.key,
+      attachments: [expect.anything(), actualImage],
+    });
+  });
+  it("reuses an authorized order raster image without a second upload and never substitutes its PDF", async () => {
+    const form = finishForm(running({ image: "", attachments: [] }));
+    const currentOrder = form.props.snapshot.records.find(
+      (item) => item.kind === "production_order",
+    )!;
+    currentOrder.data.attachments = [
+      { key: "private/operations/2/order.pdf", mime: "application/pdf" },
+      actualImage,
+    ];
+    expect(
+      control(form.render(), "Select", "صورة المنتج الفعلية من المرفقات الخاصة")
+        .props.value,
+    ).toBe(actualImage.key);
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run.mock.calls[0][0].data.image).toBe(actualImage.key);
+  });
+  it.each(["used", "image", "attachments"])(
+    "invalidates the signature and final confirmation when %s changes",
+    async (kind) => {
+      const form = finishForm();
+      await form.open();
+      form.change("Select", "موظف الروسو المستلم", "8");
+      form.sign();
+      if (kind === "used")
+        form.change("Field", "عدد الإبر المستخدمة في الإنتاج", "4");
+      if (kind === "image")
+        form.change("Select", "صورة المنتج الفعلية من المرفقات الخاصة", "");
+      if (kind === "attachments")
+        form.change("Attachments", undefined, [actualImage]);
+      expect(
+        form
+          .render()
+          .some(
+            (element) =>
+              element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+          ),
+      ).toBe(false);
+      expect(notices(form.render())).toContain("ألغيت صلاحية التأكيد السابق");
+      expect(form.run).not.toHaveBeenCalled();
+    },
+  );
+  it("requires each positive requested yarn weight but permits zero legacy extras", async () => {
+    const form = finishForm(
+      running({
+        yarnComposition: [
+          { name: "قطن ممشط", percentage: 75 },
+          { name: "نايلون", percentage: 25 },
+        ],
+        components: [
+          { name: "قطن ممشط", grams: 10 },
+          { name: "نايلون", grams: 0 },
+          { name: "إضافة قديمة", grams: 0 },
+        ],
+      }),
+    );
+    await form.open();
+    expect(notices(form.render())).toContain(
+      "أدخل وزنًا موجبًا للخيط المطلوب: نايلون",
+    );
+    form.change("Field", "وزن المكون بالجرام", "1", 1);
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.components[2].grams).toBe(0);
+  });
+  it("projects canonical custody across machines excluding raw material quantities and confirms the returned balance", async () => {
+    const custodyRecord = request();
+    custodyRecord.data.materialsWorkflowVersion = 2;
+    custodyRecord.data.receivedResponseCount = 1;
+    custodyRecord.data.receiveSignature = "received";
+    custodyRecord.data.lines = [{ receivedGrams: 1000 }];
+    custodyRecord.data.materials = [{ receivedQuantity: 99999, unit: "حبة" }];
+    const previous = {
+      ...running(
+        { yarnRequestId: custodyRecord.id, firstPairs: 10, wasteGrams: 0 },
+        "sent",
+      ),
+      id: "previous-machine",
+      version: 4,
+    };
+    const form = finishForm(running({ yarnRequestId: custodyRecord.id }), [
+      custodyRecord,
+      previous,
+    ]);
+    const read = (label: string) =>
+      flatten(fieldBox(form.render(), label).props.children);
+    expect(read("الخيوط المستلمة فعليًا (جم)")).toContain("1000");
+    expect(read("الخيوط المستهلكة المحفوظة (جم)")).toContain("100");
+    expect(read("رصيد العهدة الحالي (جم)")).toContain("900");
+    expect(read("المتبقي المتوقع بعد حفظ الدفعة (جم)")).toContain("774");
+    expect(notices(form.render())).toContain("لا يثبت الخصم إلا بنجاح");
+    expect(form.run).not.toHaveBeenCalled();
+    const original = form.run.getMockImplementation()!;
+    form.run.mockImplementation(async (command) => {
+      const result = await original(command);
+      const savedRequest = {
+        ...custodyRecord,
+        version: 4,
+        data: {
+          ...custodyRecord.data,
+          productionConsumedGrams: 226,
+          productionRemainingGrams: 774,
+        },
+      };
+      result.records.push(savedRequest);
+      return result;
+    });
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
+  });
+  it("blocks exceeding actual custody, invalidates review on custody version change, and retains a draft after an unconfirmed balance", async () => {
+    const custodyRecord = request(125);
+    const form = finishForm(running({ yarnRequestId: custodyRecord.id }), [
+      custodyRecord,
+    ]);
+    await form.open();
+    expect(notices(form.render())).toContain("يتجاوز رصيد عهدة الخيوط");
+    expect(form.run).not.toHaveBeenCalled();
+    custodyRecord.data.receivedGrams = 1000;
+    custodyRecord.version++;
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    custodyRecord.version++;
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+        ),
+    ).toBe(false);
+    await form.open();
+    form.sign();
+    await form.confirm();
+    expect(notices(form.render())).toContain("لم يؤكد الرد رصيد عهدة الخيوط");
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+    expect(
+      control(form.render(), "Field", "عدد الإبر المستخدمة في الإنتاج").props
+        .value,
+    ).toBe("0");
+  });
+  it("shows direct production explicitly and preserves draft when v3 image or used needles are absent from the response", async () => {
+    const form = finishForm();
+    expect(notices(form.render())).toContain(
+      "إنتاج مباشر — لا عهدة مرتبطة للخصم",
+    );
+    const original = form.run.getMockImplementation()!;
+    form.run.mockImplementation(async (command) => {
+      const result = await original(command);
+      delete result.record.data.needlesUsed;
+      return result;
+    });
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(notices(form.render())).toContain("رد حفظ الإنتاج غير مكتمل");
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+  });
+  it("selects all 28 approved machines plus a custom one and sends a single v3 start", async () => {
+    const form = startForm();
+    form.props.snapshot.records = [
+      order(),
+      shift,
+      ...machines.APPROVED_MACHINE_NAMES.map(machine),
+      machine("خاص29"),
+    ];
+    form.select(...machines.APPROVED_MACHINE_NAMES, "خاص29");
+    form.change("Select", "الوردية", shift.id);
+    form.change("Signature", undefined, "signed");
+    expect(text(form.render())).toContain("عدد المكائن المختارة: 29");
+    expect(form.run).not.toHaveBeenCalled();
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.productionEntryVersion).toBe(3);
+    expect(form.run.mock.calls[0][0].data.machineIds).toHaveLength(29);
+  });
+  it("initializes a unique explicitly linked received custody without writing and keeps multiple choices explicit", () => {
+    const unique = startForm([request()]);
+    expect(
+      control(unique.render(), "Select", "عهدة خيوط مستلمة مرتبطة").props.value,
+    ).toBe("custody-1");
+    expect(unique.run).not.toHaveBeenCalled();
+    const multiple = startForm([request(), { ...request(), id: "custody-2" }]);
+    expect(
+      control(multiple.render(), "Select", "عهدة خيوط مستلمة مرتبطة").props
+        .value,
+    ).toBe("");
+    expect(multiple.run).not.toHaveBeenCalled();
+  });
+});
+
+describe("full accounting snapshot versus filtered production work lists", () => {
+  it("keeps disabled executed machine usage in custody without making its batch an editable work item", () => {
+    const custodyRecord = make("accounting-custody", "yarn_request", {
+      productionOrderId: "order-1",
+      receivedGrams: 400,
+    });
+    const current = running({
+      yarnRequestId: custodyRecord.id,
+      firstPairs: 14,
+      wasteGrams: 5,
+    });
+    const hiddenExecuted = {
+      ...running(
+        {
+          yarnRequestId: custodyRecord.id,
+          firstPairs: 12,
+          wasteGrams: 10,
+          endedAt: now,
+          adminDisabled: true,
+        },
+        "sent",
+      ),
+      id: "disabled-executed-machine",
+      version: 8,
+    };
+    const form = finishForm(current, [custodyRecord]);
+    const props = form.props as typeof form.props & {
+      accountingSnapshot?: OpSnapshot;
+    };
+    props.accountingSnapshot = snapshot([
+      ...props.snapshot.records,
+      hiddenExecuted,
+    ]);
+    const boxText = (label: string) =>
+      flatten(
+        form
+          .render()
+          .find(
+            (element) =>
+              element.type === "View" &&
+              element.props.accessibilityLabel === label,
+          )!.props.children,
+      );
+    expect(boxText("الخيوط المستهلكة المحفوظة (جم)")).toContain("130");
+    expect(boxText("رصيد العهدة الحالي (جم)")).toContain("270");
+    expect(boxText("المتبقي المتوقع بعد حفظ الدفعة (جم)")).toContain("125");
+    expect(
+      props.snapshot.records.some((item) => item.id === hiddenExecuted.id),
+    ).toBe(false);
+    expect(form.run).not.toHaveBeenCalled();
   });
 });

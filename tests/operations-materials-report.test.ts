@@ -658,3 +658,206 @@ describe("material fixed-point reporting", () => {
     ).toBe(0.2);
   });
 });
+
+describe("immutable yarn.consume reporting contract", () => {
+  function consumptionFixture() {
+    const state = EMPTY_OP_STATE();
+    const record: OpRecord = {
+      id: "custody",
+      kind: "yarn_request",
+      reference: "YARN-001",
+      status: "received",
+      version: 9,
+      ownerId: 2,
+      assigneeId: 2,
+      createdAt: "2026-12-01T08:00:00Z",
+      updatedAt: "2030-01-01T08:00:00Z",
+      data: {
+        productionConsumedGrams: 999,
+        productionRemainingGrams: -999,
+        lines: [{ receivedGrams: 9999 }],
+      },
+    };
+    const identity = {
+      productionOrderId: "order",
+      orderNumber: "PO-001",
+      orderDate: "2026-11-01T08:00:00Z",
+      name: "منتج العهدة",
+      size: "M",
+      color: "أزرق",
+      colorNumber: "001",
+      pairs: 24,
+    };
+    state.records.push(record);
+    const add = (id: string, action: string, day: number, data: OpData) =>
+      state.events.push({
+        id,
+        key: id,
+        recordId: record.id,
+        recordKind: record.kind,
+        action,
+        at: `2026-12-${day}T08:00:00Z`,
+        actorId: 2,
+        actorName: `مدير ${id}`,
+        version: state.events.length + 1,
+        signature,
+        snapshot: {
+          ...identity,
+          materialsWorkflowVersion: 2,
+          lines: [
+            { name: "قطن", grams: 500, issuedGrams: 500, receivedGrams: 500 },
+          ],
+          materials: [
+            {
+              name: "مادة جم",
+              quantity: 10000,
+              unit: "أخرى",
+              otherUnit: "جم",
+              issuedQuantity: 10000,
+              receivedQuantity: 10000,
+            },
+          ],
+          receiptNotes: "لا تعرض استلامًا قديمًا بدل الخصم",
+          customer: { name: "عميل سري لا يخص التقرير" },
+          ...data,
+        },
+      });
+    add("received", "yarn.receive", 20, {});
+    add("used-before", "yarn.consume", 20, {
+      batchId: "batch-1",
+      previousBatchConsumedGrams: 0,
+      batchConsumedGrams: 125,
+      deltaGrams: 125,
+      receivedGrams: 500,
+      consumedGrams: 125,
+      remainingGrams: 375,
+    });
+    add("used-now", "yarn.consume", 21, {
+      batchId: "batch-2",
+      previousBatchConsumedGrams: 0,
+      batchConsumedGrams: 130,
+      deltaGrams: 130,
+      receivedGrams: 500,
+      consumedGrams: 255,
+      remainingGrams: 245,
+    });
+    add("edited", "yarn.consume", 21, {
+      batchId: "batch-2",
+      previousBatchConsumedGrams: 130,
+      batchConsumedGrams: 110,
+      deltaGrams: -20,
+      receivedGrams: 500,
+      consumedGrams: 235,
+      remainingGrams: 265,
+    });
+    add("future", "yarn.consume", 22, {
+      batchId: "batch-3",
+      deltaGrams: 40,
+      receivedGrams: 500,
+      consumedGrams: 275,
+      remainingGrams: 225,
+    });
+    return state;
+  }
+
+  it("has one gram-only row per event, keeps signed edits and opening balance; does not reissue, ACK or count production", () => {
+    const state = consumptionFixture(),
+      before = structuredClone(state);
+    state.events.push({ ...state.events[2] });
+    const history = buildMaterialsRequestHistory(state);
+    const consume = history.filter((entry) => entry.action === "yarn.consume");
+    expect(consume).toHaveLength(4);
+    expect(consume.every((entry) => entry.lines.length === 0)).toBe(true);
+    expect(consume[2].values).toMatchObject({
+      "دلتا خصم العهدة (جم)": -20,
+      "المتبقي من العهدة (جم)": 265,
+      "ملاحظات استلام الإنتاج والإجراءات": null,
+    });
+    const report = buildOperationsReport(state, "2026-12-21", "2026-12-21");
+    const yarn = report.sections.find((section) => section.id === "yarn")!;
+    expect(yarn.rows).toHaveLength(2);
+    expect(yarn.rows.map((row) => row.values["دلتا خصم العهدة (جم)"])).toEqual([
+      130, -20,
+    ]);
+    expect(yarn.rows[0].values).toMatchObject({
+      "رصيد العهدة قبل الفترة (جم)": 375,
+      "المستهلك قبل الفترة (جم)": 125,
+      المنتج: "منتج العهدة",
+      المقاس: "M",
+      "اسم اللون": "أزرق",
+      الوحدة: "جم",
+    });
+    expect(yarn.totals).toMatchObject({
+      "دلتا خصم العهدة خلال الفترة (جم)": 110,
+      "رصيد العهد قبل الفترة (جم)": 375,
+      "رصيد العهد حتى نهاية الفترة (جم)": 265,
+      "المصروف (جم)": 0,
+      "المستلم (جم)": 0,
+    });
+    expect(report.metrics).toMatchObject({
+      productionPairs: 0,
+      yarnUsedGrams: 0,
+      yarnIssuedGrams: 0,
+      yarnReceivedGrams: 0,
+      stockInPairs: 0,
+      invoiceAmount: 0,
+    });
+    const html = renderOperationsReportHtml(report, "yarn");
+    for (const text of [
+      "دلتا خصم العهدة",
+      "-20",
+      "265",
+      "مدير edited",
+      signature,
+    ])
+      expect(html).toContain(text);
+    for (const secret of [
+      "مدير future",
+      "9999",
+      "10000",
+      "عميل سري",
+      "لا تعرض استلامًا قديمًا",
+    ])
+      expect(html).not.toContain(secret);
+    expect(
+      buildProductionOrderTimeline(state)
+        .filter((entry) => entry.action === "yarn.consume")
+        .map((entry) => entry.batchId),
+    ).toEqual(["batch-1", "batch-2", "batch-2", "batch-3"]);
+    expect(state.records).toEqual(before.records);
+    expect(state.movements).toEqual([]);
+  });
+
+  it("does not fabricate a historical zero consumption, infer it from current cache or use updatedAt", () => {
+    const state = consumptionFixture();
+    state.events = state.events.slice(0, 1);
+    const report = buildOperationsReport(state, "2026-12-20", "2026-12-20");
+    expect(
+      report.sections.find((section) => section.id === "yarn")!.totals[
+        "رصيد العهد حتى نهاية الفترة (جم)"
+      ],
+    ).toBeNull();
+    expect(
+      buildOperationsReport(state, "2030-01-01", "2030-01-01").sections.find(
+        (section) => section.id === "yarn",
+      )!.rows,
+    ).toEqual([]);
+    state.records = [];
+    expect(buildMaterialsRequestHistory(state)).toEqual([]);
+  });
+
+  it("keeps unknown fields unknown and a historical negative remaining balance unclamped", () => {
+    const state = consumptionFixture();
+    state.events = [state.events[1]];
+    delete state.events[0].snapshot.deltaGrams;
+    state.events[0].snapshot.remainingGrams = -4;
+    const entries = buildMaterialsRequestHistory(state);
+    expect(entries[0].values["دلتا خصم العهدة (جم)"]).toBeNull();
+    expect(entries[0].values["المتبقي من العهدة (جم)"]).toBe(-4);
+    expect(
+      buildOperationsReport(state, "2026-12-20", "2026-12-20").sections.find(
+        (section) => section.id === "yarn",
+      )!.totals["رصيد العهد حتى نهاية الفترة (جم)"],
+    ).toBe(-4);
+  });
+});

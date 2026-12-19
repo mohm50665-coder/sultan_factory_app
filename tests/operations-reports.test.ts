@@ -2624,3 +2624,130 @@ describe("تسميات الإنتاج وحد الهدر الدقيق", () => {
     },
   );
 });
+
+describe("execution needles and private photo report", () => {
+  it("keeps historical needles damaged and missing needlesUsed unknown; uses the finish event not current fields", () => {
+    const state = machines();
+    const batch = state.records.at(-1)!;
+    batch.data = {
+      ...batch.data,
+      needles: 99,
+      needlesUsed: 500,
+      image: "private/operations/current.png",
+    };
+    state.events.push(
+      event(batch, "finish-old", "batch.finish", "2026-12-14T21:00:00Z", {
+        machineId: "m1",
+        shiftId: "s1",
+        name: "منتج الحدث",
+        size: "M",
+        color: "أزرق",
+        firstPairs: 13,
+        secondPairs: 1,
+        needles: 3,
+        endedAt: "1999-01-01T00:00:00Z",
+        image: "private/operations/old.png",
+      }),
+    );
+    state.events.push(
+      event(
+        batch,
+        "finish-later",
+        "batch.finish",
+        "2026-12-16T08:00:00Z",
+        {
+          ...batch.data,
+          needlesUsed: 7,
+          firstPairs: 20,
+          secondPairs: 1,
+        },
+        1,
+        2,
+      ),
+    );
+    const before = structuredClone(state);
+    const report = buildOperationsReport(state, day, day);
+    const production = report.sections.find(
+      (section) => section.id === "production",
+    )!;
+    expect(report.metrics.productionPairs).toBe(14);
+    expect(production.rows[0].values).toMatchObject({
+      المنتج: "منتج الحدث",
+      المقاس: "M",
+      اللون: "أزرق",
+      "أول (زوج)": 13,
+      "إبر تالفة أثناء الإنتاج": 3,
+      "عدد الإبر المستخدمة في الإنتاج": null,
+    });
+    expect(production.rows[0].image).toBe("private/operations/old.png");
+    const html = renderOperationsReportHtml(report, "production");
+    expect(html).toContain("عدد الإبر المستخدمة في الإنتاج");
+    expect(html).toContain("غير محسوب / غير مسجل");
+    expect(html).not.toContain("current.png");
+    expect(html).not.toContain('src="private/');
+    const printed = renderOperationsReportHtml(
+      report,
+      "production",
+      new Map([
+        [
+          "private/operations/old.png",
+          "https://authorized.test/old.png?token=1&ok=2",
+        ],
+      ]),
+    );
+    expect(printed).toContain(
+      'src="https://authorized.test/old.png?token=1&amp;ok=2"',
+    );
+    expect(printed).toContain(`src="${signature}"`);
+    expect(state).toEqual(before);
+  });
+
+  it.each([0, 8])(
+    "prints an explicitly saved needlesUsed=%s independently of damaged needles",
+    (needlesUsed) => {
+      const state = machines(),
+        batch = state.records.at(-1)!;
+      state.events.push(
+        event(batch, "finish", "batch.finish", `${day}T08:00:00Z`, {
+          ...batch.data,
+          needles: 2,
+          needlesUsed,
+        }),
+      );
+      const report = buildOperationsReport(state, day, day);
+      expect(
+        report.sections.find((section) => section.id === "production")!.rows[0]
+          .values,
+      ).toMatchObject({
+        "إبر تالفة أثناء الإنتاج": 2,
+        "عدد الإبر المستخدمة في الإنتاج": needlesUsed,
+      });
+      expect(
+        report.sections.find((section) => section.id === "orderTimeline")!
+          .rows[0].values["عدد الإبر المستخدمة في الإنتاج"],
+      ).toBe(needlesUsed);
+    },
+  );
+
+  it.each([
+    "https://evil.test/image.png",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+    "private/operations/not-image.pdf",
+  ])("never embeds arbitrary or non-raster execution image %s", (image) => {
+    const state = machines(),
+      batch = state.records.at(-1)!;
+    state.events.push(
+      event(batch, "finish", "batch.finish", `${day}T08:00:00Z`, {
+        ...batch.data,
+        image,
+      }),
+    );
+    const html = renderOperationsReportHtml(
+      buildOperationsReport(state, day, day),
+      "production",
+      new Map([[image, "javascript:alert(1)"]]),
+    );
+    expect(html).not.toContain(image);
+    expect(html).not.toContain("javascript:");
+  });
+});

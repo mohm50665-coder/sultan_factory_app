@@ -88,8 +88,7 @@ export function applyProductionCompoundCommand(
     require(!command.id &&
       command.version === undefined, "البدء الجماعي ينشئ دفعات جديدة فقط");
     require(Array.isArray(d.machineIds) &&
-      d.machineIds.length > 0 &&
-      d.machineIds.length <= 100, "اختر ماكينة واحدة على الأقل وحتى100ماكينة");
+      d.machineIds.length > 0, "اختر ماكينة مسجلة واحدة على الأقل");
     require(d.machineIds.every(
       (id: unknown) => typeof id === "string" && id.length > 0,
     ), "قائمة المكائن غير صالحة");
@@ -119,6 +118,9 @@ export function applyProductionCompoundCommand(
           ...(product.image ? { image: product.image } : {}),
           ...(d.planId ? { planId: d.planId } : {}),
           signature: d.signature,
+          ...(d.productionEntryVersion !== undefined
+            ? { productionEntryVersion: d.productionEntryVersion }
+            : {}),
           attachments: d.attachments,
         });
         ids.push(batch.id);

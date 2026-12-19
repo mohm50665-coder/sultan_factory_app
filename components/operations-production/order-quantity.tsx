@@ -8,13 +8,15 @@ import {
 import { Field, Notice, Row } from "../operations-ui";
 import { styles } from "./common";
 
-/** Production-order quantity only: pairs is the total, not a dozen remainder. */
+/** Order and production-grade quantity: pairs is the total, never an additive remainder. */
 export function OrderQuantity({
   value,
   onChange,
+  label = "الكمية بالأزواج",
 }: {
   value: number;
   onChange: (pairs: number) => void;
+  label?: string;
 }) {
   const display = (pairs: number) => ({
     value: pairs,
@@ -53,8 +55,9 @@ export function OrderQuantity({
         maxWidth: "100%",
         gap: 6,
       }}
+      accessibilityLabel={label}
     >
-      <Text style={styles.title}>الكمية بالأزواج</Text>
+      <Text style={styles.title}>{label}</Text>
       <Row>
         <Field
           label="درزن"

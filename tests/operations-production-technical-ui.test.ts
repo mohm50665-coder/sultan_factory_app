@@ -15,6 +15,8 @@ import * as timeline from "../shared/operations-order-timeline";
 import * as machines from "../shared/operations-machines";
 import * as products from "../shared/operations-products";
 import * as calculations from "../shared/operations-production-calculations";
+import * as orderQuantity from "../shared/operations-order-quantity";
+import * as custody from "../shared/operations-yarn-custody";
 import type {
   OpCommand,
   OpRecord,
@@ -68,6 +70,9 @@ const batch = (data: Record<string, any> = {}, status = "running"): OpRecord =>
       firstPairs: 12,
       secondPairs: 0,
       needles: 0,
+      needlesUsed: 0,
+      image: "private/operations/2/actual-product.png",
+      attachments: [],
       wasteGrams: 0,
       ...data,
     },
@@ -154,6 +159,8 @@ function harness(params: { orderId?: string } = {}) {
     "../../shared/operations-machines": machines,
     "../../shared/operations-products": products,
     "../../shared/operations-production-calculations": calculations,
+    "../../shared/operations-order-quantity": orderQuantity,
+    "../../shared/operations-yarn-custody": custody,
     "../../lib/auth-context": {
       useAuth: () => ({ user: { id: 2, role: "admin", isActive: 1 } }),
     },
@@ -191,7 +198,14 @@ function harness(params: { orderId?: string } = {}) {
         crypto: { randomUUID: () => "technical-ui-key" },
         require: (dependency: string) => {
           if (dependency in dependencies) return dependencies[dependency];
-          if (dependency === "./common") return load("common");
+          if (
+            [
+              "./common",
+              "./order-quantity",
+              "./production-order-fields",
+            ].includes(dependency)
+          )
+            return load(dependency.slice(2));
           throw new Error(
             `Unexpected production technical UI dependency: ${dependency}`,
           );
@@ -409,6 +423,7 @@ describe("production technical profile actual UI", () => {
     }));
     const current = batch({
       components: legacy,
+      yarnComposition: [{ name: "نايلون", percentage: 100 }],
       manufacturingCostPerPair: 0,
       technicalProfile: {
         components: [{ name: "قطن ممشط", grams: 999, unitPricePerKg: 999 }],
@@ -588,6 +603,7 @@ describe("production technical profile actual UI", () => {
   it("requires prices only for positive-weight rows, leaves total unknown until explicit manufacturing, and accepts explicit zero", async () => {
     const form = batchForm(
       batch({
+        yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
         components: [
           { name: "قطن ممشط", grams: 30, unitPricePerKg: 20 },
           { name: "نايلون", grams: 0, unitPricePerKg: null },
@@ -624,9 +640,8 @@ describe("production technical profile actual UI", () => {
     expect(text(form.render())).toContain("إجمالي تكلفة الزوج: غير محسوب");
     form.change("Signature", undefined, "signed");
     await form.save();
-    expect(form.run).toHaveBeenCalledOnce();
-    expect(form.run.mock.calls[0][0].data.manufacturingCostPerPair).toBe(0);
-    expect(form.run.mock.calls[0][0].data.components[0].grams).toBe(0);
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("يلزم وزن موجب");
   });
 
   it("does not calculate partially priced positive rows and keeps all-zero weight unregistered", () => {
@@ -655,7 +670,14 @@ describe("production technical profile actual UI", () => {
   ])(
     "retains signature and blocks an explicitly invalid optional cost %s=%s",
     async (label, value) => {
-      const form = batchForm(batch());
+      const form = batchForm(
+        batch({
+          components: [
+            { name: "قطن ممشط", grams: 10 },
+            { name: "نايلون", grams: 1 },
+          ],
+        }),
+      );
       form.change("Field", label, value);
       form.change("Signature", undefined, "signed");
       await form.save();

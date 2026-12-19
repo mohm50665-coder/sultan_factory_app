@@ -1,7 +1,11 @@
 import React, { useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { OrderDetails } from "./order-details";
+import {
+  ProductionFields,
+  ProductionOrderFields,
+} from "./production-order-fields";
+import { OrderQuantity } from "./order-quantity";
 import type { OpRecord } from "../../shared/operations-model";
 import {
   orderKindLabel,
@@ -16,6 +20,7 @@ import {
 } from "../../shared/operations-machines";
 import { canManageProducts } from "../../shared/operations-products";
 import { calculateProductionYarnUsage } from "../../shared/operations-production-calculations";
+import { getYarnCustodyBalance } from "../../shared/operations-yarn-custody";
 import { useAuth } from "../../lib/auth-context";
 import {
   Attachments,
@@ -24,13 +29,11 @@ import {
   Empty,
   Field,
   Notice,
-  Quantity,
   Row,
   Select,
   Signature,
 } from "../operations-ui";
 import {
-  Header,
   integer,
   number,
   PanelProps,
@@ -40,7 +43,6 @@ import {
   requireText,
   stageStaff,
   styles,
-  time,
   useAction,
   workerOptions,
 } from "./common";
@@ -314,6 +316,37 @@ function MachineCompletion(props: PanelProps) {
     </View>
   );
 }
+const RASTER_MIMES = ["image/png", "image/jpeg", "image/webp"];
+function rasterAttachment(item: any) {
+  return (
+    typeof item?.key === "string" &&
+    item.key.startsWith("private/operations/") &&
+    RASTER_MIMES.includes(String(item.mime ?? "").toLowerCase()) &&
+    !/\.(pdf|svg)(?:$|[?#])/i.test(item.key)
+  );
+}
+function existingRaster(value: unknown, attachments: any[]) {
+  if (typeof value !== "string") return false;
+  const metadata = attachments.find((item) => item?.key === value);
+  if (metadata) return rasterAttachment(metadata);
+  return (
+    /^private\/operations\/[^?#]+\.(png|jpe?g|webp)$/i.test(value) ||
+    /^data:image\/(png|jpe?g|webp);base64,/.test(value)
+  );
+}
+function initialBatchImage(record: OpRecord, order?: OpRecord) {
+  for (const source of [record, order]) {
+    if (!source) continue;
+    const attachments = Array.isArray(source.data.attachments)
+      ? source.data.attachments
+      : [];
+    if (existingRaster(source.data.image, attachments))
+      return String(source.data.image);
+    const image = attachments.find(rasterAttachment);
+    if (image) return image.key;
+  }
+  return "";
+}
 function receivedYarn(record: OpRecord, orderId: string) {
   return (
     record.kind === "yarn_request" &&
@@ -382,9 +415,21 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   const router = useRouter();
   const [machineIds, setMachineIds] = useState<string[]>([]);
   const [shiftId, setShiftId] = useState("");
-  const [products, setProducts] = useState([
-    { orderId: props.initialOrderId ?? "", yarnRequestId: "", image: "" },
-  ]);
+  const [products, setProducts] = useState(() => {
+    const orderId = props.initialOrderId ?? "";
+    const candidates = snapshot.records.filter(
+      (record) =>
+        receivedYarn(record, orderId) &&
+        record.data.productionOrderId === orderId,
+    );
+    return [
+      {
+        orderId,
+        yarnRequestId: candidates.length === 1 ? candidates[0].id : "",
+        image: "",
+      },
+    ];
+  });
   const [signature, setSignature] = useState("");
   const [attachments, setAttachments] = useState<any[]>([]);
   const action = useBatchAction(props);
@@ -425,7 +470,18 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           ? {
               ...product,
               [field]: value,
-              ...(field === "orderId" ? { yarnRequestId: "" } : {}),
+              ...(field === "orderId"
+                ? {
+                    yarnRequestId: (() => {
+                      const candidates = snapshot.records.filter(
+                        (record) =>
+                          receivedYarn(record, value) &&
+                          record.data.productionOrderId === value,
+                      );
+                      return candidates.length === 1 ? candidates[0].id : "";
+                    })(),
+                  }
+                : {}),
             }
           : product,
       ),
@@ -469,9 +525,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         if (
           product.image &&
           !attachments.some(
-            (item) =>
-              item.key === product.image &&
-              String(item.mime ?? "").startsWith("image/"),
+            (item) => item.key === product.image && rasterAttachment(item),
           )
         )
           throw new Error("صورة المنتج يجب أن تكون من المرفقات الخاصة الحالية");
@@ -494,6 +548,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
       }
       requireSignature(signature);
       const result = await action.issue("batch.startGroup", {
+        productionEntryVersion: 3,
         machineIds,
         shiftId,
         products: selected.map(({ product, order }) => ({
@@ -575,6 +630,8 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             key={machine.id}
             accessibilityRole="checkbox"
             accessibilityLabel={`اختيار الماكينة ${machine.data.name}`}
+            aria-checked={machineIds.includes(machine.id)}
+            aria-disabled={action.disabled}
             accessibilityState={{
               checked: machineIds.includes(machine.id),
               disabled: action.disabled,
@@ -618,6 +675,10 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           </Pressable>
         ))}
       </View>
+      <Text accessibilityLabel="عدد المكائن المختارة" style={styles.text}>
+        عدد المكائن المختارة: {machineIds.length} — لكل ماكينة ومنتج دفعة
+        مستقلة؛ لا سقف عددي للمكائن المسجلة النشطة.
+      </Text>
       <Row>
         <Select
           label="الوردية"
@@ -702,9 +763,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 options={[
                   { label: "بدون صورة", value: "" },
                   ...attachments
-                    .filter((item) =>
-                      String(item.mime ?? "").startsWith("image/"),
-                    )
+                    .filter((item) => rasterAttachment(item))
                     .map((item) => ({
                       label: item.name || "صورة مرفوعة",
                       value: item.key,
@@ -725,7 +784,23 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 />
               ) : null}
             </Row>
-            {order ? <OrderDetails record={order} snapshot={snapshot} /> : null}
+            {order ? (
+              <ProductionOrderFields
+                record={order}
+                snapshot={snapshot}
+                machineNames={
+                  machines
+                    .filter((machine) => machineIds.includes(machine.id))
+                    .map((machine) => machine.data.name)
+                    .join("، ") || "لم تُحدد"
+                }
+                shiftName={
+                  snapshot.records.find(
+                    (item) => item.kind === "shift" && item.id === shiftId,
+                  )?.data.name ?? "لم تُحدد"
+                }
+              />
+            ) : null}
           </View>
         );
       })}
@@ -746,9 +821,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         value={attachments}
         onChange={(values) => {
           setAttachments(values);
-          const image = values.find((item) =>
-            String(item.mime ?? "").startsWith("image/"),
-          );
+          const image = values.find((item) => rasterAttachment(item));
           if (image?.key)
             setProducts((previous) =>
               previous.map((item, index) =>
@@ -835,6 +908,24 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     number(record.data.secondPairs),
   );
   const [needles, setNeedlesDraft] = useState(number(record.data.needles));
+  const [needlesUsed, setNeedlesUsedDraft] = useState(
+    String(record.data.needlesUsed ?? ""),
+  );
+  const [image, setImageDraft] = useState(() =>
+    initialBatchImage(record, order),
+  );
+  const [attachments, setAttachmentsDraft] = useState<any[]>(() => {
+    const saved = Array.isArray(record.data.attachments)
+      ? [...record.data.attachments]
+      : [];
+    const selected = initialBatchImage(record, order);
+    const inherited = order?.data.attachments?.find(
+      (item: any) => item.key === selected && rasterAttachment(item),
+    );
+    if (inherited && !saved.some((item: any) => item.key === selected))
+      saved.push(inherited);
+    return saved;
+  });
   const [waste, setWasteDraft] = useState(String(record.data.wasteGrams ?? ""));
   const [receiver, setReceiver] = useState("");
   const [signature, setSignature] = useState("");
@@ -864,6 +955,49 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     components,
     waste.trim() ? Number(waste) : NaN,
   );
+  const accountingSnapshot = props.accountingSnapshot ?? snapshot;
+  const custodyRequest = accountingSnapshot.records.find(
+    (item) =>
+      item.kind === "yarn_request" && item.id === record.data.yarnRequestId,
+  );
+  const custody = record.data.yarnRequestId
+    ? getYarnCustodyBalance(accountingSnapshot, record.data.yarnRequestId)
+    : null;
+  const projectedCustody = record.data.yarnRequestId
+    ? getYarnCustodyBalance(
+        {
+          ...accountingSnapshot,
+          records: accountingSnapshot.records.map((item) =>
+            item.id === record.id
+              ? {
+                  ...record,
+                  status: "finished",
+                  data: {
+                    ...record.data,
+                    firstPairs,
+                    secondPairs,
+                    components,
+                    wasteGrams: Number(waste),
+                  },
+                }
+              : item,
+          ),
+        },
+        record.data.yarnRequestId,
+      )
+    : null;
+  const custodyFingerprint = JSON.stringify([
+    custodyRequest?.version,
+    custodyRequest?.data.productionOrderId,
+    custody,
+    accountingSnapshot.records
+      .filter(
+        (item) =>
+          item.kind === "batch" &&
+          item.data.yarnRequestId === record.data.yarnRequestId,
+      )
+      .map((item) => [item.id, item.version]),
+  ]);
   const rossoWorkers = stageStaff(snapshot, "rosso").filter(
     (worker) =>
       (worker as typeof worker & { isActive?: number }).isActive !== 0,
@@ -877,6 +1011,10 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     firstPairs,
     secondPairs,
     needles,
+    needlesUsed,
+    image,
+    attachments,
+    custodyFingerprint,
     waste,
   ]);
   const signatureKey = JSON.stringify([draftKey, receiver]);
@@ -906,6 +1044,27 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     invalidateReview();
     setNeedlesDraft(value);
   };
+  const setNeedlesUsed = (value: string) => {
+    invalidateReview();
+    setNeedlesUsedDraft(value);
+  };
+  const setImage = (value: string) => {
+    invalidateReview();
+    setImageDraft(value);
+  };
+  const setAttachments = (values: any[]) => {
+    invalidateReview();
+    setAttachmentsDraft(values);
+    if (
+      !values.some((item) => item.key === image) &&
+      attachments.some((item) => item.key === image)
+    )
+      setImageDraft("");
+    if (!image) {
+      const first = values.find(rasterAttachment);
+      if (first) setImageDraft(first.key);
+    }
+  };
   const setWaste = (value: string) => {
     invalidateReview();
     setWasteDraft(value);
@@ -934,6 +1093,20 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
       throw new Error(
         "أدخل وزن الهدر بالجرام؛ القيم أرقام غير سالبة فقط، والاستهلاك يحسب آليًا من أوزان المكونات الفعلية",
       );
+    if (!needlesUsed.trim() || !integer(Number(needlesUsed)))
+      throw new Error(
+        "عدد الإبر المستخدمة في الإنتاج مطلوب؛ أدخل عددًا صحيحًا غير سالب، ويمكن تسجيل الصفر صراحةً",
+      );
+    if (
+      !existingRaster(image, attachments) ||
+      (!attachments.some(
+        (item) => item.key === image && rasterAttachment(item),
+      ) &&
+        image !== initialBatchImage(record, order))
+    )
+      throw new Error(
+        "صورة المنتج الفعلية مطلوبة؛ ارفع صورة PNG أو JPEG أو WebP من المرفقات الخاصة وحددها، ولا يكفي PDF",
+      );
     if (components.length > 11)
       throw new Error(
         "الحد 11 مكونًا؛ راجع الصفوف دون حذف الأوزان المحفوظة تلقائيًا",
@@ -951,6 +1124,36 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
           "سعر كيلو المكون اختياري؛ عند إدخاله يجب أن يكون رقمًا غير سالب",
         );
     });
+    if (weight === null || weight <= 0 || usage.yarnUsedGrams === null)
+      throw new Error("يلزم وزن موجب لمكونات الزوج لحساب استهلاك الإنتاج");
+    for (const component of requested.filter((item) => item.percentage > 0)) {
+      if (
+        !components.some(
+          (item) =>
+            item.name === component.name &&
+            Number.isFinite(item.grams) &&
+            item.grams > 0,
+        )
+      )
+        throw new Error(`أدخل وزنًا موجبًا للخيط المطلوب: ${component.name}`);
+    }
+    if (record.data.yarnRequestId) {
+      if (
+        !custodyRequest ||
+        !receivedYarn(custodyRequest, String(record.data.orderId ?? ""))
+      )
+        throw new Error(
+          "العهدة المرتبطة غير متاحة أو غير مستلمة؛ راجع بياناتها دون اختلاق رصيد",
+        );
+      if (projectedCustody?.remainingGrams == null)
+        throw new Error(
+          "رصيد عهدة الخيوط غير محسوب؛ يلزم التحقق من الاستلام والاستهلاك السابق قبل الحفظ",
+        );
+      if (projectedCustody.remainingGrams < 0)
+        throw new Error(
+          "استهلاك الدفعة يتجاوز رصيد عهدة الخيوط المستلمة؛ راجع الأوزان والكميات والهدر",
+        );
+    }
     if (manufacturing.trim() && optionalCost(manufacturing) === null)
       throw new Error(
         "تكلفة تصنيع الزوج اختيارية؛ عند إدخالها يجب أن تكون رقمًا غير سالب",
@@ -997,6 +1200,10 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
       const saved = await action.issue(
         atomic ? "batch.finishAndSend" : "batch.finish",
         {
+          productionEntryVersion: 3,
+          needlesUsed: Number(needlesUsed),
+          image,
+          attachments,
           components: components.map((component) => ({
             name: component.name.trim(),
             grams: component.grams,
@@ -1027,12 +1234,44 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         confirmed.data?.firstPairs !== firstPairs ||
         confirmed.data?.secondPairs !== secondPairs ||
         confirmed.data?.needles !== needles ||
+        confirmed.data?.productionEntryVersion !== 3 ||
+        confirmed.data?.needlesUsed !== Number(needlesUsed) ||
+        confirmed.data?.image !== image ||
+        !Array.isArray(confirmed.data?.attachments) ||
+        confirmed.data.attachments.length !== attachments.length ||
+        attachments.some(
+          (item) =>
+            !confirmed.data.attachments.some(
+              (saved: any) => saved.key === item.key,
+            ),
+        ) ||
         confirmed.data?.wasteGrams !== Number(waste) ||
         (confirmed.data?.yarnUsedGrams ?? null) !== usage.yarnUsedGrams
       )
         throw new Error(
           "رد حفظ الإنتاج غير مكتمل أو غير مطابق؛ احتُفظ بالمدخلات والتوقيع للتحقق وإعادة المحاولة",
         );
+      if (custodyRequest && projectedCustody) {
+        const known: OpRecord[] = [
+          ...(Array.isArray(saved?.records) ? saved.records : []),
+          ...(saved?.snapshot?.records ?? saved?.state?.records ?? []),
+        ];
+        const savedRequest = known.find(
+          (item) =>
+            item.kind === "yarn_request" && item.id === custodyRequest.id,
+        );
+        if (
+          !savedRequest ||
+          savedRequest.version <= custodyRequest.version ||
+          savedRequest.data.productionConsumedGrams !==
+            projectedCustody.consumedGrams ||
+          savedRequest.data.productionRemainingGrams !==
+            projectedCustody.remainingGrams
+        )
+          throw new Error(
+            "لم يؤكد الرد رصيد عهدة الخيوط بعد الحفظ؛ احتُفظ بالمدخلات والتوقيع دون ادعاء الخصم",
+          );
+      }
       if (atomic) {
         const known: OpRecord[] = [
           ...(Array.isArray(saved?.records) ? saved.records : []),
@@ -1086,18 +1325,66 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   return (
     <Card title={`إنتاج ${record.reference}`}>
       <View style={rtl}>
-        <Header record={record} snapshot={snapshot} />
+        <ProductionOrderFields record={record} snapshot={snapshot} />
         {action.notices}
+        {custody ? (
+          <View style={styles.group}>
+            <Text style={styles.title}>
+              عهدة الخيوط المرتبطة — {custodyRequest?.reference ?? "غير متاحة"}
+            </Text>
+            <ProductionFields
+              fields={[
+                {
+                  label: "الخيوط المستلمة فعليًا (جم)",
+                  value: custody.receivedGrams ?? "غير محسوب",
+                },
+                {
+                  label: "الخيوط المستهلكة المحفوظة (جم)",
+                  value: custody.consumedGrams ?? "غير محسوب",
+                },
+                {
+                  label: "رصيد العهدة الحالي (جم)",
+                  value: custody.remainingGrams ?? "غير محسوب",
+                },
+                ...(record.status === "running" || editingFinished
+                  ? [
+                      {
+                        label: "استهلاك هذه الدفعة المتوقع (جم)",
+                        value: usage.yarnUsedGrams ?? "غير محسوب",
+                      },
+                      {
+                        label: "المتبقي المتوقع بعد حفظ الدفعة (جم)",
+                        value: projectedCustody?.remainingGrams ?? "غير محسوب",
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+            {record.status === "running" || editingFinished ? (
+              <Notice
+                tone={
+                  projectedCustody?.remainingGrams != null &&
+                  projectedCustody.remainingGrams < 0
+                    ? "warning"
+                    : "info"
+                }
+                text="المتبقي توقع للمراجعة فقط؛ لا يثبت الخصم إلا بنجاح الحفظ والإنهاء والتحويل معًا. الجرامات إجمالي الخيوط فقط دون المواد الخام أو توزيع تخميني على الأصناف."
+              />
+            ) : null}
+          </View>
+        ) : (
+          <Notice text="إنتاج مباشر — لا عهدة مرتبطة للخصم" />
+        )}
         <Text style={styles.title}>بيان كميات الإنتاج</Text>
         {record.status === "running" || editingFinished ? (
           <>
             <Row>
-              <Quantity
+              <OrderQuantity
                 label="النخب الأول"
                 value={firstPairs}
                 onChange={setFirst}
               />
-              <Quantity
+              <OrderQuantity
                 label="النخب الثاني"
                 value={secondPairs}
                 onChange={setSecond}
@@ -1108,6 +1395,12 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
                 onChange={(value) =>
                   setNeedles(value.trim() ? Number(value) : NaN)
                 }
+                keyboardType="number-pad"
+              />
+              <Field
+                label="عدد الإبر المستخدمة في الإنتاج"
+                value={needlesUsed}
+                onChange={setNeedlesUsed}
                 keyboardType="number-pad"
               />
               <Field
@@ -1134,11 +1427,32 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
           </>
         ) : (
           <>
-            <Text style={styles.text}>
-              النخب الأول: {pairsText(number(record.data.firstPairs))} · النخب
-              الثاني: {pairsText(number(record.data.secondPairs))} · إبر تالفة
-              أثناء الإنتاج: {number(record.data.needles)}
-            </Text>
+            <ProductionFields
+              fields={[
+                {
+                  label: "النخب الأول",
+                  value:
+                    record.data.firstPairs == null
+                      ? null
+                      : pairsText(number(record.data.firstPairs)),
+                },
+                {
+                  label: "النخب الثاني",
+                  value:
+                    record.data.secondPairs == null
+                      ? null
+                      : pairsText(number(record.data.secondPairs)),
+                },
+                {
+                  label: "إبر تالفة أثناء الإنتاج",
+                  value: record.data.needles,
+                },
+                {
+                  label: "عدد الإبر المستخدمة في الإنتاج",
+                  value: record.data.needlesUsed,
+                },
+              ]}
+            />
             <WasteSummary
               historical
               used={record.data.yarnUsedGrams}
@@ -1152,22 +1466,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
             />
           </>
         )}
-        <Text style={styles.text}>
-          {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
-          {record.data.type}
-        </Text>
-        <Text style={styles.muted}>
-          الماكينة:{" "}
-          {snapshot.records.find((item) => item.id === record.data.machineId)
-            ?.data.name ?? record.data.machineId}{" "}
-          · الوردية:{" "}
-          {snapshot.records.find((item) => item.id === record.data.shiftId)
-            ?.data.name ?? record.data.shiftId}
-        </Text>
-        <Text style={styles.muted}>
-          بداية: {time(record.data.startedAt)} · نهاية:{" "}
-          {time(record.data.endedAt)}
-        </Text>
         {currentMaster &&
         currentMaster.version !== record.data.technicalProductVersion &&
         (record.status === "running" || editingFinished) ? (
@@ -1207,7 +1505,33 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         <Text style={styles.text} selectable>
           باركود التتبع الثابت: {record.data.barcode}
         </Text>
-        <ProductImage value={record.data.image} />
+        {record.status === "running" || editingFinished ? (
+          <View style={styles.group}>
+            <Text style={styles.title}>صورة المنتج الفعلية — مطلوبة للحفظ</Text>
+            <Notice text="ارفع الصورة من الجهاز أو الكاميرا عبر المرفقات الخاصة ثم حددها. PDF ليس صورة منتج؛ لا يلزم إعادة رفع صورة حالية صالحة." />
+            <Attachments value={attachments} onChange={setAttachments} />
+            <Select
+              label="صورة المنتج الفعلية من المرفقات الخاصة"
+              value={image}
+              onChange={setImage}
+              options={[
+                { label: "اختر صورة المنتج الفعلية", value: "" },
+                ...attachments.filter(rasterAttachment).map((item) => ({
+                  label: item.name || "صورة مرفوعة",
+                  value: item.key,
+                })),
+                ...(image &&
+                !attachments.some((item) => item.key === image) &&
+                existingRaster(image, attachments)
+                  ? [{ label: "صورة المنتج الحالية المصرح بها", value: image }]
+                  : []),
+              ]}
+            />
+            <ProductImage value={image} />
+          </View>
+        ) : (
+          <ProductImage value={record.data.image} />
+        )}
         <Text style={styles.muted}>
           {hasSavedComponents
             ? "المكونات محفوظة في هذه الدفعة؛ لا تُستبدل بتحديثات دليل المنتجات. الملف الفني المحفوظ يظهر بالأوزان والأسعار الفعلية."
@@ -1394,7 +1718,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
               <View style={styles.group}>
                 <Notice
                   tone="warning"
-                  text={`مراجعة إنهاء الدفعة ${record.reference}: النخب الأول ${firstPairs} زوج، النخب الثاني ${secondPairs} زوج، إبر تالفة ${needles}، الهدر ${waste} جم. لن ينفذ الحفظ أو التحويل إلا بالتأكيد الأخير.`}
+                  text={`مراجعة إنهاء الدفعة ${record.reference}: النخب الأول ${firstPairs} زوج، النخب الثاني ${secondPairs} زوج، إبر تالفة ${needles}، الإبر المستخدمة ${needlesUsed}، الهدر ${waste} جم، وصورة المنتج محددة. لن ينفذ الحفظ أو التحويل إلا بالتأكيد الأخير.`}
                 />
                 <Row>
                   <Select

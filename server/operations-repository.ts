@@ -9,6 +9,8 @@ import {
   OperationsError,
   permissionsFor,
   visibleState,
+  isSafeOperationsInlineRaster,
+  validateOperationsProductImage,
 } from "../shared/operations-engine";
 import {
   type OpActor,
@@ -624,14 +626,8 @@ async function validatePrivateFiles(
   state: OpState,
   actor: OpActor,
 ): Promise<void> {
-  const inputs = [
-    ...(Array.isArray(command.data.attachments)
-      ? command.data.attachments
-      : []),
+  const images = [
     ...(command.data.image ? [command.data.image] : []),
-    ...(Array.isArray(command.data.replacement?.attachments)
-      ? command.data.replacement.attachments
-      : []),
     ...(command.data.replacement?.image
       ? [command.data.replacement.image]
       : []),
@@ -642,7 +638,37 @@ async function validatePrivateFiles(
         )
       : []),
   ];
+  if (["batch.finish", "batch.finishAndSend"].includes(command.action)) {
+    const batch = state.records.find(
+      (row) => row.id === command.id && row.kind === "batch",
+    );
+    if (
+      command.data.productionEntryVersion === 3 ||
+      batch?.data.productionEntryVersion === 3
+    ) {
+      const image =
+        command.data.image !== undefined
+          ? command.data.image
+          : batch?.data.image;
+      validateOperationsProductImage(image);
+      if (!images.includes(image)) images.push(image);
+    }
+  }
+  const inputs = [
+    ...(Array.isArray(command.data.attachments)
+      ? command.data.attachments
+      : []),
+    ...(Array.isArray(command.data.replacement?.attachments)
+      ? command.data.replacement.attachments
+      : []),
+    ...images,
+  ];
   for (const input of inputs) {
+    const image = images.includes(input);
+    if (image) {
+      validateOperationsProductImage(input);
+      if (isSafeOperationsInlineRaster(input)) continue;
+    }
     const key = typeof input === "string" ? input : input?.key;
     if (
       typeof key !== "string" ||
@@ -656,11 +682,19 @@ async function validatePrivateFiles(
       );
     const files = rows(
       await tx.execute(
-        sql`SELECT owner_id FROM op_files WHERE file_key=${key}`,
+        sql`SELECT owner_id,mime FROM op_files WHERE file_key=${key}`,
       ),
     );
     if (files.length !== 1)
       throw new OperationsError("BAD_REQUEST", "المرفق الخاص غير موجود");
+    if (
+      image &&
+      !["image/png", "image/jpeg", "image/webp"].includes(files[0].mime)
+    )
+      throw new OperationsError(
+        "BAD_REQUEST",
+        "صورة المنتج يجب أن تكون صورة raster خاصة فعلية، لا PDF أو ملفًا غير صورة",
+      );
     const authorized =
       Number(files[0].owner_id) === actor.id ||
       actor.role === "admin" ||

@@ -13,6 +13,7 @@ import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
 import * as materials from "../shared/operations-materials";
+import * as yarnCustody from "../shared/operations-yarn-custody";
 import * as reportDate from "../shared/report-date-input";
 import { applyCommand, operationDepartment } from "../shared/operations-engine";
 import { readApiJson } from "../lib/api-response";
@@ -114,6 +115,7 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-materials": materials,
+    "../../shared/operations-yarn-custody": yarnCustody,
     "../../shared/operations-engine": { operationDepartment },
     "../operations-ui": { ...ui, printRecords: vi.fn(), printHtml: vi.fn() },
     "./order-details": {
@@ -1130,7 +1132,7 @@ describe("materials UI real engine/client contract without network or DB", () =>
     expect(commands[1].key).toBe(commands[2].key);
     expect(state.revision).toBe(committedRevision);
     render();
-    expect(client.message).toContain("محفوظة مسبقًا");
+    expect(client.message).toContain("تم تنفيذه مسبقًا");
     expect(commands[1].action).toBe("yarn.submit");
     expect(
       state.records.filter((record) => record.kind === "yarn_request"),

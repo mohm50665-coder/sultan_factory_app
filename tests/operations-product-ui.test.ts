@@ -13,6 +13,7 @@ import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
 import * as materials from "../shared/operations-materials";
+import * as yarnCustody from "../shared/operations-yarn-custody";
 import { operationDepartment } from "../shared/operations-engine";
 import type {
   OpActor,
@@ -161,6 +162,7 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-materials": materials,
+    "../../shared/operations-yarn-custody": yarnCustody,
     "../../shared/operations-engine": { operationDepartment },
     "../operations-ui": { ...ui, printRecords: vi.fn(), printHtml: vi.fn() },
     "./order-details": {

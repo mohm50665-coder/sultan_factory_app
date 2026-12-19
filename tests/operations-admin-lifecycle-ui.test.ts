@@ -947,6 +947,12 @@ describe("module root raw/operational snapshot boundaries", () => {
       expect(management.props.snapshot).toBe(correction.props.snapshot);
       expect(management.props.snapshot.records).toHaveLength(2);
       expect(management.props.snapshot.productCatalog).toHaveLength(2);
+      if (module === "production") {
+        expect(panel.props.accountingSnapshot).toBe(management.props.snapshot);
+        expect(panel.props.accountingSnapshot.records).toHaveLength(2);
+      } else {
+        expect(panel.props.accountingSnapshot).toBeUndefined();
+      }
       expect(elements.indexOf(management)).toBeLessThan(
         elements.indexOf(panel),
       );

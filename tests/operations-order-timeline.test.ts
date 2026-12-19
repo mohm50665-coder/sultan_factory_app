@@ -929,17 +929,35 @@ describe("order return and filing event snapshots", () => {
 });
 
 // Execute the actual owned components; only native rendering and print I/O are inert.
-function productionUi() {
+function productionUi(stateful = false) {
   const localRequire = createRequire(import.meta.url);
   const printHtml = vi.fn(async (_html: string) => undefined);
   const printRecords = vi.fn(async () => undefined);
   const openOperationsFile = vi.fn(
     async (_key: string) => "https://files.test/product.png?signed=1",
   );
+  const hookValues: any[] = [];
+  let hookIndex = 0;
   const react = {
     ...React,
-    useState: (initial: unknown) => [initial, () => undefined],
-    useRef: (initial: unknown) => ({ current: initial }),
+    useState: (initial: unknown) => {
+      if (!stateful) return [initial, () => undefined];
+      const index = hookIndex++;
+      if (!(index in hookValues))
+        hookValues[index] = typeof initial === "function" ? initial() : initial;
+      return [
+        hookValues[index],
+        (value: unknown) => {
+          hookValues[index] = value;
+        },
+      ];
+    },
+    useRef: (initial: unknown) => {
+      if (!stateful) return { current: initial };
+      const index = hookIndex++;
+      if (!(index in hookValues)) hookValues[index] = { current: initial };
+      return hookValues[index];
+    },
     useEffect: () => undefined,
   };
   const dependencies: Record<string, unknown> = {
@@ -1031,6 +1049,10 @@ function productionUi() {
     printHtml,
     printRecords,
     openOperationsFile,
+    renderHook: (render: () => any) => {
+      hookIndex = 0;
+      return render();
+    },
   };
 }
 
@@ -1600,5 +1622,114 @@ describe("materials actual common printing", () => {
     expect(html).toContain(`src="${current.data.signature}"`);
     expect(html).not.toContain("مواد-حدث-مصطنع");
     expect(html).not.toContain("حقل حر محجوب");
+  });
+});
+
+describe("owned common execution print and idempotent confirmation", () => {
+  it("prints the saved execution photo from data.image rather than the catalogue and preserves needles/signatures", async () => {
+    const ui = productionUi(),
+      { snapshot } = uiSnapshot();
+    const batch = record("batch", "execution", {
+      ...orderIdentity,
+      name: "تنفيذ فعلي",
+      size: "M",
+      color: "أبيض",
+      colorNumber: "001",
+      firstPairs: 13,
+      secondPairs: 1,
+      needles: 2,
+      needlesUsed: 9,
+      image: "private/operations/execution.png",
+      productSnapshot: { image: "private/operations/catalogue.png" },
+      customer: { name: "لا تطبع عميل التنفيذ" },
+      _command: { secret: "لا تطبع الأمر الداخلي" },
+    });
+    snapshot.records = [batch];
+    snapshot.events = [
+      event(batch, "execution-finish", "batch.finish", "2026-12-19T08:00:00Z"),
+    ];
+    snapshot.events[0].signature = "data:image/png;base64,c2ln";
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: batch, snapshot }),
+    );
+    ui.walk(tree, (n) => n.type === "Button")
+      .find((n) => n.props.title === "طباعة التفاصيل")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledOnce());
+    const html = ui.printHtml.mock.calls[0][0];
+    expect(html).toContain("عدد الإبر المستخدمة في الإنتاج");
+    expect(html).toContain("إبر تالفة أثناء الإنتاج");
+    expect(html).toContain("تنفيذ فعلي");
+    expect(html).toContain('src="https://files.test/product.png?signed=1"');
+    expect(html).toContain('src="data:image/png;base64,c2ln"');
+    expect(ui.openOperationsFile).toHaveBeenCalledOnce();
+    expect(ui.openOperationsFile).toHaveBeenCalledWith(
+      "private/operations/execution.png",
+    );
+    for (const secret of [
+      "catalogue.png",
+      "لا تطبع عميل التنفيذ",
+      "لا تطبع الأمر الداخلي",
+      "_command",
+    ])
+      expect(html).not.toContain(secret);
+  });
+
+  it.each([
+    "https://evil.test/photo.png",
+    "private/operations/photo.pdf",
+    "data:image/svg+xml;base64,PHN2Zz4=",
+  ])("rejects free URLs and non-raster images: %s", async (image) => {
+    const ui = productionUi();
+    expect(
+      await ui.load("common").resolveExecutionPrintImage(image),
+    ).toBeUndefined();
+    expect(ui.openOperationsFile).not.toHaveBeenCalled();
+  });
+
+  it("announces a replay only after panel validation and resets it for the next action", async () => {
+    const ui = productionUi(true),
+      run = vi.fn(async () => ({ idempotent: true, record: { id: "saved" } }));
+    const common = ui.load("common");
+    const render = () => ui.renderHook(() => common.useAction(run, false));
+    let action = render();
+    expect(
+      await action.perform(async () => {
+        const result = await action.issue("batch.finish", {});
+        expect(result.record.id).toBe("saved");
+        expect(ui.content(ui.expand(render().notices))).not.toContain(
+          "تم تنفيذه مسبقًا",
+        );
+      }, "نجاح عادي"),
+    ).toBe(true);
+    action = render();
+    expect(
+      ui
+        .walk(ui.expand(action.notices), (n) => n.type === "Notice")
+        .map((n) => n.props.text),
+    ).toEqual(["تم تنفيذه مسبقًا؛ لم تتكرر الحركة أو خصم العهدة."]);
+    expect(
+      await action.perform(async () => {
+        await action.issue("batch.finish", {});
+        throw new Error("تعذر تأكيد النتيجة");
+      }),
+    ).toBe(false);
+    action = render();
+    const rejected = ui.expand(action.notices);
+    expect(
+      ui.walk(rejected, (n) => n.type === "Notice").map((n) => n.props.text),
+    ).toEqual([expect.stringContaining("تعذر تأكيد النتيجة")]);
+    run.mockResolvedValueOnce({ idempotent: false, record: { id: "new" } });
+    expect(
+      await action.perform(async () => {
+        await action.issue("batch.finish", {});
+      }, "تأكيد جديد"),
+    ).toBe(true);
+    action = render();
+    expect(
+      ui
+        .walk(ui.expand(action.notices), (n) => n.type === "Notice")
+        .map((n) => n.props.text),
+    ).toEqual(["تأكيد جديد"]);
   });
 });

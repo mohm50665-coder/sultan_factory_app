@@ -8,6 +8,7 @@ import { pairsText } from "../../shared/operations-model";
 import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
 import { orderReceiptAt } from "../../shared/operations-order-input";
 import { buildMaterialsRequestHistory } from "../../shared/operations-order-timeline";
+import { getYarnCustodyBalance } from "../../shared/operations-yarn-custody";
 import {
   MAX_MATERIAL_REQUEST_LINES,
   MATERIAL_UNITS,
@@ -749,6 +750,7 @@ const eventLabels: Record<string, string> = {
   "yarn.warehouseReceive": "استلام المستودع",
   "yarn.issue": "تجهيز وإرسال الرد للإنتاج",
   "yarn.receive": "استلام الإنتاج",
+  "yarn.consume": "خصم استهلاك الإنتاج من عهدة الخيوط",
 };
 export function YarnCard(props: PanelProps & { record: OpRecord }) {
   const { record, snapshot } = props;
@@ -833,6 +835,12 @@ export function YarnCard(props: PanelProps & { record: OpRecord }) {
   const history = buildMaterialsRequestHistory(snapshot, {
     requestId: record.id,
   });
+  const custody = getYarnCustodyBalance(
+    props.accountingSnapshot ?? snapshot,
+    record.id,
+  );
+  const custodyText = (value: number | null) =>
+    value === null ? "غير محسوب / غير مسجل" : String(value);
   const openStep = (value: typeof step, permitted: boolean) => {
     if (permitted && !action.disabled) setStep(value);
   };
@@ -1087,6 +1095,22 @@ export function YarnCard(props: PanelProps & { record: OpRecord }) {
           الجولات المرسلة: {number(data.responseCount)} · الجولات المستلمة:{" "}
           {number(data.receivedResponseCount)}
         </Text>
+        {lines.length ? (
+          <View style={styles.group}>
+            <Text style={styles.title}>
+              رصيد عهدة خيوط الإنتاج — الجرامات فقط
+            </Text>
+            <Text style={styles.text}>
+              المستلم فعليًا: {custodyText(custody.receivedGrams)} جم ·
+              المستهلك: {custodyText(custody.consumedGrams)} جم · المتبقي:{" "}
+              {custodyText(custody.remainingGrams)} جم
+            </Text>
+            <Text style={styles.muted}>
+              عرض الرصيد لا ينشئ خصمًا أو استلامًا جديدًا، ولا يضم وحدات المواد
+              الخام.
+            </Text>
+          </View>
+        ) : null}
         {pendingResponse ? (
           <Notice
             text="بانتظار استلام مدير الإنتاج المعيّن للرد الحالي؛ لا يتاح صرف جديد حتى تأكيد استلام هذه الجولة."
@@ -1354,46 +1378,68 @@ export function YarnCard(props: PanelProps & { record: OpRecord }) {
                 </Text>
                 <Text style={styles.text}>
                   الملاحظات والإجراءات:{" "}
-                  {event.action === "yarn.submit" ||
-                  event.action === "yarn.save" ||
-                  event.action === "yarn.send"
-                    ? event.snapshot.requestNotes || event.snapshot.notes
-                    : event.action === "yarn.warehouseReceive"
-                      ? event.snapshot.warehouseReceiptNotes ||
-                        event.snapshot.notes
-                      : event.action === "yarn.issue"
-                        ? event.snapshot.warehouseNotes || event.snapshot.notes
-                        : event.snapshot.receiptNotes ||
-                          event.snapshot.notes ||
-                          "غير مسجلة"}
+                  {event.action === "yarn.consume"
+                    ? "خصم آلي موثق مع حفظ إنهاء الدفعة؛ ليس صرف مستودع جديدًا"
+                    : event.action === "yarn.submit" ||
+                        event.action === "yarn.save" ||
+                        event.action === "yarn.send"
+                      ? event.snapshot.requestNotes || event.snapshot.notes
+                      : event.action === "yarn.warehouseReceive"
+                        ? event.snapshot.warehouseReceiptNotes ||
+                          event.snapshot.notes
+                        : event.action === "yarn.issue"
+                          ? event.snapshot.warehouseNotes ||
+                            event.snapshot.notes
+                          : event.snapshot.receiptNotes ||
+                            event.snapshot.notes ||
+                            "غير مسجلة"}
                 </Text>
+                {event.action === "yarn.consume"
+                  ? Object.entries(
+                      history.find((entry) => entry.eventId === event.id)
+                        ?.values ?? {},
+                    )
+                      .filter(
+                        ([label, value]) =>
+                          value != null &&
+                          (label.includes("العهدة") ||
+                            label.includes("دفعة") ||
+                            label.includes("الدفعة")),
+                      )
+                      .map(([label, value]) => (
+                        <Text key={label} style={styles.text}>
+                          {label}: {value}
+                        </Text>
+                      ))
+                  : null}
                 {event.snapshot.shortageDueAt ? (
                   <Text style={styles.text}>
                     موعد النواقص لهذه الجولة:{" "}
                     {time(event.snapshot.shortageDueAt)}
                   </Text>
                 ) : null}
-                {(event.snapshot.lines ?? []).map(
-                  (line: YarnLine, i: number) => (
-                    <Text key={`y-${i}`} style={styles.muted}>
-                      {line.name} · {line.number} · {line.color} · رقم اللون{" "}
-                      {line.colorNumber || "غير مسجل"} · المطلوب{" "}
-                      {number(line.grams)} جم · المصروف{" "}
-                      {number(line.issuedGrams)} جم · المستلم{" "}
-                      {number(line.receivedGrams)} جم
-                    </Text>
-                  ),
-                )}
-                {(event.snapshot.materials ?? []).map(
-                  (line: MaterialLine, i: number) => (
-                    <Text key={`m-${i}`} style={styles.muted}>
-                      {line.name} · {line.number} · المطلوب{" "}
-                      {number(line.quantity)} {unitText(line)} · المصروف{" "}
-                      {number(line.issuedQuantity)} {unitText(line)} · المستلم{" "}
-                      {number(line.receivedQuantity)} {unitText(line)}
-                    </Text>
-                  ),
-                )}
+                {(event.action === "yarn.consume"
+                  ? []
+                  : (event.snapshot.lines ?? [])
+                ).map((line: YarnLine, i: number) => (
+                  <Text key={`y-${i}`} style={styles.muted}>
+                    {line.name} · {line.number} · {line.color} · رقم اللون{" "}
+                    {line.colorNumber || "غير مسجل"} · المطلوب{" "}
+                    {number(line.grams)} جم · المصروف {number(line.issuedGrams)}{" "}
+                    جم · المستلم {number(line.receivedGrams)} جم
+                  </Text>
+                ))}
+                {(event.action === "yarn.consume"
+                  ? []
+                  : (event.snapshot.materials ?? [])
+                ).map((line: MaterialLine, i: number) => (
+                  <Text key={`m-${i}`} style={styles.muted}>
+                    {line.name} · {line.number} · المطلوب{" "}
+                    {number(line.quantity)} {unitText(line)} · المصروف{" "}
+                    {number(line.issuedQuantity)} {unitText(line)} · المستلم{" "}
+                    {number(line.receivedQuantity)} {unitText(line)}
+                  </Text>
+                ))}
                 {history
                   .find((entry) => entry.eventId === event.id)
                   ?.lines.map((line, index) => (

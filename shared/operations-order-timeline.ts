@@ -41,6 +41,16 @@ const object = (value: unknown): OpData =>
     ? (value as OpData)
     : {};
 
+/** Saved execution facts only: absent historical usage is unknown, not zero or damaged needles. */
+export function productionExecutionValues(
+  data: OpData,
+): Record<string, string | number | null> {
+  return {
+    "إبر تالفة أثناء الإنتاج": numeric(data.needles),
+    "عدد الإبر المستخدمة في الإنتاج": numeric(data.needlesUsed),
+  };
+}
+
 /** Whitelisted administrative annotation; the original operational status is independent. */
 export function adminLifecycleRecordValues(
   record: Pick<OpRecord, "data">,
@@ -412,7 +422,12 @@ export function buildProductionOrderTimeline(
           ),
       receivedVersion: administrative ? null : numeric(data.receivedVersion),
       productValues: orderTimelineProductValues(data),
-      decisionValues: orderTimelineDecisionValues(event),
+      decisionValues: {
+        ...orderTimelineDecisionValues(event),
+        ...(["batch.finish", "batch.send"].includes(event.action)
+          ? productionExecutionValues(data)
+          : {}),
+      },
     });
   }
   for (const material of buildMaterialsRequestHistory(state, options)) {
@@ -430,8 +445,15 @@ export function buildProductionOrderTimeline(
       version: material.version,
       signature: material.signature,
       order: material.order,
-      batchId: null,
-      batchReference: null,
+      batchId:
+        material.action === "yarn.consume"
+          ? string(material.values["معرّف دفعة الخصم"])
+          : null,
+      batchReference:
+        material.action === "yarn.consume"
+          ? (records.get(String(material.values["معرّف دفعة الخصم"]))
+              ?.reference ?? null)
+          : null,
       stage: null,
       stageLabel: null,
       requestedPairs: material.requestedPairs,
@@ -510,6 +532,7 @@ export const MATERIALS_ACTION_NAMES: Record<string, string> = {
   "yarn.warehouseReceive": "استلام الطلب لدى المستودع",
   "yarn.issue": "صرف المواد وإرسال رد المستودع",
   "yarn.receive": "تم الاستلام لدى الإنتاج",
+  "yarn.consume": "خصم استهلاك الإنتاج من عهدة الخيوط",
 };
 
 export { MATERIALS_REQUEST_TERMS } from "./operations-materials";
@@ -536,6 +559,21 @@ export function materialsDeadlineLabel(
   return Date.parse(serverTime) > Date.parse(due)
     ? `متأخر حسب لقطة الخادم ${serverTime}`
     : `ضمن الموعد حسب لقطة الخادم ${serverTime}`;
+}
+
+/** Backend yarn.consume contract: a finished edit can have a negative signed delta. */
+export function yarnConsumptionValues(
+  data: OpData,
+): Record<string, string | number | null> {
+  return {
+    "معرّف دفعة الخصم": string(data.batchId),
+    "استهلاك الدفعة السابق (جم)": numeric(data.previousBatchConsumedGrams),
+    "استهلاك الدفعة المحفوظ (جم)": numeric(data.batchConsumedGrams),
+    "دلتا خصم العهدة (جم)": numeric(data.deltaGrams),
+    "المستلم التراكمي من العهدة (جم)": numeric(data.receivedGrams),
+    "المستهلك التراكمي من العهدة (جم)": numeric(data.consumedGrams),
+    "المتبقي من العهدة (جم)": numeric(data.remainingGrams),
+  };
 }
 
 /** Only the note belonging to this action is exposed in historical rows. */
@@ -628,6 +666,7 @@ export function materialsWorkflowValues(
     "حالة نموذج النواقص": purchase
       ? "نموذج نواقص للمتابعة — لا يمثل اعتماد مشتريات أو تنفيذ شراء"
       : null,
+    ...yarnConsumptionValues(action === "yarn.consume" ? data : {}),
   };
 }
 
@@ -755,6 +794,8 @@ export function buildMaterialsRequestHistory(
     const purchase = record.kind === "purchase_request";
     const lines: MaterialsHistoryLine[] = [];
     for (const section of ["threads", "materials"] as const) {
+      // One gram-only custody fact, never another per-line material issue or ACK.
+      if (event.action === "yarn.consume") continue;
       const saved = section === "threads" ? data.lines : data.materials;
       if (!Array.isArray(saved)) continue;
       saved.forEach((raw: OpData, index: number) => {
