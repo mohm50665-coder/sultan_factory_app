@@ -21,6 +21,7 @@ import {
 import { canManageProducts } from "../../shared/operations-products";
 import { calculateProductionYarnUsage } from "../../shared/operations-production-calculations";
 import { getYarnCustodyBalance } from "../../shared/operations-yarn-custody";
+import { sharedExecutionImageForRecord } from "../../shared/operations-order-media";
 import {
   productionOrderUnallocatedPairs,
   validateMachineAllocations,
@@ -1204,6 +1205,12 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   const [attachments, setAttachmentsDraft] = useState<any[]>(() =>
     Array.isArray(record.data.attachments) ? [...record.data.attachments] : [],
   );
+  const sharedImage = sharedExecutionImageForRecord(snapshot.records, record);
+  const effectiveImage = image || sharedImage?.file.key || "";
+  const usesSharedImage = !!sharedImage && effectiveImage === sharedImage.file.key;
+  const effectiveImageAttachments = usesSharedImage
+    ? [...attachments, sharedImage.file]
+    : attachments;
   const [waste, setWasteDraft] = useState(String(record.data.wasteGrams ?? ""));
   const [receiver, setReceiver] = useState("");
   const [signature, setSignature] = useState("");
@@ -1291,7 +1298,8 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     firstPairs,
     secondPairs,
     needles,
-    image,
+    effectiveImage,
+    usesSharedImage ? sharedImage?.sourceBatchId : null,
     attachments,
     custodyFingerprint,
     waste,
@@ -1375,14 +1383,15 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         "أدخل وزن الهدر بالجرام؛ القيم أرقام غير سالبة فقط، والاستهلاك يحسب آليًا من أوزان المكونات الفعلية",
       );
     if (
-      !existingRaster(image, attachments) ||
+      !existingRaster(effectiveImage, effectiveImageAttachments) ||
       (!attachments.some(
-        (item) => item.key === image && rasterAttachment(item),
+        (item) => item.key === effectiveImage && rasterAttachment(item),
       ) &&
-        image !== initialBatchImage(record))
+        effectiveImage !== initialBatchImage(record) &&
+        !usesSharedImage)
     )
       throw new Error(
-        "صورة المنتج الفعلية مطلوبة؛ ارفع صورة PNG أو JPEG أو WebP من المرفقات الخاصة وحددها، ولا يكفي PDF",
+        "صورة المنتج الفعلية مطلوبة مرة واحدة لأمر الإنتاج؛ ارفع صورة PNG أو JPEG أو WebP، ولا تكفي صورة الأمر الأصلية أو PDF",
       );
     if (components.length > 11)
       throw new Error(
@@ -1478,7 +1487,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         atomic ? "batch.finishAndSend" : "batch.finish",
         {
           productionEntryVersion: 3,
-          image,
+          image: effectiveImage,
           attachments,
           components: components.map((component) => ({
             name: component.name.trim(),
@@ -1511,7 +1520,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         confirmed.data?.secondPairs !== secondPairs ||
         confirmed.data?.needles !== needles ||
         confirmed.data?.productionEntryVersion !== 3 ||
-        confirmed.data?.image !== image ||
+        confirmed.data?.image !== effectiveImage ||
         !Array.isArray(confirmed.data?.attachments) ||
         confirmed.data.attachments.length !== attachments.length ||
         attachments.some(
@@ -1612,10 +1621,10 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
           snapshot={snapshot}
           executionImage={
             record.status === "running" || editingFinished
-              ? image
+              ? effectiveImage
               : record.data.image
           }
-          executionAttachments={attachments}
+          executionAttachments={effectiveImageAttachments}
         />
         {custody ? (
           <View style={styles.group}>
@@ -1821,15 +1830,28 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         </Text>
         {record.status === "running" || editingFinished ? (
           <View style={styles.group}>
-            <Text style={styles.title}>صورة المنتج الفعلية — مطلوبة للحفظ</Text>
-            <Notice text="ارفع صورة التنفيذ من الجهاز أو الكاميرا ثم حددها؛ تظهر منفصلة عن أصل الأمر ولا يستوفي الأصل شرط تصوير التنفيذ. PDF ليس صورة منتج. تبقى الصورة المسجلة سابقًا دون استبدال تلقائي." />
+            <Text style={styles.title}>
+              {usesSharedImage
+                ? "صورة المنتج الفعلية — معتمدة للأمر"
+                : "صورة المنتج الفعلية — مطلوبة مرة واحدة للأمر"}
+            </Text>
+            <Text style={styles.muted}>
+              {usesSharedImage
+                ? `تُستخدم الصورة المحفوظة مع ${sharedImage.sourceBatchReference} للأمر نفسه؛ لا يلزم إرفاقها لهذه الماكينة. يمكنك إضافة صورة بديلة عند الحاجة.`
+                : "ارفع صورة التنفيذ من الجهاز أو الكاميرا؛ بعد حفظها تكفي بقية مكائن الأمر نفسه. صورة الأمر الأصلية وPDF لا يستوفيان شرط الصورة الفعلية."}
+            </Text>
             <Attachments value={attachments} onChange={setAttachments} />
             <Select
               label="صورة المنتج الفعلية من المرفقات الخاصة"
               value={image}
               onChange={setImage}
               options={[
-                { label: "اختر صورة المنتج الفعلية", value: "" },
+                {
+                  label: sharedImage
+                    ? "استخدام الصورة الفعلية المحفوظة للأمر"
+                    : "اختر صورة المنتج الفعلية",
+                  value: "",
+                },
                 ...attachments.filter(rasterAttachment).map((item) => ({
                   label: item.name || "صورة مرفوعة",
                   value: item.key,

@@ -38,6 +38,7 @@ import { useAuth } from "../../lib/auth-context";
 import {
   imageReference,
   orderMediaForRecord,
+  sharedExecutionImageForRecord,
 } from "../../shared/operations-order-media";
 
 export interface PanelProps {
@@ -465,9 +466,16 @@ export function OrderMediaGallery({
         });
     }
   };
+  const sharedImage =
+    executionImage === record.data.image &&
+    !imageReference(executionImage, executionAttachments) &&
+    !isOrderSignatureImage(executionImage)
+      ? sharedExecutionImageForRecord(snapshot.records, record)
+      : undefined;
+  const displayedExecution = sharedImage?.file ?? executionImage;
   const actual =
-    imageReference(executionImage, executionAttachments) ||
-    isOrderSignatureImage(executionImage);
+    imageReference(displayedExecution, executionAttachments) ||
+    isOrderSignatureImage(displayedExecution);
   return (
     <View
       style={{
@@ -542,7 +550,7 @@ export function OrderMediaGallery({
           <Text style={styles.title}>صورة التنفيذ الفعلية</Text>
           {actual ? (
             <ProductImage
-              value={executionImage}
+              value={displayedExecution}
               attachments={executionAttachments}
               scopeKey={scope}
               label="صورة التنفيذ الفعلية"
@@ -552,7 +560,23 @@ export function OrderMediaGallery({
               لم تُرفق صورة تنفيذ؛ تضاف من الجهاز أو الكاميرا عند إنهاء التشغيل.
             </Text>
           )}
-          {actual && record.data.productionEntryVersion !== 3 ? (
+          {sharedImage ? (
+            <Text style={styles.muted}>
+              صورة تنفيذ مشتركة من الدفعة {sharedImage.sourceBatchReference}{" "}
+              لنفس أمر الإنتاج.
+            </Text>
+          ) : null}
+          {!sharedImage &&
+          record.data.executionImageSource?.sourceBatchReference ? (
+            <Text style={styles.muted}>
+              صورة تنفيذ مشتركة من الدفعة{" "}
+              {String(record.data.executionImageSource.sourceBatchReference)}{" "}
+              لنفس أمر الإنتاج.
+            </Text>
+          ) : null}
+          {actual &&
+          !sharedImage &&
+          record.data.productionEntryVersion !== 3 ? (
             <Text style={styles.muted}>
               صورة محفوظة بالسجل؛ لا يثبت هذا المرفق وحده تاريخ تصوير التنفيذ.
             </Text>
@@ -1234,52 +1258,28 @@ export function RecordPrint({
     );
   };
   const printExecution = async (includeCurrent: boolean) => {
-    const events = snapshot.events.filter(
-      (event) => event.recordId === record.id,
-    );
-    const eventRecords = events.map((event) => ({
-      ...record,
-      version: event.version,
-      data: event.snapshot,
-    }));
-    const records = includeCurrent ? [record, ...eventRecords] : eventRecords;
+    const { buildProductionDetailReport, renderProductionDetailReportHtml } =
+      await import("../../shared/operations-production-detail-report");
+    const sharedImage = sharedExecutionImageForRecord(snapshot.records, record);
+    const report = buildProductionDetailReport(snapshot, record, {
+      includeCurrent,
+      currentExecutionImage: sharedImage?.file,
+      currentExecutionSource: sharedImage
+        ? `صورة مشتركة من الدفعة ${sharedImage.sourceBatchReference}`
+        : undefined,
+    });
     const cache = new Map<string, string | undefined>();
-    const resolve = async (value: unknown) => {
-      const key = isOrderSignatureImage(value)
-        ? value
-        : imageReference(value)?.key;
-      if (!key) return undefined;
-      if (!cache.has(key))
-        cache.set(key, await resolveExecutionPrintImage(value));
-      return cache.get(key);
-    };
-    const media = [];
-    for (const [index, source] of records.entries()) {
-      // An event's original comes only from that event's copied media, never today's order.
-      const saved = orderMediaForRecord(
-        includeCurrent && index === 0 ? snapshot.records : [],
-        source,
-      );
-      media.push({
-        original: await resolve(saved?.image),
-        execution: await resolve(source.data.image),
-        document:
-          saved?.document?.name ??
-          (saved?.document ? "مرفق PDF محفوظ" : undefined),
-        legacy: source.data.productionEntryVersion !== 3,
-      });
+    const resolved = new Map<string, string | undefined>();
+    for (const image of report.images) {
+      const fileKey = isOrderSignatureImage(image.value)
+        ? image.value
+        : imageReference(image.value)?.key;
+      if (!fileKey) continue;
+      if (!cache.has(fileKey))
+        cache.set(fileKey, await resolveExecutionPrintImage(image.value));
+      resolved.set(image.id, cache.get(fileKey));
     }
-    await printHtml(
-      orderPrintHtml(
-        `${includeCurrent ? "تفاصيل" : "سجل إجراءات"} ${record.reference}`,
-        includeCurrent ? [...detail, ...timelineHistory] : timelineHistory,
-        includeCurrent
-          ? [undefined, ...events.map((event) => event.signature)]
-          : events.map((event) => event.signature),
-        [],
-        media,
-      ),
-    );
+    await printHtml(renderProductionDetailReportHtml(report, resolved));
   };
   const actions = (
     <>

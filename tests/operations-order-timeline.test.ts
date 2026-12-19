@@ -12,6 +12,7 @@ import * as trackingModule from "../shared/operations-order-tracking";
 import * as inputModule from "../shared/operations-order-input";
 import * as compositionModule from "../shared/operations-order-composition";
 import * as orderMediaHelpers from "../shared/operations-order-media";
+import * as productionDetailReport from "../shared/operations-production-detail-report";
 import {
   EMPTY_OP_STATE,
   type OpData,
@@ -978,6 +979,7 @@ function productionUi(stateful = false) {
     "../../shared/operations-order-input": inputModule,
     "../../shared/operations-order-composition": compositionModule,
     "../../shared/operations-order-media": orderMediaHelpers,
+    "../../shared/operations-production-detail-report": productionDetailReport,
     "../../lib/auth-context": {
       useAuth: () => ({ user: { id: 1, role: "admin", isActive: 1 } }),
     },

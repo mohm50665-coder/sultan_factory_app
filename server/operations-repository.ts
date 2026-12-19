@@ -17,6 +17,7 @@ import {
   visibleState,
   isSafeOperationsInlineRaster,
   validateOperationsProductImage,
+  resolveExecutionImageForFinish,
 } from "../shared/operations-engine";
 import {
   type OpActor,
@@ -695,11 +696,10 @@ async function validatePrivateFiles(
       command.data.productionEntryVersion === 3 ||
       batch?.data.productionEntryVersion === 3
     ) {
-      const image =
-        command.data.image !== undefined
-          ? command.data.image
-          : batch?.data.image;
-      validateOperationsProductImage(image);
+      if (!batch) throw new OperationsError("NOT_FOUND", "دفعة الإنتاج غير موجودة");
+      const { image } = resolveExecutionImageForFinish(
+        state.records, batch, command.data.image, actor,
+      );
       if (!images.includes(image)) images.push(image);
     }
   }

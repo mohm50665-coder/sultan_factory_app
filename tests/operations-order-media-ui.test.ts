@@ -12,6 +12,7 @@ import * as input from "../shared/operations-order-input";
 import * as composition from "../shared/operations-order-composition";
 import * as timeline from "../shared/operations-order-timeline";
 import * as media from "../shared/operations-order-media";
+import * as productionDetailReport from "../shared/operations-production-detail-report";
 import * as allocation from "../shared/operations-production-allocation";
 import type { OpRecord, OpSnapshot } from "../shared/operations-model";
 
@@ -139,6 +140,7 @@ function harness() {
     "../../shared/operations-order-composition": composition,
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-order-media": media,
+    "../../shared/operations-production-detail-report": productionDetailReport,
     "../../shared/operations-production-allocation": allocation,
     "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
     "../../lib/operations-client": { openOperationsFile: openFile },
@@ -536,6 +538,39 @@ describe("actual original/execution media UI", () => {
       expect(html).not.toContain("NEVER_");
     },
   );
+  it("uses an authorized same-order shared actual only for current display and prints each image once", async () => {
+    const h = harness(),
+      source = batch();
+    source.status = "sent";
+    source.data = {
+      ...source.data,
+      firstPairs: 13,
+      secondPairs: 2,
+      endedAt: at,
+      signature: "data:image/png;base64,c2ln",
+    };
+    const target = make("batch-2", "batch", {
+      ...source.data,
+      image: undefined,
+    });
+    target.status = "running";
+    const state = snapshot([target, source]);
+    const props = { record: target, snapshot: state };
+    h.render("OrderMediaGallery", props);
+    await tick();
+    const tree = h.render("OrderMediaGallery", props);
+    expect(h.by(tree, "صورة التنفيذ الفعلية").props.source.uri).toBe(
+      "https://files.test/actual.webp",
+    );
+    expect(text(tree)).toContain("صورة تنفيذ مشتركة من الدفعة");
+    h.unmount();
+    h.by(h.render("RecordPrint", props), "طباعة التفاصيل").props.onPress();
+    await vi.waitFor(() => expect(h.printHtml).toHaveBeenCalledOnce());
+    const html = h.printHtml.mock.calls[0][0];
+    expect(html.match(/class="product-image"/g)).toHaveLength(2);
+    expect(html).toContain("صورة مشتركة من الدفعة batch-1");
+    expect(html).not.toContain("batch.finish");
+  });
   it("never reuses a raster print cache entry for an execution object with rejected MIME", async () => {
     const h = harness(),
       saved = batch();

@@ -10,6 +10,7 @@ import * as orderTracking from "../shared/operations-order-tracking";
 import * as orderTimeline from "../shared/operations-order-timeline";
 import * as orderReceipt from "../shared/operations-order-receipt";
 import * as orderMediaHelpers from "../shared/operations-order-media";
+import * as productionDetailReport from "../shared/operations-production-detail-report";
 import * as productModel from "../shared/operations-products";
 import * as operationsEngine from "../shared/operations-engine";
 import * as orderInput from "../shared/operations-order-input";
@@ -193,6 +194,7 @@ function harness() {
     "../../shared/operations-order-timeline": orderTimeline,
     "../../shared/operations-order-receipt": orderReceipt,
     "../../shared/operations-order-media": orderMediaHelpers,
+    "../../shared/operations-production-detail-report": productionDetailReport,
     "../../shared/operations-products": productModel,
     "../../shared/operations-engine": operationsEngine,
     "../../shared/operations-order-input": orderInput,
@@ -693,26 +695,32 @@ describe("production order tracking in actual UI components", () => {
     });
     button(output, "طباعة التفاصيل").props.onPress();
     await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledTimes(1));
-    for (const [label, value] of Object.entries({
-      "رقم الطلب": "PO-001",
-      "تاريخ الطلب": operationsModel.riyadhTime(orderDate),
-      "نوع الطلب": "عينة",
-      المرجع: "ST-007",
-      المرحلة: "التخزين",
-      الإنشاء: operationsModel.riyadhTime(actionDate),
-      التحديث: operationsModel.riyadhTime(actionDate),
-    }))
-      expect(ui.printHtml.mock.calls[0][0]).toContain(`<th>${label}</th><td>${value}</td>`);
+    const html = ui.printHtml.mock.calls[0][0];
+    for (const value of [
+      "رقم أمر الإنتاج",
+      "PO-001",
+      "تاريخ الطلب",
+      productionDetailReport.productionDetailTime(orderDate),
+      "عينة",
+      "ST-007",
+      "التخزين",
+      productionDetailReport.productionDetailTime(actionDate),
+      "استلام المرحلة",
+    ])
+      expect(html).toContain(value);
+    expect(html).not.toContain("stage.receive");
     button(output, "طباعة سجل الإجراءات").props.onPress();
     await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledTimes(2));
-    for (const [label, value] of Object.entries({
-      "رقم الطلب": "PO-001",
-      "تاريخ الطلب": operationsModel.riyadhTime(orderDate),
-      المرجع: "ST-007",
-      الإجراء: "stage.receive",
-      الوقت: operationsModel.riyadhTime(actionDate),
-    }))
-      expect(ui.printHtml.mock.calls[1][0]).toContain(`<th>${label}</th><td>${value}</td>`);
+    for (const value of [
+      "PO-001",
+      "ST-007",
+      "استلام المرحلة",
+      "event-1",
+      "إصدار 3",
+      productionDetailReport.productionDetailTime(orderDate),
+      productionDetailReport.productionDetailTime(actionDate),
+    ])
+      expect(ui.printHtml.mock.calls[1][0]).toContain(value);
     expect(ui.printRecords).not.toHaveBeenCalled();
   });
   it("shows storage/label identity and prints escaped source fields without changing barcodes or moving stock", async () => {

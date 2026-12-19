@@ -23,7 +23,11 @@ import {
 import { validateOrderReceiptAt } from "./operations-order-input";
 import {
   createOrderMediaSnapshot,
+  imageReference,
+  isOrderOrProductReferenceImage,
   orderMediaForRecord,
+  sharedExecutionImageForRecord,
+  type SharedExecutionImage,
   type OrderMediaFile,
 } from "./operations-order-media";
 import {
@@ -447,15 +451,50 @@ export function isSafeOperationsInlineRaster(value: unknown): value is string {
 }
 export function validateOperationsProductImage(value: unknown): void {
   if (isSafeOperationsInlineRaster(value)) return;
-  const key = typeof value === "string" ? value : (value as OpData | null)?.key;
   check(
-    typeof key === "string" &&
-      key.startsWith("private/operations/") &&
-      !key.includes("..") &&
-      key.length <= 255,
+    !!imageReference(value),
     "صورة المنتج مطلوبة: ارفع صورة raster خاصة معتمدة، وليس PDF أو رابطًا عامًا",
   );
   // Ownership and authoritative op_files MIME are repository checks under the same DB lock.
+}
+
+/** Server-owned resolution shared by the locked file validator and pure finish reducer. */
+export function resolveExecutionImageForFinish(
+  records: readonly OpRecord[],
+  batch: OpRecord,
+  suppliedImage: unknown,
+  actor: OpActor,
+): { image: unknown; shared?: SharedExecutionImage } {
+  // Keep ancestors available to the eligibility/reference checks even when their
+  // contents are not visible to the actor. Only visible, unblocked batches may source media.
+  const visible = records.filter((row) => row.kind !== "batch" ||
+    (canSee(row, actor) && operationalBlockers([...records], row).length === 0));
+  const keyOf = (value: unknown) => typeof value === "string" ? value : (value as OpData | null)?.key;
+  let image = suppliedImage !== undefined ? suppliedImage : batch.data.image;
+  let shared: SharedExecutionImage | undefined;
+  if (image === undefined) {
+    shared = sharedExecutionImageForRecord(visible, batch);
+    image = shared?.file.key;
+  }
+  // An explicit empty/invalid value never falls through to a valid sibling image.
+  validateOperationsProductImage(image);
+  check(!isOrderOrProductReferenceImage(records, batch, image),
+    "صورة أمر الإنتاج الأصلية أو دليل المنتج ليست صورة تنفيذ فعلية");
+  const key = keyOf(image);
+  if (typeof key === "string" && key.startsWith("private/operations/") &&
+      key !== keyOf(batch.data.image)) {
+    const referenced = records.some((row) => row.kind === "batch" && row.id !== batch.id &&
+      keyOf(row.data.image) === key);
+    if (referenced) {
+      // Re-check the selected key, not just the default earliest sibling. Ignore client provenance.
+      shared = sharedExecutionImageForRecord(visible.filter((row) =>
+        row.kind !== "batch" || row.id === batch.id || keyOf(row.data.image) === key),
+        { ...batch, data: { ...batch.data, image: undefined } });
+      check(shared?.file.key === key,
+        "صورة التنفيذ المشتركة يجب أن تكون من دفعة منتهية مخوّلة لنفس أمر الإنتاج");
+    }
+  }
+  return { image, ...(shared ? { shared } : {}) };
 }
 function attachments(data: OpData, required = false) {
   const values = data.attachments ?? [];
@@ -2694,6 +2733,7 @@ export function applyCommand(
     const entryV3 =
       d.productionEntryVersion === 3 ||
       record!.data.productionEntryVersion === 3;
+    let executionImage: ReturnType<typeof resolveExecutionImageForFinish> | undefined;
     for (const f of ["firstPairs", "secondPairs"]) pairs(d[f], f);
     if (Object.hasOwn(record!.data, "plannedPairs") ||
         Object.hasOwn(record!.data, "productionAllocationVersion")) {
@@ -2751,9 +2791,7 @@ export function applyCommand(
             ),
             `وزن موجب مطلوب للخيط ${yarn.name} في تركيبة الأمر`,
           );
-      validateOperationsProductImage(
-        d.image !== undefined ? d.image : record!.data.image,
-      );
+      executionImage = resolveExecutionImageForFinish(state.records, record!, d.image, actor);
     }
     const order = get(record!.data.orderId, "production_order");
     if (linkedCustody) {
@@ -2887,7 +2925,16 @@ export function applyCommand(
       ...(d.needles !== undefined ? { needles: d.needles } : {}),
       ...(d.needlesUsed !== undefined ? { needlesUsed: d.needlesUsed } : {}),
       ...(entryV3 ? { productionEntryVersion: 3 } : {}),
-      ...(d.image !== undefined ? { image: clone(d.image) } : {}),
+      ...(executionImage ? {
+        image: clone(executionImage.image),
+        ...(executionImage.shared ? { executionImageSource: {
+          sourceBatchId: executionImage.shared.sourceBatchId,
+          sourceBatchReference: executionImage.shared.sourceBatchReference,
+        } } : d.image !== undefined &&
+          (typeof d.image === "string" ? d.image : d.image?.key) !==
+          (typeof record!.data.image === "string" ? record!.data.image : record!.data.image?.key)
+          ? { executionImageSource: undefined } : {}),
+      } : d.image !== undefined ? { image: clone(d.image) } : {}),
       ...(d.attachments !== undefined
         ? { attachments: clone(d.attachments) }
         : {}),

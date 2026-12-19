@@ -1372,6 +1372,87 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     await form.confirm();
     expect(form.run.mock.calls[0][0].data.image).toBe(actualImage.key);
   });
+  const savedImageSource = (orderId = "order-1") =>
+    make(
+      "batch-photo-source",
+      "batch",
+      {
+        ...running().data,
+        orderId,
+        productionEntryVersion: 3,
+        image: actualImage.key,
+        attachments: [actualImage],
+        endedAt: now,
+        signature: `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`,
+      },
+      "sent",
+    );
+  it("reuses a persisted actual photo of the same order without another attachment or write before confirmation", async () => {
+    const source = savedImageSource();
+    const current = running({ image: "", attachments: [] });
+    const before = JSON.stringify([current, source]);
+    const form = finishForm(current, [source]);
+    expect(text(form.render())).toContain("لا يلزم إرفاقها لهذه الماكينة");
+    expect(control(form.render(), "Attachments").props.value).toEqual([]);
+    expect(
+      control(form.render(), "Select", "صورة المنتج الفعلية من المرفقات الخاصة")
+        .props.options[0].label,
+    ).toBe("استخدام الصورة الفعلية المحفوظة للأمر");
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).toMatchObject({
+      image: actualImage.key,
+      attachments: [],
+      firstPairs: 12,
+      receiverId: 8,
+    });
+    expect(JSON.stringify([current, source])).toBe(before);
+  });
+  it("does not borrow the actual photo from another order", async () => {
+    const form = finishForm(
+      running({ image: "", attachments: [] }),
+      [savedImageSource("another-order")],
+    );
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("صورة المنتج الفعلية مطلوبة");
+    expect(text(form.render())).not.toContain("لا يلزم إرفاقها لهذه الماكينة");
+  });
+  it("adopts a newly saved sibling image while preserving this machine's draft", async () => {
+    const form = finishForm(running({ image: "", attachments: [] }));
+    form.change("Field", "إبر تالفة أثناء الإنتاج", "4");
+    await form.open();
+    expect(notices(form.render())).toContain("صورة المنتج الفعلية مطلوبة");
+    form.props.snapshot.records.push(savedImageSource());
+    expect(text(form.render())).toContain("لا يلزم إرفاقها لهذه الماكينة");
+    expect(control(form.render(), "Field", "إبر تالفة أثناء الإنتاج").props.value).toBe("4");
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run.mock.calls[0][0].data.image).toBe(actualImage.key);
+    expect(form.run.mock.calls[0][0].data.needles).toBe(4);
+  });
+  it("invalidates signed review when the shared actual photo changes", async () => {
+    const source = savedImageSource();
+    const form = finishForm(running({ image: "", attachments: [] }), [source]);
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    source.data.image = "private/operations/2/changed-actual.png";
+    source.data.attachments = [];
+    expect(
+      form.render().some(
+        (element) => element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+      ),
+    ).toBe(false);
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("ألغيت صلاحية التأكيد السابق");
+  });
   it.each(["damaged", "image", "attachments"])(
     "invalidates the signature and final confirmation when %s changes",
     async (kind) => {

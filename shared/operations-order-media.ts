@@ -1,4 +1,5 @@
 import type { OpRecord } from "./operations-model";
+import { operationalBlockers } from "./operations-admin-lifecycle";
 
 export type OrderMediaFile = {
   key: string;
@@ -150,4 +151,135 @@ export function orderMediaForRecord(
       row.id === (orderId ?? batch?.data.orderId),
   );
   return order ? createOrderMediaSnapshot(order) : undefined;
+}
+
+export type SharedExecutionImage = {
+  file: OrderMediaFile;
+  sourceBatchId: string;
+  sourceBatchReference: string;
+};
+
+const imageKey = (value: unknown): unknown =>
+  typeof value === "string" ? value : object(value)?.key;
+
+/** Original/order and product-reference media must never become an actual execution image. */
+export function isOrderOrProductReferenceImage(
+  records: readonly OpRecord[],
+  record: OpRecord,
+  value: unknown,
+): boolean {
+  const key = imageKey(value);
+  if (typeof key !== "string" || !key) return false;
+  const batch =
+    record.kind === "batch"
+      ? record
+      : records.find(
+          (row) => row.kind === "batch" && row.id === record.data.batchId,
+        );
+  const orderId =
+    batch?.data.orderId ?? record.data.orderId ?? record.data.productionOrderId;
+  const order = records.find(
+    (row) => row.kind === "production_order" && row.id === orderId,
+  );
+  const productId =
+    batch?.data.productId ?? order?.data.productId ?? record.data.productId;
+  const master = records.find(
+    (row) => row.kind === "product" && row.id === productId,
+  );
+  const references: unknown[] = [
+    record.data.orderMediaSnapshot?.image,
+    batch?.data.orderMediaSnapshot?.image,
+    order?.data.orderMediaSnapshot?.image,
+    order?.data.image,
+    master?.data.image,
+    master?.data.imageUrl,
+    record.data.productSnapshot?.image,
+    record.data.productSnapshot?.imageUrl,
+    batch?.data.productSnapshot?.image,
+    batch?.data.productSnapshot?.imageUrl,
+    order?.data.productSnapshot?.image,
+    order?.data.productSnapshot?.imageUrl,
+    ...(Array.isArray(order?.data.attachments) ? order.data.attachments : []),
+  ];
+  return references.some((reference) => imageKey(reference) === key);
+}
+
+/**
+ * Read-only fallback from visible, persisted, signed v3 finishes. The v3 finish stores
+ * its actual signature in data.signature (there is no separate finishSignature).
+ * File existence, authoritative MIME and current authorization remain SQL checks.
+ */
+export function sharedExecutionImageForRecord(
+  records: readonly OpRecord[],
+  record: OpRecord,
+): SharedExecutionImage | undefined {
+  if (imageReference(record.data.image, record.data.attachments))
+    return undefined;
+  if (record.kind !== "batch" && record.kind !== "stage") return undefined;
+  const batch =
+    record.kind === "batch"
+      ? record
+      : records.find(
+          (row) => row.kind === "batch" && row.id === record.data.batchId,
+        );
+  const orderId =
+    batch?.data.orderId ?? record.data.orderId ?? record.data.productionOrderId;
+  if (typeof orderId !== "string" || !orderId.trim()) return undefined;
+  for (const row of [record, batch].filter((row): row is OpRecord => !!row)) {
+    for (const value of [
+      row.data.orderId,
+      row.data.productionOrderId,
+      row.data.orderMediaSnapshot?.orderId,
+    ])
+      if (value !== undefined && value !== orderId) return undefined;
+  }
+  const candidates = records
+    .filter((row) => {
+      const data = row.data;
+      return (
+        row.kind === "batch" &&
+        row.id !== record.id &&
+        data.orderId === orderId &&
+        data.productionEntryVersion === 3 &&
+        (data.productionOrderId === undefined ||
+          data.productionOrderId === orderId) &&
+        (data.orderMediaSnapshot?.orderId === undefined ||
+          data.orderMediaSnapshot.orderId === orderId) &&
+        ["finished", "sent"].includes(row.status) &&
+        Number.isSafeInteger(data.firstPairs) &&
+        data.firstPairs >= 0 &&
+        Number.isSafeInteger(data.secondPairs) &&
+        data.secondPairs >= 0 &&
+        data.firstPairs + data.secondPairs > 0 &&
+        typeof data.endedAt === "string" &&
+        Number.isFinite(Date.parse(data.endedAt)) &&
+        typeof data.signature === "string" &&
+        /^data:image\/(?:png|jpe?g);base64,|^data:image\/svg\+xml;charset=utf-8,/.test(
+          data.signature,
+        ) &&
+        operationalBlockers([...records], row).length === 0
+      );
+    })
+    .sort((left, right) => {
+      // A stage's own completed batch is the stable first choice, then earliest finish/id.
+      if (left.id === batch?.id) return -1;
+      if (right.id === batch?.id) return 1;
+      const time =
+        Date.parse(left.data.endedAt) - Date.parse(right.data.endedAt);
+      return time || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
+    });
+  for (const source of candidates) {
+    const file = imageReference(source.data.image, source.data.attachments);
+    if (
+      file &&
+      !isOrderOrProductReferenceImage(records, source, file) &&
+      !isOrderOrProductReferenceImage(records, record, file)
+    )
+      return {
+        file,
+        sourceBatchId: source.id,
+        sourceBatchReference: source.reference,
+      };
+  }
+  return undefined;
 }
