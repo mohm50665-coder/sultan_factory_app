@@ -414,7 +414,9 @@ export function OrderMediaGallery({
   showExecution?: boolean;
 }) {
   const { user } = useAuth();
-  const media = orderMediaForRecord(snapshot.records, record);
+  const media = record.data.sourceKind === "plan" ? {
+    image: imageReference(record.data.sourceMediaSnapshot?.image, record.data.sourceMediaSnapshot?.attachments) ?? null, document: null,
+  } : orderMediaForRecord(snapshot.records, record);
   const scope = `${record.id}:${record.version}`;
   const identity = JSON.stringify([
     mediaAccount(user),
@@ -619,6 +621,10 @@ export function Header({
       <Text style={styles.title}>
         {record.reference} · {String(record.data.name ?? "")}
       </Text>
+      {record.data.sourceKind === "plan" ? <>
+        <Text style={styles.text} selectable>خطة إنتاج معتمدة: {record.data.sourceReference}</Text>
+        <Text style={styles.muted}>تاريخ الخطة: {time(record.data.sourceDate)} · إصدار الاعتماد {record.data.planApprovedVersion}</Text>
+      </> : null}
       {identity ? (
         <>
           <Text style={styles.text} selectable>

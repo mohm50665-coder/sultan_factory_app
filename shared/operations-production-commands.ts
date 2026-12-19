@@ -8,9 +8,10 @@ import type {
 import { APPROVED_MACHINE_NAMES } from "./operations-machines";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
 import {
-  productionOrderUnallocatedPairs,
+  productionSourceUnallocatedPairs,
   validateMachineAllocations,
 } from "./operations-production-allocation";
+import { resolveProductionSource } from "./operations-production-source";
 
 export interface ProductionCommandResult {
   state: OpState;
@@ -50,6 +51,7 @@ export function applyProductionCompoundCommand(
     apply: Apply;
     error: (code: ErrorCode, message: string) => Error;
     authorizeMachines: () => void;
+    sourceAccess?: { productionAllowed: boolean; canSee: (record: OpRecord) => boolean };
   },
 ): ProductionCommandResult {
   function require(
@@ -98,24 +100,24 @@ export function applyProductionCompoundCommand(
     ), "قائمة المكائن غير صالحة");
     require(new Set(d.machineIds).size ===
       d.machineIds.length, "لا تكرر الماكينة في الاختيار");
-    require(Array.isArray(d.products) &&
-      d.products.length > 0 &&
-      d.products.length <= 5, "اختر من منتج إلى خمسة منتجات لكل ماكينة");
-    require(d.products.every(
-      (p: any) =>
-        p &&
-        typeof p === "object" &&
-        !Array.isArray(p) &&
-        typeof p.orderId === "string",
-    ), "قائمة أوامر الإنتاج غير صالحة");
-    require(new Set(d.products.map((p: any) => p.orderId)).size ===
-      d.products.length, "لا تكرر أمر الإنتاج في مجموعة البدء");
-    require(d.products.length === 1, "بدء الإنتاج الجديد يوزع أمر إنتاج واحدًا على المكائن المختارة");
-    const order = input.records.find(
-      (record) => record.kind === "production_order" && record.id === d.products[0].orderId,
-    );
-    require(order, "أمر الإنتاج غير موجود", "NOT_FOUND");
-    const remaining = productionOrderUnallocatedPairs(input.records, order);
+    const products = d.products === undefined ? [d] : d.products;
+    require(Array.isArray(products) && products.length === 1,
+      "بدء الإنتاج الجديد يوزع مصدر إنتاج واحدًا فقط على المكائن المختارة");
+    const product = products[0];
+    require(product && typeof product === "object" && !Array.isArray(product), "بيانات مصدر الإنتاج غير صالحة");
+    for (const field of ["sourceKind", "sourceId", "orderId", "planId"])
+      require(d[field] === undefined || product[field] === undefined || d[field] === product[field], "مصادر إنتاج متعارضة في مجموعة البدء");
+    let resolved: ReturnType<typeof resolveProductionSource>;
+    try {
+      resolved = resolveProductionSource(input.records, { ...d, ...product }, actor,
+        dependencies.sourceAccess ?? { productionAllowed: true, canSee: () => true });
+      // Validate top-level product fields too; merging a row cannot mask a forged identity.
+      resolveProductionSource(input.records, { ...d, ...resolved.input }, actor,
+        dependencies.sourceAccess ?? { productionAllowed: true, canSee: () => true });
+    } catch (error) {
+      throw dependencies.error("BAD_REQUEST", error instanceof Error ? error.message : "مصدر الإنتاج غير صالح");
+    }
+    const remaining = productionSourceUnallocatedPairs(input.records, resolved.record);
     require(remaining !== null,
       "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي", "CONFLICT");
     let allocations;
@@ -131,18 +133,16 @@ export function applyProductionCompoundCommand(
       throw dependencies.error("BAD_REQUEST", error instanceof Error ? error.message : "حصص المكائن غير صالحة");
     }
     for (const machineId of d.machineIds) {
-      for (const product of d.products) {
         const batch = execute("batch.start", {
           machineId,
           plannedPairs: allocations.find((row) => row.machineId === machineId)!.plannedPairs,
           productionAllocationVersion: 1,
           shiftId: d.shiftId,
-          orderId: product.orderId,
+          ...resolved.input,
           ...(product.yarnRequestId
             ? { yarnRequestId: product.yarnRequestId }
             : {}),
           ...(product.image ? { image: product.image } : {}),
-          ...(d.planId ? { planId: d.planId } : {}),
           signature: d.signature,
           ...(d.productionEntryVersion !== undefined
             ? { productionEntryVersion: d.productionEntryVersion }
@@ -150,7 +150,6 @@ export function applyProductionCompoundCommand(
           attachments: d.attachments,
         });
         ids.push(batch.id);
-      }
     }
     primaryId = ids[0];
   } else if (command.action === "batch.finishAndSend") {

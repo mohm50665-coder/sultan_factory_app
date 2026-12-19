@@ -80,7 +80,8 @@ export function ProductionOrderFields({
         );
   const data = record.data;
   const batch = record.kind === "batch";
-  const quantity = batch ? (order?.data.pairs ?? data.orderPairs) : data.pairs;
+  const plan = data.sourceKind === "plan";
+  const quantity = plan ? data.sourcePairs : batch ? (order?.data.pairs ?? data.orderPairs) : data.pairs;
   const date = (value: unknown) => (value ? time(value) : null);
   const status =
     (
@@ -95,10 +96,10 @@ export function ProductionOrderFields({
     <View style={{ direction: "rtl", gap: 8 }}>
       <ProductionFields
         fields={[
-          { label: "رقم أمر الإنتاج", value: identity?.orderNumber, ltr: true },
+          { label: plan ? "رقم خطة الإنتاج" : "رقم أمر الإنتاج", value: plan ? data.sourceReference : identity?.orderNumber, ltr: true },
           {
-            label: "تاريخ أمر الإنتاج",
-            value: date(identity?.orderDate),
+            label: plan ? "تاريخ خطة الإنتاج" : "تاريخ أمر الإنتاج",
+            value: date(plan ? data.sourceDate : identity?.orderDate),
             ltr: true,
           },
           ...(batch
@@ -120,7 +121,7 @@ export function ProductionOrderFields({
             ltr: true,
           },
           {
-            label: "كمية أمر الإنتاج",
+            label: plan ? "كمية خطة الإنتاج" : "كمية أمر الإنتاج",
             value:
               Number.isSafeInteger(quantity) && quantity >= 0
                 ? pairsText(quantity)
@@ -133,6 +134,7 @@ export function ProductionOrderFields({
                 ? orderKindLabel(identity?.orderKind ?? data.orderKind)
                 : null,
           },
+          ...(plan ? [{ label: "إصدار اعتماد الخطة", value: data.planApprovedVersion }] : []),
           { label: "نوع المنتج", value: data.type },
           {
             label: "الماكينة",
@@ -208,7 +210,7 @@ export function ProductionOrderFields({
             <OrderDetails record={order} snapshot={snapshot} />
           ) : (
             <Text style={styles.muted}>
-              تفاصيل الأمر غير متاحة ضمن السجلات المصرح بها؛ تبقى هوية الدفعة
+              تفاصيل مصدر الإنتاج غير متاحة ضمن السجلات المصرح بها؛ تبقى هوية الدفعة
               المحفوظة معروضة.
             </Text>
           )}

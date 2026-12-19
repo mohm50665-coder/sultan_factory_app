@@ -16,6 +16,8 @@ async function main() {
     ('commercial-warehouse','مدير المستودع الاصطناعي','commercial-warehouse','commercial-warehouse@example.invalid','warehouse','مدير المستودعات',${password},'manager',1,'["sales","orders","reports","returns"]'),
     ('commercial-service','خدمة العملاء الاصطناعية','commercial-service','commercial-service@example.invalid','customer_service','خدمة العملاء',${password},'user',1,'["sales","orders"]'),
     ('commercial-production','مدير الإنتاج التجاري الاصطناعي','commercial-production','commercial-production@example.invalid','production','مدير الإنتاج',${password},'manager',1,'["production","orders","reports"]')`);
+  await db.execute(sql`UPDATE users SET toolPermissions = '{"operations_configured":true,"production":true,"orders":true,"reports":true}'
+    WHERE username = 'commercial-production' AND openId = 'commercial-production'`);
   console.log("خمسة حسابات تجارية اصطناعية في قاعدة معزولة؛ دون نسخ حسابات المصنع أو تعديلها");
 }
 main().then(() => process.exit(0)).catch(() => { console.error("فشلت تهيئة الحسابات التجارية المعزولة"); process.exit(1); });

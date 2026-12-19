@@ -12,6 +12,7 @@ import type {
 import { riyadhTime } from "@/shared/operations-model";
 import { operationDepartment } from "@/shared/operations-engine";
 import { operationsBusinessDate } from "@/shared/operations-reports";
+import { productCostProfileMatches } from "@/shared/operations-commercial-response";
 import {
   Button,
   Field,
@@ -253,6 +254,7 @@ export function confirmedCommercialResponse(result: any, action: string, data: O
     "sales.reject": "sales_order", "sales.sendWarehouse": "sales_order", "sales.file": "sales_order",
     "sales.deliver": "sales_order", "invoice.save": "invoice", "customer.save": "customer",
     "collection.save": "collection", "stock.receive": "stock_entry",
+    "product.cost": "product",
   };
   if (expected[action] && saved.kind !== expected[action]) return false;
   if (action === "sales.send" && !["sent", "approved", "partial", "delivered"].includes(saved.status)) return false;
@@ -273,6 +275,11 @@ export function confirmedCommercialResponse(result: any, action: string, data: O
   if (action === "collection.save" && (saved.data.receiptNumber !== data.receiptNumber || saved.data.receiptDate !== data.receiptDate ||
     number(saved.data.amount) !== data.amount || !saved.data.receiptAttachments?.length)) return false;
   if (action === "sales.deliver" && record && commercialV2(record) && !["partial", "delivered"].includes(saved.status)) return false;
+  if (action === "product.cost") {
+    if (saved.status !== "active" || !saved.data.costUpdatedBy ||
+      !saved.data.costUpdatedAt || saved.data.costSignature !== data.signature) return false;
+    if (!productCostProfileMatches(saved.data.technicalProfile, data)) return false;
+  }
   return true;
 }
 

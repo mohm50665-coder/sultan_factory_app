@@ -344,7 +344,7 @@ export function buildProductionDetailReport(
         value: file ?? value,
         label:
           role === "original"
-            ? `صورة أمر الإنتاج الأصلية${index > 1 ? ` — نسخة ${index}` : ""}`
+            ? `${record.data.sourceKind === "plan" ? "صورة المنتج المرجعية للخطة" : "صورة أمر الإنتاج الأصلية"}${index > 1 ? ` — نسخة ${index}` : ""}`
             : `صورة التنفيذ الفعلية${index > 1 ? ` — نسخة ${index}` : ""}`,
         sources: [],
         legacy,
@@ -363,6 +363,7 @@ export function buildProductionDetailReport(
     // Historical snapshots cannot borrow a future/current order, sibling batch or execution photo.
     const saved = orderMediaForRecord(current ? records : [], source);
     addImage(saved?.image, "original", sourceLabel, false);
+    if (source.data.sourceKind === "plan") addImage(source.data.sourceMediaSnapshot?.image, "original", sourceLabel, false, source.data.sourceMediaSnapshot?.attachments);
     if (saved?.document)
       documents.add(saved.document.name || "مرفق التصميم الأصلي (PDF)");
     const actual =
@@ -712,6 +713,7 @@ export function buildProductionDetailReport(
     responsible: person(record.assigneeId ?? record.ownerId) || "غير مسجل",
     asOf: productionDetailTime(snapshot.serverTime),
     identity: [
+      ...(current.sourceKind === "plan" ? [...fact("مصدر الإنتاج", "خطة إنتاج معتمدة"), ...fact("رقم خطة الإنتاج", current.sourceReference), ...fact("تاريخ خطة الإنتاج", productionDetailTime(current.sourceDate)), ...fact("إصدار اعتماد الخطة", current.planApprovedVersion)] : []),
       ...fact("رقم أمر الإنتاج", identity?.orderNumber),
       ...fact("تاريخ الطلب", productionDetailTime(identity?.orderDate)),
       ...fact(

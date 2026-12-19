@@ -187,6 +187,9 @@ export function isOrderOrProductReferenceImage(
     (row) => row.kind === "product" && row.id === productId,
   );
   const references: unknown[] = [
+    record.data.sourceMediaSnapshot?.image,
+    batch?.data.sourceMediaSnapshot?.image,
+    ...(Array.isArray(batch?.data.sourceMediaSnapshot?.attachments) ? batch.data.sourceMediaSnapshot.attachments : []),
     record.data.orderMediaSnapshot?.image,
     batch?.data.orderMediaSnapshot?.image,
     order?.data.orderMediaSnapshot?.image,
@@ -222,14 +225,13 @@ export function sharedExecutionImageForRecord(
       : records.find(
           (row) => row.kind === "batch" && row.id === record.data.batchId,
         );
-  const orderId =
-    batch?.data.orderId ?? record.data.orderId ?? record.data.productionOrderId;
+  const planId = batch?.data.sourceKind === "plan" ? batch.data.planId : undefined;
+  const orderId = planId ?? batch?.data.orderId ?? record.data.orderId ?? record.data.productionOrderId;
   if (typeof orderId !== "string" || !orderId.trim()) return undefined;
+  if (planId && (batch?.data.orderId || !batch?.data.planApprovedVersion)) return undefined;
   for (const row of [record, batch].filter((row): row is OpRecord => !!row)) {
     for (const value of [
-      row.data.orderId,
-      row.data.productionOrderId,
-      row.data.orderMediaSnapshot?.orderId,
+      ...(planId ? [row.data.planId] : [row.data.orderId, row.data.productionOrderId, row.data.orderMediaSnapshot?.orderId]),
     ])
       if (value !== undefined && value !== orderId) return undefined;
   }
@@ -239,7 +241,7 @@ export function sharedExecutionImageForRecord(
       return (
         row.kind === "batch" &&
         row.id !== record.id &&
-        data.orderId === orderId &&
+        (planId ? data.sourceKind === "plan" && data.planId === planId && !data.orderId && data.planApprovedVersion === batch?.data.planApprovedVersion : data.sourceKind !== "plan" && data.orderId === orderId) &&
         data.productionEntryVersion === 3 &&
         (data.productionOrderId === undefined ||
           data.productionOrderId === orderId) &&

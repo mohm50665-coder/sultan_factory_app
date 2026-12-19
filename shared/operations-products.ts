@@ -5,10 +5,28 @@ import { operationalBlockers } from "./operations-admin-lifecycle";
 export const PRODUCT_IDENTITY_FIELDS = ["name", "size", "color", "colorNumber", "type"] as const;
 export const PRODUCT_BASIC_FIELDS = [...PRODUCT_IDENTITY_FIELDS, "yarnComposition", "technicalSpecifications"] as const;
 
-/** Product master maintenance is deliberately narrower than permission to save an order. */
+function productPermissionTools(actor: OpActor): OpData {
+  let value = actor.toolPermissions;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { return {}; }
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? value as OpData : {};
+}
+
+/** Warehouse custody includes maintaining products, not delegating technical access to sales. */
 export function canManageProducts(actor: OpActor): boolean {
-  return actor.isActive !== 0 && (actor.role === "admin" ||
-    (["manager", "supervisor"].includes(actor.role) && ["production", "الإنتاج"].includes(String(actor.department ?? "").trim())));
+  if (actor.isActive === 0) return false;
+  if (actor.role === "admin") return true;
+  const department = String(actor.department ?? "").trim(), tools = productPermissionTools(actor);
+  if (["warehouse", "storage", "المستودع", "المستودعات", "التخزين"].includes(department))
+    return tools.warehouse !== false && (tools.operations_configured !== true || tools.sales === true);
+  return ["manager", "supervisor"].includes(actor.role) && ["production", "الإنتاج", "machines", "المكائن"].includes(department) &&
+    (tools.operations_configured !== true || tools.orders === true);
+}
+
+/** Shared UI/server predicate; production managers retain their existing technical-cost access. */
+export function canManageProductCosts(actor: OpActor): boolean {
+  return canManageProducts(actor);
 }
 
 export function sameProductIdentity(a: OpData, b: OpData, allowMissing = false): boolean {
@@ -32,7 +50,7 @@ function requiredText(value: unknown, label: string, max: number): string {
   return value.trim();
 }
 
-/** Only basic specifications are writable here; profile/cost totals are production-owned. */
+/** Only basic specifications are writable here; profile/costs use separate signed actions. */
 export function normalizeProductBasics(data: OpData): OpData {
   const colorNumber = data.colorNumber ?? "";
   if (typeof colorNumber !== "string" || colorNumber.length > 100)
@@ -75,6 +93,29 @@ export function normalizeTechnicalProfile(components: unknown, manufacturingCost
   return { components: rows, pairWeightGrams, manufacturingCostPerPair: manufacturing, yarnCostPerPair,
     totalCostPerPair: yarnCostPerPair !== null && manufacturing !== null ? yarnCostPerPair + manufacturing : null,
     currency: "SAR" };
+}
+
+/** Pricing cannot rewrite observed grams. Missing weights must be entered explicitly for the current composition. */
+export function normalizeProductCostProfile(product: OpData, components: unknown, manufacturingCostPerPair: unknown): ProductTechnicalProfile {
+  const profile = normalizeTechnicalProfile(components, manufacturingCostPerPair);
+  const required = product.yarnComposition == null ? undefined : validateOrderComposition(product.yarnComposition).filter(row => row.percentage > 0);
+  const saved = product.technicalProfile == null ? undefined
+    : normalizeTechnicalProfile(product.technicalProfile.components, product.technicalProfile.manufacturingCostPerPair);
+  if (!required?.length && !saved?.components.length)
+    throw new Error("استكمل تركيبة المنتج قبل إدخال أوزان التكلفة؛ لا توجد أوزان فنية مسجلة");
+  for (const row of required ?? [])
+    if (!profile.components.some(component => component.name === row.name && component.grams > 0))
+      throw new Error(`وزن موجب مطلوب للخيط ${row.name} في تركيبة المنتج`);
+  for (const row of saved?.components ?? []) {
+    const input = profile.components.find(component => component.name === row.name);
+    if (!input || input.grams !== row.grams)
+      throw new Error("أسماء وأوزان الخيوط الفنية المسجلة ثابتة عند التسعير؛ راجع الملف الفني في الإنتاج");
+  }
+  for (const row of profile.components)
+    if (saved?.components.length ? !saved.components.some(component => component.name === row.name)
+      : !required?.some(component => component.name === row.name))
+      throw new Error("مكونات التكلفة لا تطابق تركيبة المنتج الحالية");
+  return profile;
 }
 
 /** A legacy profile without a stored composition is safe only if its named gram ratios match exactly. */

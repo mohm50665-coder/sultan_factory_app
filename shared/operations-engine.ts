@@ -15,7 +15,8 @@ import {
   type ProductionCommandOptions,
 } from "./operations-production-commands";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
-import { productionOrderUnallocatedPairs } from "./operations-production-allocation";
+import { productionOrderUnallocatedPairs, productionSourceUnallocatedPairs } from "./operations-production-allocation";
+import { resolveProductionSource, productionPlanIsAvailable, productionPlanHasEffects, productionPlanProductBinding, productionSourceIdentity, batchUsesProductionSource } from "./operations-production-source";
 import {
   canonicalBatchYarnUsage,
   getYarnCustodyBalance,
@@ -61,8 +62,10 @@ import {
 import {
   buildProductCatalog,
   canManageProducts,
+  canManageProductCosts,
   compatibleProductProfile,
   normalizeProductBasics,
+  normalizeProductCostProfile,
   normalizeTechnicalProfile,
   PRODUCT_BASIC_FIELDS,
   PRODUCT_IDENTITY_FIELDS,
@@ -88,6 +91,8 @@ import {
   type OpState,
   type RecordKind,
 } from "./operations-model";
+
+const PRODUCTION_SOURCE_FIELDS = ["sourceKind", "productionSourceId", "sourceReference", "sourceDate", "sourceVersion", "sourcePairs", "planId", "planApprovedVersion", "planApprovalSnapshot", "sourceMediaSnapshot"];
 
 /** This module has no I/O. IDs, signatures, timestamps and every quantity effect are server-owned. */
 export class OperationsError extends Error {
@@ -237,7 +242,7 @@ export function permissionsFor(actor: OpActor): OpModule[] {
     result.add("reports");
     result.add("kpis");
   }
-  if (warehouse(actor) && result.has("sales")) result.add("warehouse");
+  if (warehouse(actor) && result.has("sales") && permissionTools(actor).warehouse !== false) result.add("warehouse");
   else result.delete("warehouse");
   return OP_MODULES.filter((p) => result.has(p));
 }
@@ -270,6 +275,7 @@ function canSee(r: OpRecord, a: OpActor): boolean {
     permissionsFor(a).some((p) => p === "reports" || p === "kpis")
   )
     return true;
+  if (r.kind === "goal" && productionPlanIsAvailable([r], r, a, permissionsFor(a).includes("production"))) return true;
   // Assigned goals are a narrow KPI read, not permission to enter or write planning.
   if (r.kind === "goal" && (r.ownerId === a.id || r.assigneeId === a.id))
     return permissionsFor(a).some((p) => p === "planning" || p === "kpis");
@@ -385,6 +391,7 @@ export function visibleState(state: OpState, actor: OpActor): OpState {
               orderNumber: undefined,
               orderDate: undefined,
               orderKind: undefined,
+            ...Object.fromEntries(PRODUCTION_SOURCE_FIELDS.map(field => [field, undefined])),
             },
       ),
   });
@@ -831,6 +838,7 @@ export function isRecordVoided(state: OpState, id: string): boolean {
 }
 const actionKinds: Record<string, RecordKind> = {
   "product.save": "product",
+  "product.cost": "product",
   "product.delete": "product",
   "order.save": "production_order",
   "order.submit": "production_order",
@@ -963,13 +971,13 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
   }
   if (action.startsWith("product.")) {
     check(
-      canManageProducts(a),
-      "إدارة المنتجات للأدمن أو مدير الإنتاج فقط",
+      action === "product.cost" ? canManageProductCosts(a) : canManageProducts(a),
+      "إدارة المنتجات وتكلفتها للأدمن أو المستودعات المخولة أو مدير الإنتاج فقط",
       "FORBIDDEN",
     );
     if (!admin(a))
       check(
-        permissionsFor(a).includes("orders"),
+        permissionsFor(a).includes(warehouse(a) ? "warehouse" : "orders"),
         "الوحدة غير مخوّلة لهذا الحساب",
         "FORBIDDEN",
       );
@@ -1162,6 +1170,8 @@ export function applyCommand(
     "CONFLICT",
   );
   if (previous) {
+    if (command.action === "product.cost")
+      authorize(command.action, undefined, actor);
     if (
       isRecordLifecycleAction(command.action) ||
       command.action === "order.deleteCascade"
@@ -1215,6 +1225,7 @@ export function applyCommand(
       apply: applyCommand,
       error: (code, message) => new OperationsError(code, message),
       authorizeMachines: () => authorize("machine.save", undefined, actor),
+      sourceAccess: { productionAllowed: permissionsFor(actor).includes("production"), canSee: record => canSee(record, actor) },
     });
   const state = clone(input),
     at = now.toISOString(),
@@ -1247,6 +1258,7 @@ export function applyCommand(
     check(
       [
         "product.save",
+        "product.cost",
         "product.delete",
         "order.save",
         "order.submit",
@@ -1274,7 +1286,7 @@ export function applyCommand(
       "CONFLICT",
     );
   if (record?.kind === "batch" && command.action.startsWith("batch.")) {
-    for (const field of ["plannedPairs", "productionAllocationVersion"])
+    for (const field of ["plannedPairs", "productionAllocationVersion", ...PRODUCTION_SOURCE_FIELDS, "orderId", "planId"])
       check(
         d[field] === undefined || d[field] === record.data[field],
         "حصة الماكينة المعتمدة ثابتة ولا تتغير بعد بدء الإنتاج",
@@ -1764,7 +1776,7 @@ export function applyCommand(
       type,
       actorId: actor.id,
       ...(batchId
-        ? (productionOrderIdentity(state.records, get(batchId, "batch")) ?? {})
+        ? { ...(productionOrderIdentity(state.records, get(batchId, "batch")) ?? {}), ...fields(get(batchId, "batch").data, PRODUCTION_SOURCE_FIELDS) }
         : {}),
       ...fields(data, [
         "colorNumber",
@@ -1839,6 +1851,7 @@ export function applyCommand(
               : batch,
           ),
         ),
+        ...fields(batch.data, PRODUCTION_SOURCE_FIELDS),
         planId: batch.data.planId,
         firstPairs: first,
         secondPairs: second,
@@ -2237,6 +2250,39 @@ export function applyCommand(
         "CONFLICT",
       );
     record = saveProductBasics(basics, selected);
+  } else if (a === "product.cost") {
+    signed();
+    const allowedFields = command.id
+      ? ["components", "manufacturingCostPerPair", "signature"]
+      : ["components", "manufacturingCostPerPair", "signature", "productId", "productVersion"];
+    check(Object.keys(d).every(key => allowedFields.includes(key)),
+      "التكلفة تقبل المكونات وأسعارها وتكلفة التصنيع والتوقيع فقط؛ الهوية والإجماليات خادمية");
+    check(command.id ? /^op-\d+-\d+$/.test(command.id)
+      : /^legacy-product-\d+$/.test(d.productId) && command.version === undefined,
+      "اختر معرّف المنتج الحقيقي وإصداره أو مرجع المنتج القديم وإصداره داخل البيانات فقط");
+    check(d.manufacturingCostPerPair === null || typeof d.manufacturingCostPerPair === "number",
+      "تكلفة التصنيع يجب أن تكون رقمًا أو null عند غيابها");
+    check(Array.isArray(d.components) && d.components.every((row: unknown) => row && typeof row === "object" && !Array.isArray(row) &&
+      Object.keys(row).every(key => ["name", "grams", "unitPricePerKg"].includes(key)) &&
+      ((row as OpData).unitPricePerKg === null || typeof (row as OpData).unitPricePerKg === "number")),
+      "مكونات التكلفة تقبل الاسم والجرامات والسعر الصريح أو null فقط");
+    const selected = record ?? selectedProduct(d.productId, d.productVersion);
+    status(selected, ["active"]);
+    requireOperational(selected);
+    let profile: ReturnType<typeof normalizeTechnicalProfile>;
+    try {
+      profile = normalizeProductCostProfile(selected.data, d.components, d.manufacturingCostPerPair);
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : "بيانات تكلفة المنتج غير صالحة");
+    }
+    const data = { ...selected.data, technicalProfile: clone(profile),
+      costUpdatedAt: at, costUpdatedBy: actor.id, costUpdatedByName: actor.name, costSignature: d.signature };
+    if (/^legacy-product-\d+$/.test(selected.id)) record = create("product", data, "active");
+    else {
+      record = get(selected.id, "product");
+      touch(record);
+      record.data = clone(data);
+    }
   } else if (a === "product.delete") {
     fail(
       "حذف المنتج انتقل إلى الإدارة الموحدة للأدمن: اختر الحذف لغير المنفذ أو التعطيل مع حفظ الآثار",
@@ -3090,22 +3136,17 @@ export function applyCommand(
     record.status = "active";
   } else if (a === "batch.start") {
     check(!record, "لا يمكن إعادة بدء الدفعة", "CONFLICT");
-    const order = get(d.orderId, "production_order");
-    status(order, ["sent"]);
-    check(
-      !orderNeedsResolution(order),
-      "يجب معالجة الأمر المعاد وإعادة إرساله قبل بدء الدفعة",
-      "CONFLICT",
-    );
-    check(
-      orderReceiptIsCurrent(order),
-      "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة",
-      "CONFLICT",
-    );
+    let source: ReturnType<typeof resolveProductionSource>;
+    try {
+      source = resolveProductionSource(state.records, d, actor, {
+        productionAllowed: permissionsFor(actor).includes("production"), canSee: row => canSee(row, actor),
+      });
+    } catch (error) { fail(error instanceof Error ? error.message : "مصدر الإنتاج غير صالح"); }
+    const order = source.record;
+    const isPlan = source.input.sourceKind === "plan";
     const machine = get(d.machineId, "machine");
     status(machine, ["active"]);
-    get(d.shiftId, "shift");
-    check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
+    status(get(d.shiftId, "shift"), ["active"]);
     for (const field of [...PRODUCT_IDENTITY_FIELDS, "productId"])
       if (d[field] !== undefined)
         check(
@@ -3122,7 +3163,7 @@ export function applyCommand(
         currentProduct.data.yarnComposition,
         order.data.yarnComposition,
       );
-    const productSnapshot = compatible
+    const productSnapshot = !isPlan && compatible
       ? snapshotProduct(currentProduct!)
       : clone(order.data.productSnapshot);
     const technicalProfile = productSnapshot
@@ -3155,7 +3196,7 @@ export function applyCommand(
       "الحد خمسة منتجات مختلفة للماكينة والوردية في اليوم التشغيلي بتوقيت الرياض",
       "CONFLICT",
     );
-    const remaining = productionOrderUnallocatedPairs(state.records, order);
+    const remaining = productionSourceUnallocatedPairs(state.records, order);
     check(
       remaining !== null,
       "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي",
@@ -3177,6 +3218,7 @@ export function applyCommand(
       "إصدار حصص الإنتاج غير صالح",
     );
     if (d.yarnRequestId) {
+      check(!isPlan, "عهدة مواد أمر الإنتاج لا تستخدم كمصدر لخطة مستقلة");
       const yarn = get(d.yarnRequestId, "yarn_request");
       check(
         (yarn.data.materialsWorkflowVersion === 2
@@ -3203,11 +3245,12 @@ export function applyCommand(
         ...(d.productionEntryVersion === 3
           ? { productionEntryVersion: 3 }
           : {}),
-        ...productionOrderIdentity(state.records, order),
-        orderKind: order.data.orderKind ?? "product",
+        ...productionSourceIdentity(order),
+        ...(!isPlan ? productionOrderIdentity(state.records, order) : {}),
+        ...(!isPlan ? { orderKind: order.data.orderKind ?? "product" } : {}),
         instructions: order.data.instructions ?? "",
         shiftId: d.shiftId,
-        orderId: order.id,
+        ...(!isPlan ? { orderId: order.id } : {}),
         productId: order.data.productId,
         productVersion: productSnapshot?.version ?? order.data.productVersion,
         productSnapshot,
@@ -3221,18 +3264,14 @@ export function applyCommand(
           "salesLineIndex",
           "targetIdentity",
         ]),
-        planId: d.planId,
+        planId: isPlan ? order.id : order.data.planId,
         yarnRequestId: d.yarnRequestId,
         name: order.data.name,
         size: order.data.size,
         color: order.data.color,
         type: order.data.type,
         image: d.image,
-        orderMediaSnapshot: clone(
-          Object.hasOwn(order.data, "orderMediaSnapshot")
-            ? order.data.orderMediaSnapshot
-            : orderSnapshot(order),
-        ),
+        ...(isPlan ? { sourceMediaSnapshot: clone({ version: 1, sourceKind: "plan", sourceId: order.id, reference: order.reference, sourceVersion: order.version, productSnapshot: order.data.productSnapshot, image: order.data.productSnapshot?.image ?? null, attachments: order.data.productSnapshot?.attachments ?? [] }) } : { orderMediaSnapshot: clone(Object.hasOwn(order.data, "orderMediaSnapshot") ? order.data.orderMediaSnapshot : orderSnapshot(order)) }),
         signature: d.signature,
         attachments: d.attachments,
         startedAt: at,
@@ -3332,8 +3371,10 @@ export function applyCommand(
         actor,
       );
     }
-    const order = get(record!.data.orderId, "production_order");
+    const planSource = record!.data.sourceKind === "plan";
+    const order = get(planSource ? record!.data.planId : record!.data.orderId, planSource ? "goal" : "production_order");
     if (linkedCustody) {
+      check(!planSource, "عهدة مواد الأمر لا تستخدم لخطة مستقلة");
       const request = get(record!.data.yarnRequestId, "yarn_request");
       check(
         !request.data.productionOrderId ||
@@ -3387,13 +3428,13 @@ export function applyCommand(
         (x) =>
           x.kind === "batch" &&
           x.id !== record!.id &&
-          x.data.orderId === order.id &&
+          batchUsesProductionSource(x, order) &&
           x.status !== "running",
       )
       .reduce((sum, x) => sum + x.data.firstPairs + x.data.secondPairs, 0);
     check(
-      completed + d.firstPairs + d.secondPairs <= order.data.pairs,
-      "الإنتاج يتجاوز أمر الإنتاج",
+      completed + d.firstPairs + d.secondPairs <= (planSource ? order.data.target : order.data.pairs),
+      "الإنتاج يتجاوز كمية مصدر الإنتاج",
     );
     check(
       d.barcode === undefined || d.barcode === record!.data.barcode,
@@ -3678,6 +3719,7 @@ export function applyCommand(
         {
           stageId: record!.id,
           ...productionOrderIdentity(state.records, record!),
+          ...fields(record!.data, PRODUCTION_SOURCE_FIELDS),
           batchId: record!.data.batchId,
           barcode: record!.data.barcode,
           name: record!.data.name,
@@ -3793,6 +3835,7 @@ export function applyCommand(
         ? "partial"
         : "stored";
     const batch = get(record!.data.batchId, "batch");
+    if (batch.data.sourceKind !== "plan") {
     const order = get(batch.data.orderId, "production_order");
     const storedPairs = storedProductionOrderPairs(state, order.id);
     check(
@@ -3808,6 +3851,7 @@ export function applyCommand(
       order.data.completionBasis = "storage_finished";
       order.data.completedAt = at;
       order.data.completedBy = actor.id;
+    }
     }
   } else if (a === "sales.save") {
     if (record) {
@@ -4117,6 +4161,7 @@ export function applyCommand(
       "name",
       "size",
       "color",
+      "colorNumber",
       "barcode",
       "grade",
       "pairs",
@@ -4125,6 +4170,10 @@ export function applyCommand(
       "signature",
       "attachments",
     ]);
+    if (data.colorNumber !== undefined) {
+      check(typeof data.colorNumber === "string" && data.colorNumber.length <= 100, "رقم اللون يجب أن يكون نصًا لا يتجاوز 100 حرف");
+      data.colorNumber = data.colorNumber.trim();
+    }
     product(data, false);
     customer(data);
     text(data.barcode, "الباركود", 100);
@@ -4550,6 +4599,8 @@ export function applyCommand(
     record = correction;
   } else if (a === "goal.signManager") {
     signed();
+    check(record!.status === "active", "الهدف غير نشط");
+    check(!productionPlanHasEffects(state, record!), "لا يعاد توقيع خطة لها دفعات أو آثار إنتاج", "CONFLICT");
     check(
       actor.id !== record!.data.signatureActorId &&
         actor.id !== record!.ownerId,
@@ -4577,6 +4628,7 @@ export function applyCommand(
     });
   } else if (a === "goal.save") {
     signed();
+    if (record) check(!productionPlanHasEffects(state, record), "لا يمكن تعديل خطة لها دفعات أو آثار إنتاج", "CONFLICT");
     if (d.managerSignature !== undefined)
       validateOperationsSignature(d.managerSignature);
     const data = fields({ ...(record?.data ?? {}), ...d }, [
@@ -4597,6 +4649,17 @@ export function applyCommand(
       ["production", "sales", "collection", "custom"].includes(data.goalType),
       "نوع الهدف غير صالح",
     );
+    if (data.goalType === "production") {
+      const productId = d.productId ?? record?.data.productId;
+      if (productId) {
+        try { Object.assign(data, productionPlanProductBinding({ ...d, productId }, productCatalog())); }
+        catch (error) { fail(error instanceof Error ? error.message : "منتج الخطة غير صالح"); }
+        if (options.staff) {
+          const target = options.staff.find(person => person.id === data.assigneeId && person.isActive !== 0);
+          check(target && (admin(target) || operationDepartment(target) === "production") && permissionsFor(target).includes("production"), "اختر مسؤول إنتاج مفعّلًا ومخوّلًا أو أدمن لخطة الإنتاج");
+        }
+      }
+    }
     product(data, false);
     number(
       data.target,

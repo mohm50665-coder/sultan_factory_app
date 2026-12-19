@@ -1,7 +1,17 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import type { OpRecord } from "@/shared/operations-model";
+import type {
+  OpCommand,
+  OpData,
+  OpRecord,
+  OpSnapshot,
+} from "@/shared/operations-model";
 import { pairsText } from "@/shared/operations-model";
+import { operationsSignatureError } from "@/shared/operations-order-approval";
+import {
+  buildCommercialReports,
+  commercialBusinessDate,
+} from "@/shared/operations-commercial-reports";
 import {
   Card,
   Field,
@@ -12,13 +22,16 @@ import {
   Notice,
   Empty,
   Row,
+  printRecords,
 } from "../operations-ui";
 import {
+  CommandConfirmation,
   CustomerFields,
-  ModulePrint,
   RecordMeta,
   SendRecord,
+  dateTime,
   editable,
+  gradeName,
   money,
   number,
   positivePairs,
@@ -28,16 +41,397 @@ import {
   styles,
   useCommands,
   useCommercialActor,
+  useCommercialSession,
   validDate,
   variantKey,
   type PanelProps,
 } from "./common";
+
+type ReturnsPanelProps = PanelProps & { warehouseOnly?: boolean };
+const receivedStatuses = ["received", "accepted", "completed", "finalized"];
+const stable = (value: any): string => {
+  if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .filter((key) => value[key] !== undefined)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stable(value[key])}`)
+      .join(",")}}`;
+  return JSON.stringify(value);
+};
+const timestamp = (value: unknown) =>
+  typeof value === "string" &&
+  /^\d{4}-\d{2}-\d{2}T/.test(value) &&
+  Number.isFinite(Date.parse(value));
+const productFields = [
+  "name",
+  "size",
+  "color",
+  "colorNumber",
+  "barcode",
+  "grade",
+  "pairs",
+];
+const returnProduct = (data: OpData) =>
+  `${productText(data)}${data.colorNumber != null && String(data.colorNumber).trim() ? ` • رقم اللون: ${data.colorNumber}` : ""}`;
+
+/** Only evidence returned by the existing command can confirm a receipt. This never writes a movement. */
+function confirmReturnResponse(
+  result: any,
+  command: OpCommand,
+  before: OpSnapshot,
+  actorId?: number,
+) {
+  const fail = (): never => {
+    throw new Error(
+      "تعذر تأكيد إجراء المرتجع من الخادم؛ احتُفظ بالحقول والتوقيع. حدّث السجل وراجعه قبل إعادة المحاولة.",
+    );
+  };
+  const saved = result?.record as OpRecord | undefined;
+  const base = before.records.find((record) => record.id === command.id);
+  if (
+    !saved ||
+    saved.kind !== "return" ||
+    !saved.id ||
+    !saved.reference ||
+    !saved.data ||
+    !Number.isSafeInteger(saved.version) ||
+    saved.version < 1 ||
+    !timestamp(saved.updatedAt) ||
+    typeof result.idempotent !== "boolean" ||
+    (command.id &&
+      (saved.id !== command.id || saved.version <= (command.version ?? 0)))
+  )
+    return fail();
+  const state = result.state;
+  const snapshot = result.snapshot;
+  if (
+    !state ||
+    !snapshot ||
+    !Number.isSafeInteger(state.revision) ||
+    state.revision !== snapshot.revision ||
+    state.revision < before.revision ||
+    (!result.idempotent && state.revision <= before.revision) ||
+    !timestamp(snapshot.serverTime) ||
+    !Array.isArray(snapshot.permissions) ||
+    !Array.isArray(snapshot.staff)
+  )
+    return fail();
+  for (const ledger of [state, snapshot]) {
+    if (
+      !Array.isArray(ledger.records) ||
+      !Array.isArray(ledger.events) ||
+      !Array.isArray(ledger.movements)
+    )
+      return fail();
+    const copies = ledger.records.filter(
+      (record: OpRecord) => record.id === saved.id,
+    );
+    const events = ledger.events.filter(
+      (event: any) => event.key === command.key,
+    );
+    if (
+      copies.length !== 1 ||
+      stable(copies[0]) !== stable(saved) ||
+      events.length !== 1
+    )
+      return fail();
+    const event = events[0];
+    if (
+      event.action !== command.action ||
+      event.recordId !== saved.id ||
+      event.recordKind !== "return" ||
+      event.actorId !== actorId ||
+      event.signature !== command.data.signature ||
+      !timestamp(event.at) ||
+      !Number.isSafeInteger(event.version) ||
+      event.version > saved.version ||
+      stable(event.snapshot?._command) !== stable(command)
+    )
+      return fail();
+    if (command.action === "return.receive") {
+      const movements = ledger.movements.filter(
+        (movement: any) =>
+          movement.type === "return" && movement.recordId === saved.id,
+      );
+      if (movements.length !== 1 || !base) return fail();
+      const movement = movements[0];
+      if (
+        movement.actorId !== actorId ||
+        movement.key?.split("#movement-")[0] !== command.key ||
+        movement.at !== event.at ||
+        productFields.some(
+          (field) => stable(movement[field]) !== stable(base.data[field]),
+        ) ||
+        !positivePairs(movement.pairs)
+      )
+        return fail();
+    } else {
+      // Saving, sending and rejecting are never inventory receipts.
+      if (stable(ledger.movements) !== stable(before.movements)) return fail();
+    }
+  }
+  if (
+    base &&
+    command.action !== "return.save" &&
+    productFields.some(
+      (field) => stable(saved.data[field]) !== stable(base.data[field]),
+    )
+  )
+    return fail();
+  const data = command.data;
+  if (
+    command.action === "return.receive" &&
+    (saved.status !== "received" ||
+      saved.data.invoiceNumber !== data.invoiceNumber ||
+      saved.data.invoiceDate !== data.invoiceDate ||
+      saved.data.amount !== data.amount ||
+      saved.data.receiveSignature !== data.signature ||
+      !timestamp(saved.data.receivedAt))
+  )
+    return fail();
+  if (
+    command.action === "return.reject" &&
+    (saved.status !== "rejected" ||
+      saved.data.reason !== data.reason ||
+      saved.data.rejectionSignature !== data.signature)
+  )
+    return fail();
+  if (
+    command.action === "return.send" &&
+    (saved.status !== "sent" ||
+      saved.data.signature !== data.signature ||
+      !timestamp(saved.data.sentAt))
+  )
+    return fail();
+  if (
+    command.action === "return.save" &&
+    (saved.status !== "draft" ||
+      Object.keys(data).some(
+        (field) => stable(saved.data[field]) !== stable(data[field]),
+      ))
+  )
+    return fail();
+}
+
+function returnMovements(snapshot: OpSnapshot, ids: Set<string>) {
+  const incoming = snapshot.movements.filter(
+    (movement) => movement.type === "return" && ids.has(movement.recordId),
+  );
+  const originalIds = new Set(incoming.map((movement) => movement.id));
+  const corrections = new Set(
+    snapshot.records
+      .filter(
+        (record) =>
+          record.kind === "correction" &&
+          record.status === "applied" &&
+          ids.has(String(record.data.originalId ?? record.data.targetId)),
+      )
+      .map((record) => record.id),
+  );
+  return snapshot.movements.filter(
+    (movement) =>
+      incoming.includes(movement) ||
+      (["correction_in", "correction_out"].includes(movement.type) &&
+        (originalIds.has(movement.originalMovementId || "") ||
+          corrections.has(movement.recordId))),
+  );
+}
+
+function ReturnReports({
+  snapshot,
+  records,
+  busy,
+}: {
+  snapshot: OpSnapshot;
+  records: OpRecord[];
+  busy: boolean;
+}) {
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [error, setError] = useState("");
+  const [printing, setPrinting] = useState(false);
+  const through = commercialBusinessDate(snapshot.serverTime);
+  const valid =
+    !!through &&
+    (!from || validDate(from)) &&
+    (!to || validDate(to)) &&
+    (!from || !to || from <= to);
+  const print = async () => {
+    if (!valid || printing || busy || !through) return;
+    setPrinting(true);
+    setError("");
+    try {
+      const end = to || through;
+      const start = from || "1900-01-01";
+      const within = (value: unknown) => {
+        const date = commercialBusinessDate(value);
+        return !!date && date >= start && date <= end;
+      };
+      const ids = new Set(records.map((record) => record.id));
+      const rows: Record<string, any>[] = records
+        .filter((record) => within(record.data.invoiceDate || record.createdAt))
+        .map((record) => ({
+          النوع: "طلب / فاتورة مرتجع",
+          المرجع: record.reference,
+          الحالة:
+            record.status === "sent"
+              ? "بانتظار قرار المستودع"
+              : receivedStatuses.includes(record.status)
+                ? "تم الاستلام"
+                : record.status === "rejected"
+                  ? "مرفوض"
+                  : record.status,
+          التاريخ: record.data.invoiceDate || record.createdAt,
+          العميل: record.data.customer?.name || "غير مسجل",
+          المنتج: record.data.name,
+          المقاس: record.data.size,
+          اللون: record.data.color,
+          "رقم اللون": record.data.colorNumber || "غير مسجل",
+          الباركود: record.data.barcode,
+          النخب: gradeName(record.data.grade),
+          "المطلوب (زوج)": record.data.pairs,
+          الفاتورة: record.data.invoiceNumber || "لم تستلم",
+          "قيمة الأصل (ريال)": record.data.amount ?? "غير منفذ",
+          السبب: record.data.reason || "—",
+          الإصدار: record.version,
+        }));
+      for (const event of snapshot.events.filter(
+        (event) => ids.has(event.recordId) && within(event.at),
+      ))
+        rows.push({
+          النوع: "إجراء موثق",
+          المرجع:
+            records.find((record) => record.id === event.recordId)?.reference ||
+            event.recordId,
+          الإجراء:
+            (
+              {
+                "return.save": "حفظ طلب",
+                "return.send": "إرسال للمستودع",
+                "return.receive": "استلام فعلي",
+                "return.reject": "رفض",
+              } as Record<string, string>
+            )[event.action] || event.action,
+          الوقت: dateTime(event.at),
+          المسؤول: event.actorName,
+          الإصدار: event.version,
+          التوقيع: event.signature ? "موثق" : "غير مسجل",
+          المنتج: event.snapshot.name,
+          المقاس: event.snapshot.size,
+          اللون: event.snapshot.color,
+          "رقم اللون": event.snapshot.colorNumber || "غير مسجل",
+          "الكمية (زوج)": event.snapshot.pairs,
+          السبب: event.snapshot.reason || "—",
+        });
+      for (const movement of returnMovements(snapshot, ids).filter((movement) =>
+        within(movement.at),
+      ))
+        rows.push({
+          النوع:
+            movement.type === "return"
+              ? "حركة مرتجع فعلية"
+              : "حركة تصحيح فعلية",
+          الحركة: movement.id,
+          "حركة الأصل": movement.originalMovementId || "—",
+          المرجع: movement.recordId,
+          الوقت: dateTime(movement.at),
+          المسؤول:
+            snapshot.staff.find((person) => person.id === movement.actorId)
+              ?.name || `#${movement.actorId}`,
+          المنتج: movement.name,
+          المقاس: movement.size,
+          اللون: movement.color,
+          "رقم اللون": movement.colorNumber || "غير مسجل",
+          الباركود: movement.barcode,
+          النخب: gradeName(movement.grade),
+          "الأثر (زوج)":
+            movement.type === "correction_out"
+              ? -Math.abs(movement.pairs)
+              : movement.pairs,
+        });
+      const stock = stockVariants({
+        ...snapshot,
+        movements: snapshot.movements.filter((movement) => {
+          const date = commercialBusinessDate(movement.at);
+          return !!date && date <= end;
+        }),
+      });
+      for (const variant of stock.filter((variant) =>
+        records.some(
+          (record) => variantKey(variant) === variantKey(record.data as any),
+        ),
+      ))
+        rows.push({
+          النوع: "رصيد فعلي تراكمي حتى نهاية الفترة — لا يضاف للمجاميع الحركية",
+          التاريخ: end,
+          المنتج: variant.name,
+          المقاس: variant.size,
+          اللون: variant.color,
+          "رقم اللون": variant.colorNumber || "غير مسجل",
+          الباركود: variant.barcode,
+          النخب: gradeName(variant.grade),
+          "الرصيد (زوج)": variant.pairs,
+        });
+      if (
+        snapshot.permissions.some((permission) =>
+          ["sales", "reports", "kpis"].includes(permission),
+        )
+      ) {
+        const report = buildCommercialReports(snapshot, start, end);
+        for (const row of report.sections.find(
+          (section) => section.id === "commercialReturns",
+        )?.rows || [])
+          rows.push({ النوع: "حقيقة مالية / تصحيح موثق", ...row.values });
+        rows.push({
+          النوع: "مجاميع مالية مع التصحيحات — لا تجمع قيم الأصول أعلاه مجددًا",
+          "المفوتر (ريال)": report.totals.invoiceAmount,
+          "المرتجعات (ريال)": report.totals.returnAmount,
+          "صافي المبيعات (ريال)": report.totals.netSalesAmount,
+        });
+      }
+      await printRecords(
+        "مرتجعات المستودع — الطلبات والاستلام والحركات والأرصدة والتصحيحات",
+        rows,
+        from || undefined,
+        end,
+      );
+    } catch (cause) {
+      setError(
+        cause instanceof Error ? cause.message : "تعذرت طباعة تقرير المرتجعات.",
+      );
+    } finally {
+      setPrinting(false);
+    }
+  };
+  return (
+    <View style={styles.stack}>
+      <Row>
+        <Field
+          label="طباعة من (اختياري)"
+          value={from}
+          onChange={setFrom}
+          type="date"
+        />
+        <Field label="إلى (اختياري)" value={to} onChange={setTo} type="date" />
+        <Button
+          title="طباعة تقرير المرتجعات والحركات والأرصدة"
+          onPress={print}
+          secondary
+          disabled={busy || printing || !valid}
+        />
+      </Row>
+      {error ? <Notice text={error} tone="error" /> : null}
+    </View>
+  );
+}
 
 type ReturnFormData = {
   customer: { name: string; phone: string };
   name: string;
   size: string;
   color: string;
+  colorNumber: string;
   barcode: string;
   grade: string;
   pairs: number;
@@ -50,6 +444,7 @@ const fresh = (): ReturnFormData => ({
   name: "",
   size: "",
   color: "",
+  colorNumber: "",
   barcode: "",
   grade: "first",
   pairs: 0,
@@ -61,7 +456,6 @@ const grades = [
   { label: "نخب أول", value: "first" },
   { label: "نخب ثانٍ", value: "second" },
 ];
-
 function ReturnEditor({
   record,
   snapshot,
@@ -70,7 +464,7 @@ function ReturnEditor({
   canSave = true,
 }: {
   record?: OpRecord;
-  snapshot: PanelProps["snapshot"];
+  snapshot: OpSnapshot;
   commands: ReturnType<typeof useCommands>;
   onClose: () => void;
   canSave?: boolean;
@@ -78,7 +472,7 @@ function ReturnEditor({
   const [editBase] = useState(record);
   const [form, setForm] = useState<ReturnFormData>(() =>
     record
-      ? ({
+      ? {
           ...fresh(),
           ...record.data,
           customer: {
@@ -86,57 +480,73 @@ function ReturnEditor({
             phone: record.data.customer?.phone || "",
           },
           signature: "",
-        } as ReturnFormData)
+        }
       : fresh(),
   );
   const [error, setError] = useState("");
-  const commandError = commands.errorFor(["return.save"], editBase);
-  const update = (values: Partial<ReturnFormData>) =>
-    setForm((current) => ({ ...current, ...values }));
+  const stale =
+    !!editBase &&
+    (!record ||
+      editBase.id !== record.id ||
+      editBase.version !== record.version);
+  useEffect(() => {
+    setForm((current) => ({ ...current, signature: "" }));
+  }, [record?.id, record?.version]);
+  const update = (values: Partial<ReturnFormData>) => {
+    setError("");
+    setForm((current) => ({ ...current, signature: "", ...values }));
+  };
   const original = [
     ...new Map(
       snapshot.records
-        .filter((r) => r.kind === "invoice")
-        .map((r) => {
+        .filter((record) => record.kind === "invoice")
+        .map((invoice) => {
           const id = String(
-            r.data.saleId ?? r.data.salesOrderId ?? r.data.orderId ?? "",
+            invoice.data.saleId ??
+              invoice.data.salesOrderId ??
+              invoice.data.orderId ??
+              "",
           );
           return [
             id,
             {
               id,
-              label: `${r.data.invoiceNumber || r.reference} • ${r.data.customer?.name || "—"}`,
+              label: `${invoice.data.invoiceNumber || invoice.reference} • ${invoice.data.customer?.name || "—"}`,
             },
           ];
         }),
     ).values(),
   ].filter(
-    (r) =>
-      r.id &&
+    (row) =>
+      row.id &&
       snapshot.records.some(
-        (order) => order.id === r.id && order.kind === "sales_order",
+        (record) => record.kind === "sales_order" && record.id === row.id,
       ),
   );
   const save = async () => {
-    if (!canSave) {
+    if (!canSave || stale) {
       setError(
-        "تغيرت حالة المرتجع أو ظهرت آثار استلام؛ لا يمكن حفظ تعديل مباشر. بقي النموذج والتوقيع للمراجعة.",
+        "تغيرت نسخة المرتجع أو حالته؛ أغلق النموذج وراجع السجل قبل تعديل النسخة الحالية.",
       );
       return;
     }
+    const signatureError = operationsSignatureError(form.signature);
     if (
-      !required(form.customer.name) ||
-      !required(form.customer.phone) ||
-      !required(form.name) ||
-      !required(form.size) ||
-      !required(form.color) ||
-      !required(form.barcode) ||
+      ![
+        form.customer.name,
+        form.customer.phone,
+        form.name,
+        form.size,
+        form.color,
+        form.barcode,
+        form.reason,
+      ].every(required) ||
       !positivePairs(form.pairs) ||
-      !required(form.reason) ||
-      !form.signature
+      signatureError
     ) {
       setError(
-        "اسم العميل وهاتفه والمنتج والمقاس واللون والباركود وكمية الأزواج وسبب المرتجع والتوقيع مطلوبة.",
+        signatureError ||
+          "اسم العميل وهاتفه والمنتج والمقاس واللون والباركود وكمية الأزواج وسبب المرتجع مطلوبة، ثم التوقيع أخيرًا.",
       );
       return;
     }
@@ -151,12 +561,13 @@ function ReturnEditor({
         name: form.name.trim(),
         size: form.size.trim(),
         color: form.color.trim(),
+        colorNumber: String(form.colorNumber ?? "").trim(),
         barcode: form.barcode.trim(),
         grade: form.grade,
         pairs: form.pairs,
         reason: form.reason.trim(),
         ...(form.saleId ? { saleId: form.saleId } : {}),
-        signature: form.signature,
+        signature: form.signature.trim(),
       },
       editBase,
       onClose,
@@ -185,6 +596,7 @@ function ReturnEditor({
           onChange={(color) => update({ color })}
         />
       </Row>
+      <Field label="رقم اللون (اختياري)" value={form.colorNumber ?? ""} onChange={(colorNumber) => update({ colorNumber })} />
       <Row>
         <Field
           label="الباركود"
@@ -215,29 +627,31 @@ function ReturnEditor({
         onChange={(saleId) => update({ saleId })}
         options={[
           { label: "لا يوجد أصل متاح", value: "" },
-          ...original.map((r) => ({ label: r.label, value: r.id })),
+          ...original.map((row) => ({ label: row.label, value: row.id })),
         ]}
-      />
-      <Text style={styles.meta}>توقيع مقدم المرتجع</Text>
-      <Signature
-        value={form.signature}
-        onChange={(signature) => update({ signature })}
       />
       <Notice text="هذا طلب مرتجع فقط؛ لا زيادة مخزون ولا خصم من صافي المبيعات حتى الاستلام الفعلي بالمستودع وفاتورة المرتجع." />
       {record?.status === "sent" ? (
-        <Notice text="حفظ تعديل المرتجع المرسل يعيده إلى المسودة ولا يعيد إشعار المستودع تلقائيًا. أعد الإرسال صراحةً من بطاقة السجل المحدث بتوقيع إرسال جديد؛ لا تعديل بعد الاستلام أو إصدار فاتورة المرتجع." />
+        <Notice text="حفظ تعديل المرسل يعيده لمسودة؛ أعد الإرسال صراحةً بتوقيع جديد. لا تعديل بعد الاستلام أو إصدار فاتورة المرتجع." />
       ) : null}
-      {!canSave ? (
+      {!canSave || stale ? (
         <Notice
-          text="تغيرت الحالة أو ظهرت آثار استلام فعلية؛ احتُفظ بمدخلاتك وتوقيعك للمراجعة، وحفظ التعديل معطل."
+          text="تغيرت نسخة المرتجع أو حالته؛ حفظ التعديل معطل حتى إغلاق النموذج ومراجعة النسخة الحالية."
           tone="warning"
         />
       ) : null}
+      <Text style={styles.meta}>الخطوة الأخيرة — توقيع مقدم المرتجع</Text>
+      <Signature
+        value={stale ? "" : form.signature}
+        onChange={(signature) =>
+          setForm((current) => ({ ...current, signature }))
+        }
+      />
       <Row>
         <Button
           title="حفظ طلب المرتجع"
           onPress={save}
-          disabled={commands.disabled || !canSave}
+          disabled={commands.disabled || !canSave || stale}
         />
         <Button
           title="إغلاق"
@@ -246,8 +660,11 @@ function ReturnEditor({
           disabled={commands.disabled}
         />
       </Row>
-      {error || commandError ? (
-        <Notice text={error || commandError} tone="error" />
+      {error || commands.errorFor(["return.save"], editBase) ? (
+        <Notice
+          text={error || commands.errorFor(["return.save"], editBase)}
+          tone="error"
+        />
       ) : null}
     </Card>
   );
@@ -260,23 +677,40 @@ function ReturnDecision({
   record: OpRecord;
   commands: ReturnType<typeof useCommands>;
 }) {
+  const [base, setBase] = useState(record);
   const [invoiceNumber, setInvoiceNumber] = useState("");
   const [invoiceDate, setInvoiceDate] = useState("");
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("");
   const [signature, setSignature] = useState("");
+  const [decision, setDecision] = useState<"receive" | "reject" | null>(null);
   const [error, setError] = useState("");
-  const commandError = commands.errorFor(
-    ["return.receive", "return.reject"],
-    record,
-  );
-  const decide = async (receive: boolean) => {
-    if (!signature) {
-      setError("توقيع قرار المستودع إلزامي.");
+  const stale = base.id !== record.id || base.version !== record.version;
+  useEffect(() => {
+    setSignature("");
+  }, [record.id, record.version]);
+  const mutate = (work: () => void) => {
+    setSignature("");
+    setError("");
+    work();
+  };
+  const choose = (value: "receive" | "reject") =>
+    mutate(() => {
+      setBase(record);
+      setDecision(value);
+    });
+  const decide = async () => {
+    const signatureError = operationsSignatureError(signature);
+    if (!decision || stale || signatureError) {
+      setError(
+        stale
+          ? "تغيرت نسخة المرتجع؛ راجع القرار ووقّع النسخة الحالية."
+          : signatureError || "اختر القرار أولًا ثم وقّع.",
+      );
       return;
     }
     if (
-      receive &&
+      decision === "receive" &&
       (!required(invoiceNumber) ||
         !validDate(invoiceDate) ||
         !amount.trim() ||
@@ -288,25 +722,26 @@ function ReturnDecision({
       );
       return;
     }
-    if (!receive && !required(reason)) {
+    if (decision === "reject" && !required(reason)) {
       setError("أدخل سبب رفض المرتجع.");
       return;
     }
     setError("");
     await commands.execute(
-      receive ? "return.receive" : "return.reject",
-      receive
+      decision === "receive" ? "return.receive" : "return.reject",
+      decision === "receive"
         ? {
             invoiceNumber: invoiceNumber.trim(),
             invoiceDate,
             amount: Number(amount),
-            signature,
+            signature: signature.trim(),
           }
-        : { reason: reason.trim(), signature },
-      record,
+        : { reason: reason.trim(), signature: signature.trim() },
+      base,
       () => {
         setSignature("");
         setReason("");
+        setDecision(null);
       },
     );
   };
@@ -314,100 +749,248 @@ function ReturnDecision({
     <View style={styles.stack}>
       <Text style={styles.title}>قرار المستودع</Text>
       <Row>
-        <Field
-          label="رقم فاتورة المرتجع"
-          value={invoiceNumber}
-          onChange={setInvoiceNumber}
-        />
-        <Field
-          label="تاريخ فاتورة المرتجع"
-          value={invoiceDate}
-          onChange={setInvoiceDate}
-          type="date"
-          placeholder="YYYY-MM-DD"
-        />
-        <Field
-          label="قيمة المرتجع الفعلية (ريال)"
-          value={amount}
-          onChange={setAmount}
-          keyboardType="decimal-pad"
-        />
-      </Row>
-      <Field
-        label="سبب الرفض (للرفض فقط)"
-        value={reason}
-        onChange={setReason}
-        multiline
-      />
-      <Signature value={signature} onChange={setSignature} />
-      <Notice text="الاستلام يؤكد الكمية المسجلة كاملة ويضيفها إلى المخزون مرة واحدة ويخفض صافي المبيعات مرة واحدة. لا تعديل مباشر لفاتورة منفذة." />
-      <Row>
         <Button
           title="استلام فعلي وإصدار فاتورة المرتجع"
-          onPress={() => decide(true)}
-          disabled={commands.disabled || !signature}
+          onPress={() => choose("receive")}
+          secondary
+          disabled={commands.disabled}
         />
         <Button
           title="رفض مسبب"
-          onPress={() => decide(false)}
-          danger
-          disabled={commands.disabled || !signature || !reason.trim()}
+          onPress={() => choose("reject")}
+          secondary
+          disabled={commands.disabled}
         />
       </Row>
-      {error || commandError ? (
-        <Notice text={error || commandError} tone="error" />
+      {decision ? (
+        <>
+          {decision === "receive" ? (
+            <Row>
+              <Field
+                label="رقم فاتورة المرتجع"
+                value={invoiceNumber}
+                onChange={(value) => mutate(() => setInvoiceNumber(value))}
+              />
+              <Field
+                label="تاريخ فاتورة المرتجع"
+                value={invoiceDate}
+                onChange={(value) => mutate(() => setInvoiceDate(value))}
+                type="date"
+                placeholder="YYYY-MM-DD"
+              />
+              <Field
+                label="قيمة المرتجع الفعلية (ريال)"
+                value={amount}
+                onChange={(value) => mutate(() => setAmount(value))}
+                keyboardType="decimal-pad"
+              />
+            </Row>
+          ) : (
+            <Field
+              label="سبب الرفض (للرفض فقط)"
+              value={reason}
+              onChange={(value) => mutate(() => setReason(value))}
+              multiline
+            />
+          )}
+          <Notice
+            text={
+              decision === "receive"
+                ? `راجع الكمية المسجلة: ${pairsText(number(record.data.pairs))}. الاستلام الكامل وحده يضيف حركة مخزون واحدة وفاتورة مرتجع واحدة؛ لا ينشئ فتح النموذج أو التوقيع حركة.`
+                : "الرفض المسبب يحفظ القرار فقط، بلا زيادة مخزون أو فاتورة مرتجع."
+            }
+          />
+          {stale ? (
+            <Notice
+              text="تغيرت نسخة المرتجع؛ اختر القرار مجددًا لمراجعة النسخة الحالية والتوقيع من جديد."
+              tone="error"
+            />
+          ) : null}
+          <Text style={styles.meta}>الخطوة الأخيرة — توقيع قرار المستودع</Text>
+          <Signature value={stale ? "" : signature} onChange={setSignature} />
+          <Row>
+            <Button
+              title={
+                decision === "receive"
+                  ? "تأكيد استلام المرتجع"
+                  : "تأكيد رفض المرتجع"
+              }
+              onPress={decide}
+              danger={decision === "reject"}
+              disabled={
+                commands.disabled ||
+                stale ||
+                operationsSignatureError(signature) !== null
+              }
+            />
+            <Button
+              title="إلغاء قرار المرتجع"
+              onPress={() => {
+                setDecision(null);
+                setSignature("");
+              }}
+              secondary
+              disabled={commands.disabled}
+            />
+          </Row>
+          {error ||
+          commands.errorFor(["return.receive", "return.reject"], base) ? (
+            <Notice
+              text={
+                error ||
+                commands.errorFor(["return.receive", "return.reject"], base)
+              }
+              tone="error"
+            />
+          ) : null}
+        </>
       ) : null}
     </View>
   );
 }
 
-export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
+/** Both entrances share the same authorized ledger. A session transition remounts all signed UI. */
+export function ReturnsPanel(props: ReturnsPanelProps) {
+  const session = useCommercialSession();
+  return (
+    <ReturnsWorkspace
+      key={`${props.warehouseOnly ? "warehouse" : "returns"}:${session}`}
+      {...props}
+      session={session}
+    />
+  );
+}
+function ReturnsWorkspace({
+  snapshot,
+  accountingSnapshot,
+  run,
+  busy,
+  session,
+  warehouseOnly = false,
+}: ReturnsPanelProps & { session: string }) {
   const actor = useCommercialActor(snapshot);
-  const commands = useCommands(run, busy);
-  const returns = snapshot.records.filter((r) => r.kind === "return");
-  const variants = useMemo(() => stockVariants(snapshot), [snapshot]);
+  const financial = accountingSnapshot ?? snapshot;
+  const current = useRef({ snapshot, session, actorId: actor.user?.id });
+  current.current = { snapshot, session, actorId: actor.user?.id };
+  const retryKeys = useRef(new Map<string, string>());
+  const checkedRun = async (command: OpCommand) => {
+    if (current.current.session !== session)
+      throw new Error("تغيرت الجلسة؛ راجع المرتجع ووقّع من الحساب الحالي.");
+    const before = current.current.snapshot;
+    const record = command.id
+      ? before.records.find((record) => record.id === command.id)
+      : undefined;
+    if (command.id && (!record || record.version !== command.version))
+      throw new Error("تغيرت نسخة المرتجع؛ راجع السجل ووقّع من جديد.");
+    const signatureError = operationsSignatureError(command.data.signature);
+    if (signatureError) throw new Error(signatureError);
+    const fingerprint = stable({
+      action: command.action,
+      id: command.id,
+      version: command.version,
+      data: command.data,
+    });
+    const effective = {
+      ...command,
+      key: retryKeys.current.get(fingerprint) || command.key,
+    };
+    retryKeys.current.set(fingerprint, effective.key);
+    const result = await run(effective);
+    if (current.current.session !== session)
+      throw new Error(
+        "تغيرت الجلسة أثناء الإجراء؛ لا يعرض تأكيد الحساب السابق.",
+      );
+    confirmReturnResponse(result, effective, before, current.current.actorId);
+    const latest = command.id
+      ? current.current.snapshot.records.find((row) => row.id === command.id)
+      : undefined;
+    if (
+      record &&
+      (!latest ||
+        (latest.version !== record.version &&
+          stable(latest) !== stable(result.record)))
+    )
+      throw new Error(
+        "تغيرت نسخة المرتجع أثناء الإجراء؛ لم يعرض تأكيد قديم. احتُفظ بالحقول للمراجعة.",
+      );
+    retryKeys.current.delete(fingerprint);
+    return result;
+  };
+  const commands = useCommands(checkedRun, busy, session);
   const [formId, setFormId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
-  const editing = returns.find((r) => r.id === formId);
+  const returns = [
+    ...new Map(
+      [...financial.records, ...snapshot.records]
+        .filter((record) => record.kind === "return")
+        .map((record) => [record.id, record]),
+    ).values(),
+  ].filter((record) => !warehouseOnly || record.status !== "draft");
+  const variants = useMemo(() => stockVariants(financial), [financial]);
+  const through = commercialBusinessDate(financial.serverTime);
+  const summary = useMemo(
+    () =>
+      through &&
+      financial.permissions.some((permission) =>
+        ["sales", "reports", "kpis"].includes(permission),
+      )
+        ? buildCommercialReports(financial, "1900-01-01", through).totals
+        : null,
+    [financial, through],
+  );
+  const editing = snapshot.records.find(
+    (record) => record.kind === "return" && record.id === formId,
+  );
   const query = search.trim().toLocaleLowerCase("ar");
   const filtered = returns.filter(
-    (r) =>
-      (filter === "all" || r.status === filter) &&
+    (record) =>
+      (filter === "all" || record.status === filter) &&
       (!query ||
-        `${r.reference} ${r.data.customer?.name || ""} ${productText(r.data)} ${r.data.invoiceNumber || ""}`
+        `${record.reference} ${record.data.customer?.name || ""} ${returnProduct(record.data)} ${record.data.invoiceNumber || ""}`
           .toLocaleLowerCase("ar")
           .includes(query)),
   );
-  const received = returns.filter((r) =>
-    ["received", "accepted", "completed", "finalized"].includes(r.status),
+  const relatedMovements = returnMovements(
+    financial,
+    new Set(returns.map((record) => record.id)),
   );
-  const invoices = snapshot.records.filter(
-    (r) =>
-      r.kind === "invoice" &&
-      !["draft", "pending", "rejected", "cancelled", "void"].includes(r.status),
-  );
-  const returnedAmount = received.reduce(
-    (sum, r) => sum + number(r.data.amount),
-    0,
-  );
-  const invoiceAmount = invoices.reduce(
-    (sum, r) => sum + number(r.data.amount),
-    0,
-  );
-  const returnedPairs = snapshot.movements
-    .filter((m) => m.type === "return")
-    .reduce((sum, m) => sum + number(m.pairs), 0);
-  if (!actor.allowed("returns"))
+  const incoming = relatedMovements
+    .filter((movement) => movement.type === "return")
+    .reduce((sum, movement) => sum + number(movement.pairs), 0);
+  const correction = relatedMovements
+    .filter((movement) => movement.type !== "return")
+    .reduce(
+      (sum, movement) =>
+        sum +
+        (movement.type === "correction_out"
+          ? -Math.abs(number(movement.pairs))
+          : number(movement.pairs)),
+      0,
+    );
+  if (!actor.allowed("returns") || (warehouseOnly && !actor.warehouse))
     return <Notice text="لا تملك صلاحية الوصول إلى المرتجعات." tone="error" />;
   return (
-    <View style={styles.stack}>
-      <Card title="المرتجعات وأثرها الفعلي">
+    <View style={[styles.stack, { direction: "rtl" }]}>
+      <Card
+        title={
+          warehouseOnly
+            ? "مرتجعات المستودع والمخزون الفعلي"
+            : "المرتجعات وأثرها الفعلي"
+        }
+      >
         <Notice
-          text={`المفوتر: ${money(invoiceAmount)} ريال • المرتجع المستلم: ${money(returnedAmount)} ريال • صافي المبيعات: ${money(invoiceAmount - returnedAmount)} ريال • الوارد الفعلي من المرتجعات: ${pairsText(returnedPairs)}. لا أثر للمسودات أو المرفوضات.`}
+          text={
+            summary
+              ? `المفوتر: ${money(summary.invoiceAmount)} ريال • المرتجع المستلم بعد التصحيحات: ${money(summary.returnAmount)} ريال • صافي المبيعات: ${money(summary.netSalesAmount)} ريال. يشمل التصحيحات الموثقة حتى ${through}.`
+              : "لا يتوفر تاريخ خادم أو نطاق مالي مخوّل لتأكيد المجاميع؛ لا تعرض مبالغ غير مؤكدة كأصفار."
+          }
+        />
+        <Notice
+          text={`الوارد الفعلي من المرتجعات: ${pairsText(incoming)} • تصحيح كمي موثق: ${correction} زوج. لا أثر للمسودات أو المرفوضات ولا تنشئ القراءة حركة مخزون.`}
         />
         <Row>
-          {actor.salesWriter ? (
+          {!warehouseOnly && actor.salesWriter ? (
             <Button
               title="طلب مرتجع جديد"
               onPress={() => setFormId("new")}
@@ -421,22 +1004,24 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
             onChange={setFilter}
             options={[
               { label: "الكل", value: "all" },
-              { label: "المسودات", value: "draft" },
+              ...(!warehouseOnly
+                ? [{ label: "المسودات", value: "draft" }]
+                : []),
               { label: "صندوق المستودع", value: "sent" },
               { label: "تم الاستلام", value: "received" },
               { label: "المرفوضة", value: "rejected" },
             ]}
           />
         </Row>
-        <ModulePrint
-          title="المرتجعات — الطلبات وفواتير الاستلام والحركات"
-          rows={[
-            ...returns,
-            ...snapshot.movements.filter((m) => m.type === "return"),
-          ]}
+        <ReturnReports
+          snapshot={financial}
+          records={returns}
+          busy={commands.disabled}
         />
       </Card>
-      {formId && (formId === "new" || (editing && actor.salesEdit(editing))) ? (
+      {!warehouseOnly &&
+      formId &&
+      (formId === "new" || (editing && actor.salesEdit(editing))) ? (
         <ReturnEditor
           key={formId}
           record={editing}
@@ -451,17 +1036,45 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
           <Empty text="لا توجد مرتجعات مطابقة في النطاق الجديد." />
         ) : (
           filtered.map((record) => {
-            const original = snapshot.records.find(
-              (r) => r.id === record.data.saleId,
+            const operational = snapshot.records.find(
+              (row) => row.kind === "return" && row.id === record.id,
             );
-            const actual = snapshot.movements.filter(
-              (m) => m.type === "return" && m.recordId === record.id,
+            const original = financial.records.find(
+              (row) => row.id === record.data.saleId,
+            );
+            const actual = relatedMovements.filter(
+              (movement) =>
+                movement.type === "return" && movement.recordId === record.id,
+            );
+            const actualIds = new Set(actual.map((movement) => movement.id));
+            const adjustments = relatedMovements.filter(
+              (movement) =>
+                movement.type !== "return" &&
+                (actualIds.has(movement.originalMovementId || "") ||
+                  financial.records.some(
+                    (row) =>
+                      row.id === movement.recordId &&
+                      row.kind === "correction" &&
+                      (row.data.originalId === record.id ||
+                        row.data.targetId === record.id),
+                  )),
             );
             const stock = variants.find(
-              (v) => variantKey(v) === variantKey(record.data as any),
+              (variant) =>
+                variantKey(variant) === variantKey(record.data as any),
             );
             const canEdit =
-              editable(record, snapshot) && actor.salesEdit(record);
+              !warehouseOnly &&
+              !!operational &&
+              editable(operational, snapshot) &&
+              actor.salesEdit(operational);
+            const corrections = financial.records.filter(
+              (row) =>
+                row.kind === "correction" &&
+                row.status === "applied" &&
+                (row.data.originalId === record.id ||
+                  row.data.targetId === record.id),
+            );
             return (
               <View key={record.id} style={styles.item}>
                 <Text style={styles.title}>
@@ -469,24 +1082,28 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
                 </Text>
                 <RecordMeta
                   record={record}
-                  snapshot={snapshot}
+                  snapshot={financial}
                   action={
                     record.status === "sent"
-                      ? canEdit
-                        ? "قرار المستودع / تعديل قبل الاستلام ثم إعادة إرسال صريحة"
-                        : "استلام المستودع أو رفض مسبب"
-                      : editable(record, snapshot)
-                        ? "تعديل ثم إرسال للمستودع"
+                      ? "استلام المستودع الفعلي أو رفض مسبب"
+                      : canEdit
+                        ? "مراجعة الطلب وتعديله ثم إرساله للمستودع"
                         : "مراجعة أثر المرتجع الفعلي وطباعته"
                   }
                 />
+                {record.status === "sent" ? (
+                  <Text style={styles.meta}>
+                    صندوق المستودع — بانتظار القرار • وقت الإرسال:{" "}
+                    {dateTime(record.data.sentAt)}
+                  </Text>
+                ) : null}
                 <Text style={styles.text}>
-                  {productText(record.data)} • الباركود:{" "}
+                  {returnProduct(record.data)} • الباركود:{" "}
                   {record.data.barcode || "غير مسجل"} • المطلوب إرجاعه:{" "}
                   {pairsText(number(record.data.pairs))}
                 </Text>
                 <Text style={styles.meta}>
-                  الفاتورة الأصلية:{" "}
+                  الأصل المرتبط:{" "}
                   {original
                     ? original.data.invoiceNumber || original.reference
                     : record.data.saleId || "لا يوجد ربط أصل"}
@@ -494,18 +1111,43 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
                 <Text style={styles.meta}>
                   المستلم فعليًا حسب الحركات:{" "}
                   {pairsText(
-                    actual.reduce((sum, m) => sum + number(m.pairs), 0),
+                    actual.reduce(
+                      (sum, movement) => sum + number(movement.pairs),
+                      0,
+                    ),
                   )}{" "}
-                  • الرصيد الحالي للمتغير: {pairsText(stock?.pairs || 0)}
+                  • الرصيد الحالي للمتغير: {pairsText(stock?.pairs ?? 0)}
                 </Text>
                 {record.data.invoiceNumber ? (
                   <Text style={styles.text}>
                     فاتورة المرتجع: {record.data.invoiceNumber} • التاريخ:{" "}
-                    {record.data.invoiceDate} • القيمة الفعلية:{" "}
+                    {record.data.invoiceDate} • قيمة الأصل:{" "}
                     {money(record.data.amount)} ريال
                   </Text>
                 ) : null}
-                {canEdit ? (
+                {corrections.map((row) => (
+                  <Notice
+                    key={row.id}
+                    text={`تصحيح موثق ${row.reference} • ${dateTime(row.data.correctedAt)} • السبب: ${row.data.reason || "غير مسجل"}. تبقى قيمة الأصل أعلاه؛ الملخص يحتسب الدلتا الفعلية.`}
+                  />
+                ))}
+                {[...actual, ...adjustments].map((movement) => (
+                  <Text key={movement.id} style={styles.meta}>
+                    {movement.type === "return"
+                      ? "حركة مرتجع فعلية"
+                      : "حركة تصحيح فعلية"}
+                    : {movement.id} • {dateTime(movement.at)} •{" "}
+                    {returnProduct(movement)} • الأثر:{" "}
+                    {movement.type === "correction_out"
+                      ? -Math.abs(movement.pairs)
+                      : movement.pairs}{" "}
+                    زوج • المسؤول:{" "}
+                    {financial.staff.find(
+                      (person) => person.id === movement.actorId,
+                    )?.name || `#${movement.actorId}`}
+                  </Text>
+                ))}
+                {canEdit && operational ? (
                   <Row>
                     <Button
                       title={
@@ -518,44 +1160,49 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
                       disabled={commands.disabled}
                     />
                     <SendRecord
-                      key={`send:${record.id}`}
-                      record={record}
+                      key={`send:${record.id}:${record.version}`}
+                      record={operational}
                       title={
                         record.status === "sent"
                           ? "إعادة إرسال وإشعار المستودع"
-                          : record.status === "rejected"
-                            ? "إعادة الإرسال للمستودع"
-                            : "إرسال للمستودع"
+                          : "إرسال للمستودع"
                       }
                       commands={commands}
                     />
                   </Row>
                 ) : null}
-                {record.status === "sent" && actor.salesEdit(record) ? (
-                  !canEdit ? (
-                    <SendRecord
-                      key={`send:${record.id}`}
-                      record={record}
-                      title="إعادة إشعار المستودع"
-                      commands={commands}
-                    />
-                  ) : null
+                {!warehouseOnly &&
+                operational?.status === "sent" &&
+                actor.salesEdit(operational) &&
+                !canEdit ? (
+                  <SendRecord
+                    key={`notify:${record.id}:${record.version}`}
+                    record={operational}
+                    title="إعادة إشعار المستودع"
+                    commands={commands}
+                  />
                 ) : null}
-                {record.status === "sent" && actor.warehouse ? (
+                {operational?.status === "sent" &&
+                actor.warehouse &&
+                editable(operational, snapshot) ? (
                   <ReturnDecision
-                    key={`${record.id}:${record.version}`}
-                    record={record}
+                    key={record.id}
+                    record={operational}
                     commands={commands}
                   />
                 ) : null}
                 <Text style={styles.meta}>
-                  التوقيع: {record.data.signature ? "موثق" : "غير مسجل"}
+                  توقيع الطلب: {record.data.signature ? "موثق" : "غير مسجل"} •
+                  توقيع الاستلام:{" "}
+                  {record.data.receiveSignature ? "موثق" : "غير مسجل"} • توقيع
+                  الرفض: {record.data.rejectionSignature ? "موثق" : "غير مسجل"}
                 </Text>
               </View>
             );
           })
         )}
       </Card>
+      <CommandConfirmation commands={commands} />
     </View>
   );
 }

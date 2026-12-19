@@ -741,7 +741,7 @@ export function buildOperationsReport(
   const state = reportState(snapshot);
   const byId = new Map(snapshot.records.map((r) => [r.id, r]));
   const machines = state.records.filter((r) => r.kind === "machine");
-  const orderColumns = ["رقم الطلب", "تاريخ الطلب", "نوع الطلب"];
+  const orderColumns = ["رقم الطلب", "تاريخ الطلب", "نوع الطلب", "مصدر الإنتاج", "مرجع مصدر الإنتاج", "تاريخ مصدر الإنتاج", "إصدار اعتماد الخطة"];
   const identityValues = (
     identity: ProductionOrderIdentity | null,
   ): ReportRow["values"] => ({
@@ -753,13 +753,13 @@ export function buildOperationsReport(
         : "منتج"
       : null,
   });
-  const orderValues = (record: OpRecord, data?: OpData) =>
-    identityValues(
-      productionOrderIdentity(
-        state.records,
-        data ? { ...record, data: { ...record.data, ...data } } : record,
-      ),
-    );
+  const orderValues = (record: OpRecord, data?: OpData): ReportRow["values"] => ({
+    ...identityValues(productionOrderIdentity(state.records, data ? { ...record, data: { ...record.data, ...data } } : record)),
+    ...((data?.sourceKind ?? record.data.sourceKind) === "plan" ? {
+      "مصدر الإنتاج": "خطة إنتاج معتمدة", "مرجع مصدر الإنتاج": data?.sourceReference ?? record.data.sourceReference ?? null,
+      "تاريخ مصدر الإنتاج": operationsBusinessDate(data?.sourceDate ?? record.data.sourceDate), "إصدار اعتماد الخطة": data?.planApprovedVersion ?? record.data.planApprovedVersion ?? null,
+    } : {}),
+  });
   const shifts = state.records.filter((r) => r.kind === "shift");
   const allFacts = state.records
     .filter((r) => r.kind === "batch")

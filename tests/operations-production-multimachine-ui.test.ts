@@ -19,6 +19,7 @@ import * as orderQuantity from "../shared/operations-order-quantity";
 import * as custody from "../shared/operations-yarn-custody";
 import * as orderMedia from "../shared/operations-order-media";
 import * as allocation from "../shared/operations-production-allocation";
+import * as productionSource from "../shared/operations-production-source";
 import type {
   OpActor,
   OpCommand,
@@ -180,6 +181,7 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-yarn-custody": custody,
     "../../shared/operations-order-media": orderMedia,
     "../../shared/operations-production-allocation": allocation,
+    "../../shared/operations-production-source": productionSource,
     "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
     "../operations-ui": { ...controls, printRecords: vi.fn() },
@@ -1767,7 +1769,7 @@ describe("documented machine allocations in the actual React UI", () => {
   it("reviews 14/22 for 36 without any API, requires a signature, then starts exactly those shares once", async () => {
     const form = allocatedStart();
     allocate(form);
-    expect(box(form.render(), "المطلوب للأمر (زوج)")).toContain("36");
+    expect(box(form.render(), "المطلوب للمصدر (زوج)")).toContain("36");
     expect(box(form.render(), "إجمالي الموزع (زوج)")).toContain("36");
     expect(box(form.render(), "الفرق: الموزع − المتبقي (زوج)")).toContain("0");
     expect(form.render().some((element) => element.type === "Signature")).toBe(false);

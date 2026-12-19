@@ -266,6 +266,7 @@ export function canReadOperationProductCatalog(actor: OpActor): boolean {
       (permission) =>
         permission === "orders" ||
         permission === "production" ||
+        permission === "planning" ||
         permission === "sales",
     ) ||
       (permissions.includes("reports") &&
@@ -765,8 +766,14 @@ function validateTargets(
   if (command.action === "goal.save") {
     const id = d.assigneeId ?? record?.data.assigneeId;
     const target = find(id);
+    const productionPlan = (d.goalType ?? record?.data.goalType) === "production";
+    if (productionPlan && (d.productId ?? record?.data.productId)) {
+      if (!(target.role === "admin" || operationDepartment(target) === "production") || !permissionsFor(target).includes("production"))
+        throw new OperationsError("BAD_REQUEST", "اختر مسؤول إنتاج مفعّلًا ومخوّلًا أو أدمن لخطة الإنتاج");
+    }
     if (
       actor.role !== "admin" &&
+      !productionPlan &&
       operationDepartment(target) !== operationDepartment(actor)
     )
       throw new OperationsError(
@@ -1213,11 +1220,13 @@ export async function runOperationsCommand(
             "order.save",
             "order.submit",
             "order.receive",
+            "goal.save",
             "sales.toProduction",
             "product.save",
+            "product.cost",
             "product.delete",
           ].includes(command.action) &&
-          canReadOperationProductCatalog(actor)
+          (canReadOperationProductCatalog(actor) || command.action === "goal.save")
         )
           productCatalog = await loadProductCatalog(tx, before);
         if (

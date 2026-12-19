@@ -1,4 +1,5 @@
 import type { OpRecord } from "./operations-model";
+import { batchUsesProductionSource } from "./operations-production-source";
 
 export interface MachineProductionAllocation {
   machineId: string;
@@ -44,7 +45,7 @@ export function validateMachineAllocations(
   require(result.every(Boolean), "يجب تحديد حصة لكل ماكينة مختارة مرة واحدة");
   require(
     result.reduce((sum, row) => sum + row.plannedPairs, 0) === requiredPairs,
-    "مجموع حصص المكائن يجب أن يساوي كمية أمر الإنتاج المتبقية دون زيادة أو نقص",
+    "مجموع حصص المكائن يجب أن يساوي كمية مصدر الإنتاج المتبقية دون زيادة أو نقص",
   );
   return result;
 }
@@ -59,12 +60,21 @@ export function productionOrderUnallocatedPairs(
   records: readonly OpRecord[],
   order: OpRecord,
 ): number | null {
-  if (order.kind !== "production_order" || !pairCount(order.data.pairs) || order.data.pairs <= 0)
+  return order.kind === "production_order" ? productionSourceUnallocatedPairs(records, order) : null;
+}
+
+export function productionSourceUnallocatedPairs(
+  records: readonly OpRecord[],
+  source: OpRecord,
+): number | null {
+  const total = source.kind === "production_order" ? source.data.pairs : source.data.target;
+  if (!(source.kind === "production_order" || (source.kind === "goal" && source.data.goalType === "production")) ||
+      !pairCount(total) || total <= 0)
     return null;
   const seen = new Map<string, OpRecord>();
   let reserved = 0;
   for (const batch of records) {
-    if (batch.kind !== "batch" || batch.data.orderId !== order.id) continue;
+    if (!batchUsesProductionSource(batch, source)) continue;
     const previous = seen.get(batch.id);
     if (previous) {
       // Identical references may be repeated by callers; conflicting copies are not safe history.
@@ -89,7 +99,7 @@ export function productionOrderUnallocatedPairs(
         return null;
       reserved += batch.data.firstPairs + batch.data.secondPairs;
     }
-    if (!Number.isSafeInteger(reserved) || reserved > order.data.pairs) return null;
+    if (!Number.isSafeInteger(reserved) || reserved > total) return null;
   }
-  return order.data.pairs - reserved;
+  return total - reserved;
 }

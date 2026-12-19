@@ -21,6 +21,7 @@ const ACTION_NAMES: Record<string, string> = {
   ...MATERIALS_ACTION_NAMES,
   "order.save": "حفظ أمر الإنتاج",
   "product.save": "حفظ بيانات المنتج",
+  "product.cost": "حفظ تكلفة المنتج بالمستودعات",
   "product.delete": "حذف المنتج",
   "machine.save": "حفظ بيانات الماكينة",
   "machine.syncApproved": "استكمال قائمة المكائن المعتمدة",
@@ -121,6 +122,16 @@ export function dailyActivityEntries(
       number("الهدر", data.wasteGrams, "جرام");
       number("الإبر المستخدمة", data.needlesUsed, "إبرة");
       number("الإبر التالفة أثناء الإنتاج", data.needles, "إبرة");
+      if (event.action === "product.cost") {
+        number("وزن الزوج", data.technicalProfile?.pairWeightGrams, "جرام");
+        number("تكلفة خيوط الزوج", data.technicalProfile?.yarnCostPerPair, "ريال");
+        number("تكلفة تصنيع الزوج", data.technicalProfile?.manufacturingCostPerPair, "ريال");
+        number("تكلفة الزوج", data.technicalProfile?.totalCostPerPair, "ريال");
+        for (const component of data.technicalProfile?.components ?? []) {
+          number(`وزن ${component.name}`, component.grams, "جرام / زوج");
+          number(`سعر ${component.name}`, component.unitPricePerKg, "ريال / كجم");
+        }
+      }
       for (const [field, label] of [
         ["notes", "الملاحظات"],
         ["actions", "الإجراءات المتخذة"],

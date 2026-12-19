@@ -9,6 +9,9 @@ import * as model from "../shared/operations-model";
 import * as input from "../shared/operations-order-input";
 import * as composition from "../shared/operations-order-composition";
 import * as commercialReports from "../shared/operations-commercial-reports";
+import * as commercialResponse from "../shared/operations-commercial-response";
+import * as products from "../shared/operations-products";
+import * as orderApproval from "../shared/operations-order-approval";
 import type { OpActor, OpCommand, OpRecord, OpSnapshot } from "../shared/operations-model";
 
 const require = createRequire(import.meta.url);
@@ -26,7 +29,7 @@ function record(kind: OpRecord["kind"], id: string, data: Record<string, any> = 
 const variant = { name: "جوارب رياضية", size: "M", color: "أبيض", colorNumber: "01", barcode: "SC-01", grade: "first" as const, pairs: 36 };
 function sale(status = "draft") { return record("sales_order", "sale-1", { commercialWorkflowVersion: 2, customerId: customer.id, customer: customer.data, lines: [{ ...variant, pairs: 48, deliveredPairs: 0 }] }, status); }
 function snapshot(records: OpRecord[] = [], extra: Partial<OpSnapshot> = {}): OpSnapshot {
-  return { revision: 1, records, movements: [], events: [], permissions: ["sales", "planning", "returns"], staff: [seller, manager, service, warehouse], customerCatalog: [customer], productCatalog: [], serverTime: at, ...extra };
+  return { revision: 1, records, movements: [], events: [], permissions: ["sales", "planning", "returns", "warehouse"], staff: [seller, manager, service, warehouse], customerCatalog: [customer], productCatalog: [], serverTime: at, ...extra };
 }
 const codeCache = new Map<string, string>();
 /** Render the actual commercial component tree; only RN widgets/file/auth boundaries are inert. */
@@ -55,6 +58,10 @@ function harness(actor: OpActor = seller) {
     "@/shared/operations-model": model,
     "@/shared/operations-order-input": input,
     "@/shared/operations-order-composition": composition,
+    "@/shared/operations-products": products,
+    "../../shared/operations-products": products,
+    "@/shared/operations-commercial-response": commercialResponse,
+    "@/shared/operations-order-approval": orderApproval,
     "../operations-production/order-composition": { OrderComposition: "OrderComposition" },
     "@/shared/operations-commercial-reports": commercialReports,
     "@/shared/operations-engine": { operationDepartment: (person: OpActor) => person.department || "" },
@@ -346,7 +353,7 @@ describe("independent warehouse workspace shares the commercial ledger", () => {
     const render = () => ui.render(ui.load("sales").WarehousePanel, props);
     expect(text(render())).not.toContain("لا تملك صلاحية");
     expect(render().some(element => element.type === "WarehouseStockPanel")).toBe(true);
-    expect(render().filter(element => element.type === "Button").map(element => element.props.title)).toEqual(["المخزون وتسجيل المنتجات", "طلبات المستودع المعتمدة", "التقارير والطباعة"]);
+    expect(render().filter(element => element.type === "Button").map(element => element.props.title)).toEqual(["المخزون وتسجيل المنتجات", "تكلفة المنتجات", "طلبات المستودع المعتمدة", "المرتجعات", "التقارير والطباعة"]);
     await find(render(), "Button", "طلبات المستودع المعتمدة").props.onPress();
     expect(text(render())).toContain(forwarded.reference); expect(text(render())).not.toContain(pending.reference);
     expect(render().some(element => element.props.title === "تسجيل التسليم الفعلي")).toBe(true);
@@ -354,6 +361,25 @@ describe("independent warehouse workspace shares the commercial ledger", () => {
   });
   it("does not grant ordinary sellers a warehouse write workspace", () => {
     const ui = harness(); const elements = ui.render(ui.load("sales").WarehousePanel, { snapshot: snapshot(), run: vi.fn(), busy: false });
+    expect(text(elements)).toContain("لا تملك صلاحية");
+    expect(elements.some(element => element.type === "WarehouseStockPanel")).toBe(false);
+  });
+  it("opens real cost and return panels horizontally without creating stock or offering seller forms", async () => {
+    const ui = harness(warehouse), product = record("product", "op-cost-1", { name: "منتج أمر جديد بلا مخزون", size: "M", color: "أبيض", colorNumber: "001", type: "رياضي", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] }, "active");
+    const run = vi.fn(), facts = snapshot([], { productCatalog: [product] });
+    const props = { snapshot: facts, accountingSnapshot: facts, run, busy: false };
+    const render = () => ui.render(ui.load("sales").WarehousePanel, props);
+    await find(render(), "Button", "تكلفة المنتجات").props.onPress();
+    expect(text(render())).toContain(product.data.name);
+    expect(text(render())).toContain("غير محسوب");
+    await find(render(), "Button", "المرتجعات").props.onPress();
+    expect(find(render(), "Card", "مرتجعات المستودع والمخزون الفعلي")).toBeDefined();
+    expect(render().some(element => element.props.title === "طلب مرتجع جديد")).toBe(false);
+    expect(run).not.toHaveBeenCalled(); expect(facts.movements).toEqual([]);
+  });
+  it("respects a missing warehouse permission even for an employee in the warehouse department", () => {
+    const ui = harness(warehouse);
+    const elements = ui.render(ui.load("sales").WarehousePanel, { snapshot: snapshot([], { permissions: ["sales", "returns"] }), run: vi.fn(), busy: false });
     expect(text(elements)).toContain("لا تملك صلاحية");
     expect(elements.some(element => element.type === "WarehouseStockPanel")).toBe(false);
   });

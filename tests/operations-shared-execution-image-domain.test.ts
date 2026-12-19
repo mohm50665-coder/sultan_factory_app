@@ -9,6 +9,7 @@ import {
 } from "../shared/operations-model";
 
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
+const managerSignature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M2 18 L18 2"/></svg>')}`;
 const at = new Date("2026-12-20T07:00:00Z");
 const admin: OpActor = {
   id: 1,
@@ -30,7 +31,14 @@ const rosso: OpActor = {
   department: "rosso",
   isActive: 1,
 };
-const options = { staff: [admin, director, rosso], productionReceiverId: 2 };
+const reviewer: OpActor = {
+  id: 4,
+  name: "مدير تسويق مستقل",
+  role: "manager",
+  department: "marketing",
+  isActive: 1,
+};
+const options = { staff: [admin, director, rosso, reviewer], productionReceiverId: 2 };
 const original = {
   key: "private/operations/1/original.png",
   mime: "image/png",
@@ -88,6 +96,7 @@ function fixture() {
       signature,
       attachments: [original],
     }).record!;
+    run("order.approve", { signature: managerSignature }, order, reviewer);
     run("order.receive", { signature }, order, director);
     return order;
   };
@@ -431,7 +440,7 @@ describe("shared actual execution image: real production commands", () => {
       [first, second] = f.start();
     f.done(first, { image: execution });
     f.current(f.order).data.pairs = 23;
-    expect(() => f.done(second)).toThrow(/يتجاوز أمر/);
+    expect(() => f.done(second)).toThrow("الإنتاج يتجاوز كمية مصدر الإنتاج");
     f.current(f.order).data.pairs = 24;
     f.current(second).data.adminLifecycle = { state: "disabled" };
     expect(() => f.done(second)).toThrow(/معطل|تعطيل/);

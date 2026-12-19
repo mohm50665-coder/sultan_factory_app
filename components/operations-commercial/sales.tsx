@@ -11,6 +11,8 @@ import { CustomerDirectory } from "./customer-directory";
 import { InvoiceForm } from "./invoice-form";
 import { WarehouseStockPanel } from "./warehouse-stock";
 import { CommercialReportsPanel } from "./commercial-reports";
+import { ProductCostsPanel } from "./product-costs";
+import { ReturnsPanel } from "./returns";
 import { CommercialTabs, CommandConfirmation, ModulePrint, RecordMeta, SavedDocuments, SendRecord, commercialV2, dateTime, editable, linesOf, money, number, openDelivery, productText, remaining, stockVariants, styles, useCommands, useCommercialActor, useCommercialSession, variantKey, type PanelProps, type Variant } from "./common";
 
 /** Remount every editor/decision immediately on account, permissions or session change. */
@@ -45,11 +47,13 @@ function SalesWorkspace({ snapshot, accountingSnapshot, run, busy, session, work
     (filter === "all" || (filter === "marketing" ? record.status === "sent" : filter === "warehouse" ? openDelivery(record) : record.status === filter)));
   const through = commercialBusinessDate(financial.serverTime);
   const summary = useMemo(() => through ? buildCommercialReports(financial, "1900-01-01", through).totals : null, [financial, through]);
-  const allowed = warehouseWorkspace ? actor.warehouse : actor.allowed("sales") || actor.customerWriter || actor.warehouse;
+  const allowed = warehouseWorkspace ? actor.warehouse && snapshot.permissions.includes("warehouse") : actor.allowed("sales") || actor.customerWriter || actor.warehouse;
   if (!allowed) return <Notice text="لا تملك صلاحية الوصول إلى المبيعات والتحصيل." tone="error" />;
   const tabs = warehouseWorkspace ? [
     { value: "warehouse", label: "المخزون وتسجيل المنتجات" },
+    { value: "costs", label: "تكلفة المنتجات" },
     { value: "orders", label: "طلبات المستودع المعتمدة" },
+    { value: "returns", label: "المرتجعات" },
     { value: "reports", label: "التقارير والطباعة" },
   ] : [
     ...(actor.allowed("sales") || actor.warehouse ? [{ value: "orders", label: "طلبات العملاء" }] : []),
@@ -139,6 +143,8 @@ function SalesWorkspace({ snapshot, accountingSnapshot, run, busy, session, work
     {!warehouseWorkspace && tab === "collections" && actor.salesWriter ? <Collections snapshot={snapshot} accountingSnapshot={financial} commands={commands} /> : null}
     {!warehouseWorkspace && tab === "customers" ? <CustomerDirectory snapshot={snapshot} run={run} busy={busy} commands={commands} /> : null}
     {tab === "warehouse" && (actor.warehouse || actor.allowed("sales")) ? <WarehouseStockPanel snapshot={snapshot} run={run} busy={busy} /> : null}
+    {warehouseWorkspace && tab === "costs" && actor.warehouse ? <ProductCostsPanel snapshot={snapshot} accountingSnapshot={financial} run={run} busy={busy} /> : null}
+    {warehouseWorkspace && tab === "returns" && actor.warehouse ? <ReturnsPanel snapshot={snapshot} accountingSnapshot={financial} run={run} busy={busy} warehouseOnly /> : null}
     {tab === "reports" && (actor.allowed("sales") || warehouseWorkspace && actor.warehouse) ? <CommercialReportsPanel snapshot={financial} run={run} busy={busy} /> : null}
     <CommandConfirmation commands={commands} />
   </View>;

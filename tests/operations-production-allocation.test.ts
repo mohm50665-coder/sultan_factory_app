@@ -10,10 +10,12 @@ import { getYarnCustodyBalance } from "../shared/operations-yarn-custody";
 
 const at = new Date("2026-12-20T07:00:00Z");
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
+const managerSignature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M2 18 L18 2"/></svg>')}`;
 const actor: OpActor = { id: 1, name: "أدمن معزول", role: "admin", isActive: 1 };
 const rosso: OpActor = { id: 2, name: "روسو", role: "user", department: "rosso", isActive: 1 };
 const sales: OpActor = { id: 3, name: "مندوب", role: "user", department: "sales", isActive: 1 };
-const options = { staff: [actor, rosso, sales], productionReceiverId: 1 };
+const reviewer: OpActor = { id: 4, name: "مدير تسويق مستقل", role: "manager", department: "marketing", isActive: 1 };
+const options = { staff: [actor, rosso, sales, reviewer], productionReceiverId: 1 };
 const image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jrwoAAAAASUVORK5CYII=";
 function fixture(pairs = 36) {
   let state = EMPTY_OP_STATE(), seq = 0;
@@ -31,6 +33,7 @@ function fixture(pairs = 36) {
     customer: { name: "عميل معزول", phone: "0500000000" }, dueAt: "2026-12-23T12:00:00Z",
     signature, attachments: [{ key: "private/operations/1/design.pdf" }],
   }).record!;
+  run("order.approve", { signature: managerSignature }, order.id, reviewer);
   run("order.receive", { signature }, order.id);
   const machines = ["RS1", "RS2"].map((name) => run("machine.save", { name }).record!);
   const shift = run("shift.save", { name: "صباحية" }).record!;

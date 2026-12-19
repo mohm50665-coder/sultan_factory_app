@@ -19,6 +19,7 @@ import * as orderQuantity from "../shared/operations-order-quantity";
 import * as custody from "../shared/operations-yarn-custody";
 import * as orderMedia from "../shared/operations-order-media";
 import * as allocation from "../shared/operations-production-allocation";
+import * as productionSource from "../shared/operations-production-source";
 import type {
   OpCommand,
   OpRecord,
@@ -165,6 +166,7 @@ function harness(params: { orderId?: string } = {}) {
     "../../shared/operations-yarn-custody": custody,
     "../../shared/operations-order-media": orderMedia,
     "../../shared/operations-production-allocation": allocation,
+    "../../shared/operations-production-source": productionSource,
     "../../lib/auth-context": {
       useAuth: () => ({ user: { id: 2, role: "admin", isActive: 1 } }),
     },
@@ -794,7 +796,7 @@ describe("production batch start receipt and order identity actual UI", () => {
     const unreceived = record({ data: { ...record().data, receivedAt: null } });
     const form = startForm([unreceived]);
     expect(notices(form.render())).toContain("PO-001 لم يُستلم لإرساله الحالي");
-    expect(notices(form.render())).toContain("استلم أمر الإنتاج أولًا");
+    expect(notices(form.render())).toContain("استلم الأمر أولًا، أو اختر خطة إنتاج معتمدة مستقلة");
     expect(
       button(form.render(), "بدء المنتجات المحددة الآن").props.disabled,
     ).toBe(true);
@@ -810,7 +812,7 @@ describe("production batch start receipt and order identity actual UI", () => {
     button(form.render(), "بدء المنتجات المحددة الآن").props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(form.run).not.toHaveBeenCalled();
-    expect(notices(form.render())).toContain("استلام أمر الإنتاج مطلوب");
+    expect(notices(form.render())).toContain("اختر مصدر إنتاج مخولًا: أمرًا معتمدًا ومستلمًا أو خطة إنتاج معتمدة مكتملة للنسخة الحالية");
   });
   it("starts from selected order identity, keeps optional yarn and delegates product/profile snapshots to the server", async () => {
     const order = record({

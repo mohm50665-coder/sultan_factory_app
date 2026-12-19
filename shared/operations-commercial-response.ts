@@ -1,9 +1,11 @@
 import type { OpCommand, OpRecord, OpSnapshot } from "./operations-model";
+import { normalizeTechnicalProfile } from "./operations-products";
 
 const ACTIONS = new Set([
   "customer.save", "customer.importBatch", "stock.receive", "invoice.save",
   "sales.save", "sales.send", "sales.approve", "sales.reject", "sales.file",
   "sales.sendWarehouse", "sales.deliver", "sales.toProduction", "collection.save",
+  "product.cost",
 ]);
 export const isCommercialCommand = (action: string) => ACTIONS.has(action);
 const object = (value: unknown): value is Record<string, any> =>
@@ -19,7 +21,16 @@ const fail = (): never => { throw new Error("لم يكتمل تأكيد الإج
 const expectedKinds: Record<string, string> = {
   "customer.save": "customer", "customer.importBatch": "customer",
   "stock.receive": "stock_entry", "invoice.save": "invoice", "collection.save": "collection",
+  "product.cost": "product",
 };
+
+export function productCostProfileMatches(profile: unknown, data: Record<string, any>): boolean {
+  try {
+    return stable(profile) === stable(normalizeTechnicalProfile(data.components, data.manufacturingCostPerPair));
+  } catch {
+    return false;
+  }
+}
 
 /** Validate the confirmed authorized ledger, not a non-null HTTP response. No writes or inferred facts. */
 export function validateCommercialResponse(
@@ -83,6 +94,27 @@ export function validateCommercialResponse(
     if (!Array.isArray(record.data.lines) || !record.data.lines.length ||
         record.data.lines.some((line: any) => !line?.name || !line.size || !line.color || !line.barcode ||
           !Number.isSafeInteger(line.pairs) || line.pairs < (command.action === "stock.receive" ? 0 : 1))) return fail();
+  }
+  if (command.action === "product.cost") {
+    const receipt = snapshot.events.find((event: any) => event.key === command.key);
+    let expected;
+    try {
+      expected = normalizeTechnicalProfile(command.data.components, command.data.manufacturingCostPerPair);
+    } catch {
+      return fail();
+    }
+    const savedData = receipt.snapshot;
+    if (stable(savedData.technicalProfile) !== stable(expected) ||
+        savedData.costSignature !== command.data.signature ||
+        !timestamp(savedData.costUpdatedAt) ||
+        savedData.costUpdatedBy !== receipt.actorId ||
+        savedData.costUpdatedAt !== receipt.at ||
+        (!result.idempotent && (stable(record.data.technicalProfile) !== stable(expected) ||
+          record.data.costSignature !== command.data.signature ||
+          record.data.costUpdatedBy !== receipt.actorId ||
+          record.data.costUpdatedAt !== receipt.at)) ||
+        (!result.idempotent && stable(before.movements) !== stable(snapshot.movements)) ||
+        snapshot.movements.some((movement: any) => movement.key === command.key || movement.eventKey === command.key)) return fail();
   }
   return record;
 }

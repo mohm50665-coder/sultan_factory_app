@@ -9,6 +9,24 @@ import { OperationsError } from "../shared/operations-engine";
 import type { OpCommand } from "../shared/operations-model";
 import { isRecordLifecycleAction } from "../shared/operations-admin-lifecycle";
 import { normalizeOrderCascadeFinancialAdjustments } from "../shared/operations-order-cascade";
+import { operationsSignatureError } from "../shared/operations-order-approval";
+
+const costNumber = z.number().finite().min(0).max(2_147_483_647);
+/** Totals, product identity and actor/time metadata are never accepted from the cost editor. */
+const productCostDataSchema = z.object({
+  components: z.array(z.object({
+    name: z.string().trim().min(1).max(100),
+    grams: costNumber,
+    unitPricePerKg: costNumber.nullable(),
+  }).strict()).max(11),
+  manufacturingCostPerPair: costNumber.nullable(),
+  signature: z.string().max(500_000).superRefine((value, ctx) => {
+    const error = operationsSignatureError(value);
+    if (error) ctx.addIssue({ code: "custom", message: error });
+  }),
+  productId: z.string().regex(/^legacy-product-\d+$/).optional(),
+  productVersion: z.number().int().positive().max(2_147_483_647).optional(),
+}).strict();
 
 export const operationsCommandSchema = z
   .object({
@@ -24,6 +42,7 @@ export const operationsCommandSchema = z
       "order.return",
       "order.file",
       "product.save",
+      "product.cost",
       "product.delete",
       "yarn.submit",
       "yarn.warehouseReceive",
@@ -77,6 +96,14 @@ export const operationsCommandSchema = z
   })
   .strict()
   .superRefine((command, ctx) => {
+    if (command.action === "product.cost") {
+      const parsed = productCostDataSchema.safeParse(command.data);
+      if (!parsed.success) for (const issue of parsed.error.issues)
+        ctx.addIssue({ code: "custom", path: ["data", ...issue.path], message: issue.message });
+      if (command.id ? command.data.productId !== undefined || command.data.productVersion !== undefined
+        : !command.data.productId || command.data.productVersion === undefined)
+        ctx.addIssue({ code: "custom", path: ["id"], message: "معرّف المنتج الحقيقي وإصداره مطلوبان، أو مرجع المنتج القديم وإصداره داخل البيانات فقط" });
+    }
     if (
       [
         "batch.start",

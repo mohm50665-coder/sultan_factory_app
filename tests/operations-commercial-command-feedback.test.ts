@@ -4,6 +4,7 @@ import { URL } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
+import * as commercialResponse from "../shared/operations-commercial-response";
 import type { OpCommand, OpRecord } from "../shared/operations-model";
 import type { useCommands } from "../components/operations-commercial/common";
 
@@ -49,6 +50,7 @@ function harness(run: (command: OpCommand) => Promise<any>) {
     "@/shared/operations-model": {},
     "@/shared/operations-engine": {},
     "@/shared/operations-reports": {},
+    "@/shared/operations-commercial-response": commercialResponse,
     "../operations-ui": {},
   };
   const exports: { useCommands?: typeof useCommands } = {};

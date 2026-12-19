@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Text, View } from "react-native";
 import type { OpRecord } from "@/shared/operations-model";
 import { calculateGoalProgress } from "@/shared/operations-reports";
+import { productionPlanHasEffects, productionPlanProductBinding, productionPlanProductIsComplete, productionPlanApprovalIsCurrent } from "@/shared/operations-production-source";
 import { GoalManagerSigning } from "./goal-signing";
 import {
   Card,
@@ -33,6 +34,8 @@ type GoalForm = {
   name: string;
   size: string;
   color: string;
+  productId: string;
+  productVersion?: number;
   customer: { name: string; phone: string };
   target: number;
   assigneeId: string;
@@ -46,6 +49,7 @@ const emptyGoal = (): GoalForm => ({
   name: "",
   size: "",
   color: "",
+  productId: "",
   customer: { name: "", phone: "" },
   target: 0,
   assigneeId: "",
@@ -69,10 +73,14 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
   const [editBase, setEditBase] = useState<OpRecord | undefined>(undefined);
   const [form, setForm] = useState<GoalForm>(emptyGoal);
   const [validation, setValidation] = useState("");
+  const [signedDraft, setSignedDraft] = useState("");
   const commandError = commands.errorFor(["goal.save"], editBase);
   const record = goals.find((r) => r.id === editing);
+  const catalog = (snapshot.productCatalog ?? snapshot.records).filter(r => r.kind === "product" && r.status === "active");
+  const selectedProduct = catalog.find(r => r.id === form.productId);
+  const formKey = JSON.stringify([actor.user?.id, editing, record?.version, selectedProduct?.version, { ...form, signature: "" }]);
   const update = (values: Partial<GoalForm>) =>
-    setForm((current) => ({ ...current, ...values }));
+    setForm((current) => ({ ...current, ...values, signature: "" }));
   const reset = () => {
     setEditing(null);
     setEditBase(undefined);
@@ -97,6 +105,18 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
     } as GoalForm);
   };
   const save = async () => {
+    if (record && record.data.goalType === "production" && productionPlanHasEffects(snapshot, record)) {
+      setValidation("لا يمكن تعديل خطة إنتاج لها دفعات أو آثار؛ هوية المصدر وكميته واعتماده ثابتة.");
+      return;
+    }
+    if (form.goalType === "production" && (!editing || form.productId)) {
+      try {
+        productionPlanProductBinding({ productId: form.productId, productVersion: form.productVersion, name: form.name, size: form.size, color: form.color }, catalog);
+      } catch (error) {
+        setValidation(error instanceof Error ? error.message : "اختر منتجًا محفوظًا مكتملًا.");
+        return;
+      }
+    }
     if (
       !required(form.name) ||
       !required(form.size) ||
@@ -125,7 +145,7 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
       );
       return;
     }
-    if (!required(form.signature)) {
+    if (!required(form.signature) || signedDraft !== formKey) {
       setValidation(
         "توقيع مُعدّ الهدف مطلوب؛ يوقّع مدير القسم لاحقًا من حسابه المستقل.",
       );
@@ -147,6 +167,7 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
         name: form.name.trim(),
         size: form.size.trim(),
         color: form.color.trim(),
+        ...(form.goalType === "production" && form.productId ? { productId: form.productId, productVersion: form.productVersion } : {}),
         ...(form.customer.name.trim()
           ? {
               customer: {
@@ -178,6 +199,19 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
             onChange={(goalType) => update({ goalType, target: 0 })}
             options={goalTypes}
           />
+          {form.goalType === "production" ? <>
+            <Select label="منتج محفوظ لخطة الإنتاج" value={form.productId} onChange={(productId) => {
+              const selected = catalog.find(r => r.id === productId);
+              update({ productId, productVersion: selected?.version,
+                ...(selected ? { name: selected.data.name, size: selected.data.size, color: selected.data.color } : {}) });
+            }} options={[
+              { label: "اختر منتجًا محفوظًا صراحةً", value: "" },
+              ...(form.productId && !selectedProduct ? [{ label: `المنتج الحالي غير متاح — ${form.name}؛ يلزم المراجعة`, value: form.productId }] : []),
+              ...catalog.map(r => ({ label: `${r.data.name} · ${r.data.size} · ${r.data.color} · ${r.data.type || "نوع غير مكتمل"}`, value: r.id })),
+            ]} />
+            <Notice text={selectedProduct ? `مواصفات محفوظة: ${selectedProduct.data.type || "النوع غير مكتمل"} · رقم اللون: ${selectedProduct.data.colorNumber || "غير مسجل"} · التركيبة: ${(selectedProduct.data.yarnComposition ?? []).map((r: any) => `${r.name} ${r.percentage}%`).join("، ") || "غير مكتملة؛ استكمل ملف المنتج أولًا"}. إصدار المنتج ${selectedProduct.version}.` : "الأهداف القديمة تبقى للمتابعة؛ لا تكون مصدر إنتاج قبل ربط منتج محفوظ بتركيبة 100% ونوع صريح ثم إعادة اعتماد الخطة."} />
+          </> : null}
+          {form.goalType === "production" && form.productId ? <Text style={styles.text}>{form.name} · {form.size} · {form.color}</Text> :
           <Row>
             <Field
               label="اسم المنتج / الهدف"
@@ -194,7 +228,7 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
               value={form.color}
               onChange={(color) => update({ color })}
             />
-          </Row>
+          </Row>}
           <CustomerFields
             value={form.customer}
             onChange={(customer) => update({ customer })}
@@ -246,8 +280,9 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
             {actor.user?.name || "المستخدم المصادق عليه"}
           </Text>
           <Signature
-            value={form.signature}
-            onChange={(signature) => update({ signature })}
+            key={`${actor.user?.id}:${editing || "new"}:${record?.version || 0}`}
+            value={signedDraft === formKey ? form.signature : ""}
+            onChange={(signature) => { setForm(current => ({ ...current, signature })); setSignedDraft(formKey); }}
           />
           {editing ? (
             <Field
@@ -322,7 +357,7 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
                   المستهدف: {money(r.data.target)}{" "}
                   {["sales", "collection"].includes(r.data.goalType)
                     ? "ريال"
-                    : "ريال"}
+                    : "زوج"}
                 </Text>
                 <Text style={styles.text}>
                   المتحقق: {money(progress.achieved)} {progress.unit} • التقدم:{" "}
@@ -333,14 +368,15 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
                 {progress.notes.map((note, index) => (
                   <Notice key={index} text={note} />
                 ))}
-                <GoalManagerSigning
-                  key={`${r.id}:${r.version}`}
+                {r.data.goalType === "production" ? <Notice text={productionPlanProductIsComplete(r) ? (productionPlanApprovalIsCurrent(r) ? "خطة إنتاج معتمدة للنسخة الحالية — منتج المصدر محفوظ." : "المنتج مربوط؛ ينتظر اعتماد مدير مستقل للنسخة الحالية.") : "هدف متابعة قديم؛ استكمل ربط منتج محفوظ صراحةً وأعد اعتماده ليصبح مصدر إنتاج."} /> : null}
+                {!(r.data.goalType === "production" && productionPlanHasEffects(snapshot, r)) ? <GoalManagerSigning
+                  key={`${actor.user?.id}:${r.id}:${r.version}`}
                   record={r}
                   snapshot={snapshot}
                   run={run}
                   busy={busy}
-                />
-                {actor.planningWriter && actor.own(r) ? (
+                /> : <Notice text="هذه الخطة لها آثار إنتاج؛ لا تعديل للمصدر أو إعادة توقيعه." />}
+                {actor.planningWriter && actor.own(r) && !(r.data.goalType === "production" && productionPlanHasEffects(snapshot, r)) ? (
                   <Button
                     title="تعديل الهدف"
                     onPress={() => edit(r)}
