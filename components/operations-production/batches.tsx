@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { OrderDetails } from "./order-details";
 import type { OpRecord } from "../../shared/operations-model";
@@ -10,6 +10,13 @@ import {
 } from "../../shared/operations-model";
 import { ORDER_YARN_TYPES } from "../../shared/operations-order-composition";
 import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
+import {
+  APPROVED_MACHINE_NAMES,
+  sortMachines,
+} from "../../shared/operations-machines";
+import { canManageProducts } from "../../shared/operations-products";
+import { calculateProductionYarnUsage } from "../../shared/operations-production-calculations";
+import { useAuth } from "../../lib/auth-context";
 import {
   Attachments,
   Button,
@@ -103,7 +110,10 @@ function initialComponents(record: OpRecord, order?: OpRecord): Component[] {
       )
     ) {
       requested.forEach((component) => {
-        if (components.length < 11 && !components.some((item) => item.name === component.name))
+        if (
+          components.length < 11 &&
+          !components.some((item) => item.name === component.name)
+        )
           components.push({
             name: component.name,
             grams: 0,
@@ -208,6 +218,113 @@ function useBatchAction(props: PanelProps) {
     return result;
   }, props.busy);
 }
+const rtl = {
+  direction: "rtl" as const,
+  gap: 10,
+  minWidth: 0,
+  maxWidth: "100%" as const,
+};
+function MachineCompletion(props: PanelProps) {
+  const { user } = useAuth();
+  const action = useBatchAction(props);
+  const [review, setReview] = useState<string[] | null>(null);
+  const registered = props.snapshot.records.filter(
+    (record) => record.kind === "machine",
+  );
+  const missing = APPROVED_MACHINE_NAMES.filter(
+    (name) => !registered.some((record) => record.data.name === name),
+  );
+  const permitted = Boolean(user && canManageProducts(user));
+  if (!missing.length) return null;
+  const confirm = () =>
+    action.perform(async () => {
+      if (!permitted)
+        throw new Error("استكمال المكائن للأدمن أو مدير الإنتاج المخوّل فقط");
+      if (!review || JSON.stringify(review) !== JSON.stringify(missing))
+        throw new Error(
+          "تغيرت قائمة المكائن الناقصة؛ راجع الأسماء مجددًا قبل التأكيد",
+        );
+      const result = await action.issue("machine.syncApproved", {});
+      const added: OpRecord[] = Array.isArray(result?.records)
+        ? result.records
+        : [];
+      const known: OpRecord[] =
+        result?.snapshot?.records ?? result?.state?.records ?? [];
+      if (
+        result?.record?.kind !== "machine" ||
+        !Array.isArray(result?.records) ||
+        !Array.isArray(known) ||
+        !known.some(
+          (item) => item.kind === "machine" && item.id === result.record.id,
+        ) ||
+        added.some(
+          (item) =>
+            item.kind !== "machine" ||
+            !review.includes(item.data?.name) ||
+            !known.some(
+              (saved) =>
+                saved.id === item.id &&
+                saved.kind === "machine" &&
+                saved.data?.name === item.data?.name,
+            ),
+        )
+      )
+        throw new Error(
+          "رد استكمال المكائن غير مكتمل؛ بقيت قائمة المراجعة للتحقق دون افتراض إضافة الأسماء",
+        );
+      setReview(null);
+    }, "تمت مراجعة استكمال الناقص فقط؛ لا حذف ولا إعادة تفعيل. قد يتجاوز الخادم اسمًا له سجل سابق محذوف أو أعيدت تسميته، فلا يفترض إضافة كل أسماء المراجعة.");
+  return (
+    <View style={rtl}>
+      {action.notices}
+      <Notice
+        text={`المكائن المعتمدة غير المسجلة في القائمة المتاحة: ${missing.join("، ")}. لا يمكن اختيارها قبل تسجيلها؛ لا تُعاد تسمية المكائن أو تفعيل المعطلة تلقائيًا.`}
+      />
+      {permitted ? (
+        <Row>
+          <Button
+            title="استكمال قائمة المكائن المعتمدة"
+            secondary
+            disabled={action.disabled}
+            onPress={() => setReview([...missing])}
+          />
+          {review ? (
+            <Button
+              title="تأكيد استكمال قائمة المكائن المعتمدة"
+              disabled={action.disabled}
+              onPress={() => void confirm()}
+            />
+          ) : null}
+          {review ? (
+            <Button
+              title="إلغاء استكمال المكائن"
+              secondary
+              disabled={action.disabled}
+              onPress={() => setReview(null)}
+            />
+          ) : null}
+        </Row>
+      ) : null}
+      {review ? (
+        <Notice
+          tone="warning"
+          text={`مراجعة قبل الإضافة: ${review.join("، ")}. التأكيد يضيف الناقص من الأسماء الـ28 فقط دون حذف أو إعادة تفعيل أي سجل.`}
+        />
+      ) : null}
+    </View>
+  );
+}
+function receivedYarn(record: OpRecord, orderId: string) {
+  return (
+    record.kind === "yarn_request" &&
+    (record.data.materialsWorkflowVersion === 2
+      ? number(record.data.receivedResponseCount) > 0 &&
+        Boolean(record.data.receiveSignature)
+      : number(record.data.receivedGrams) > 0) &&
+    (!record.data.productionOrderId ||
+      record.data.productionOrderId === orderId)
+  );
+}
 function Directory(props: PanelProps) {
   const [machine, setMachine] = useState("");
   const [shift, setShift] = useState("");
@@ -243,8 +360,9 @@ function Directory(props: PanelProps) {
       </Row>
       <Text style={styles.text}>
         المكائن:{" "}
-        {props.snapshot.records
-          .filter((record) => record.kind === "machine")
+        {sortMachines(
+          props.snapshot.records.filter((record) => record.kind === "machine"),
+        )
           .map((record) => record.data.name)
           .join("، ") || "لا توجد مكائن مسجلة"}
       </Text>
@@ -255,13 +373,14 @@ function Directory(props: PanelProps) {
           .map((record) => record.data.name)
           .join("، ") || "لا توجد ورديات مسجلة"}
       </Text>
+      <MachineCompletion {...props} />
     </Card>
   );
 }
 function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   const { snapshot } = props;
   const router = useRouter();
-  const [machineId, setMachineId] = useState("");
+  const [machineIds, setMachineIds] = useState<string[]>([]);
   const [shiftId, setShiftId] = useState("");
   const [products, setProducts] = useState([
     { orderId: props.initialOrderId ?? "", yarnRequestId: "", image: "" },
@@ -283,19 +402,22 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
     initialOrder?.status === "sent" && !orderReceiptIsCurrent(initialOrder);
   const variant = (data: OpRecord["data"]) =>
     JSON.stringify([data.name, data.size, data.color, data.type]);
-  const activeVariants = new Set(
-    snapshot.records
-      .filter(
-        (record) =>
-          record.kind === "batch" &&
-          record.data.machineId === machineId &&
-          record.data.shiftId === shiftId &&
-          riyadhDate(record.data.startedAt || record.createdAt) ===
-            riyadhDate(snapshot.serverTime),
-      )
-      .map((record) => variant(record.data)),
+  const machines = sortMachines(
+    snapshot.records.filter((record) => record.kind === "machine"),
   );
-  const active = activeVariants.size;
+  const activeVariants = (machineId: string) =>
+    new Set(
+      snapshot.records
+        .filter(
+          (record) =>
+            record.kind === "batch" &&
+            record.data.machineId === machineId &&
+            record.data.shiftId === shiftId &&
+            riyadhDate(record.data.startedAt || record.createdAt) ===
+              riyadhDate(snapshot.serverTime),
+        )
+        .map((record) => variant(record.data)),
+    );
   const update = (index: number, field: string, value: string) =>
     setProducts((previous) =>
       previous.map((product, i) =>
@@ -310,63 +432,108 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
     );
   const start = () =>
     action.perform(async () => {
-      requireText(machineId, "الماكينة");
+      if (!machineIds.length) throw new Error("اختر ماكينة واحدة على الأقل");
+      if (
+        new Set(machineIds).size !== machineIds.length ||
+        machineIds.some((id) => !machines.some((machine) => machine.id === id))
+      )
+        throw new Error(
+          "اختر مكائن مسجلة حاليًا فقط؛ لا يمكن استعمال اسم أو معرّف افتراضي",
+        );
       requireText(shiftId, "الوردية");
-      requireSignature(signature);
+      if (
+        !snapshot.records.some(
+          (record) => record.kind === "shift" && record.id === shiftId,
+        )
+      )
+        throw new Error("اختر وردية مسجلة");
+      if (!products.length || products.length > 5)
+        throw new Error("اختر من منتج واحد إلى خمسة منتجات");
       const selected = products.map((product, index) => {
         const order = orders.find((record) => record.id === product.orderId);
         if (!order)
           throw new Error(
             `استلام أمر الإنتاج مطلوب قبل بدء المنتج ${index + 1}؛ اختر أمرًا مرسلًا تم استلام إرساله الحالي من صندوق أوامر الإنتاج`,
           );
+        if (
+          product.yarnRequestId &&
+          !snapshot.records.some(
+            (record) =>
+              record.id === product.yarnRequestId &&
+              receivedYarn(record, order.id),
+          )
+        )
+          throw new Error(
+            `عهدة المنتج ${index + 1} غير مستلمة بإقرار أو غير مرتبطة بأمره`,
+          );
+        if (
+          product.image &&
+          !attachments.some(
+            (item) =>
+              item.key === product.image &&
+              String(item.mime ?? "").startsWith("image/"),
+          )
+        )
+          throw new Error("صورة المنتج يجب أن تكون من المرفقات الخاصة الحالية");
         return { product, order };
       });
       if (
-        new Set([
-          ...activeVariants,
-          ...selected.map(({ order }) => variant(order.data)),
-        ]).size > 5
+        new Set(selected.map(({ order }) => order.id)).size !== selected.length
+      )
+        throw new Error("لا تكرر أمر الإنتاج في المنتجات المحددة");
+      for (const machineId of machineIds) {
+        if (
+          new Set([
+            ...activeVariants(machineId),
+            ...selected.map(({ order }) => variant(order.data)),
+          ]).size > 5
+        )
+          throw new Error(
+            `الحد خمسة أنواع منتجات على الماكينة ${machines.find((machine) => machine.id === machineId)?.data.name} والوردية خلال يوم التشغيل بتوقيت الرياض؛ الخادم هو المرجع النهائي`,
+          );
+      }
+      requireSignature(signature);
+      const result = await action.issue("batch.startGroup", {
+        machineIds,
+        shiftId,
+        products: selected.map(({ product, order }) => ({
+          orderId: order.id,
+          ...(product.yarnRequestId
+            ? { yarnRequestId: product.yarnRequestId }
+            : {}),
+          ...(product.image ? { image: product.image } : {}),
+        })),
+        signature,
+        attachments,
+      });
+      const created: OpRecord[] = Array.isArray(result?.records)
+        ? result.records
+        : [];
+      const expected = machineIds.flatMap((machineId) =>
+        selected.map(({ order }) => ({ machineId, orderId: order.id })),
+      );
+      if (
+        created.length !== expected.length ||
+        new Set(created.map((record) => record.id)).size !== expected.length ||
+        !expected.every(
+          (combination) =>
+            created.filter(
+              (record) =>
+                record.kind === "batch" &&
+                record.status === "running" &&
+                record.data?.machineId === combination.machineId &&
+                record.data?.orderId === combination.orderId &&
+                record.data?.shiftId === shiftId,
+            ).length === 1,
+        )
       )
         throw new Error(
-          "الحد خمسة أنواع منتجات على الماكينة والوردية خلال يوم التشغيل بتوقيت الرياض؛ الخادم هو المرجع النهائي",
+          "رد البدء الجماعي غير مكتمل أو غير مطابق لجميع المكائن والمنتجات؛ احتُفظ بالمدخلات والتوقيع، تحقق من السجلات قبل إعادة المحاولة",
         );
-      // Each selected product is a separate server transaction. Remove completed entries immediately
-      // so a later failure cannot cause an already-created product to be submitted again.
-      let completed = 0;
-      for (const { product, order } of selected) {
-        try {
-          await action.issue("batch.start", {
-            machineId,
-            shiftId,
-            orderId: order.id,
-            yarnRequestId: product.yarnRequestId || undefined,
-            planId: order.data.planId,
-            name: order.data.name,
-            size: order.data.size,
-            color: order.data.color,
-            type: order.data.type,
-            image: product.image || undefined,
-            signature,
-            attachments,
-          });
-        } catch (cause) {
-          throw new Error(
-            `بدأ ${completed} من ${selected.length} منتجات. لم يبدأ المنتج ${completed + 1}: ${cause instanceof Error ? cause.message : String(cause)}`,
-          );
-        }
-        completed++;
-        setProducts((previous) => previous.slice(1));
-      }
       setProducts([{ orderId: "", yarnRequestId: "", image: "" }]);
       setSignature("");
       setAttachments([]);
-    }, "بدأت المنتجات المحفوظة؛ أوقات البداية والباركود من الخادم.");
-  const directory = (kind: "machine" | "shift") => [
-    { label: kind === "machine" ? "اختر ماكينة" : "اختر وردية", value: "" },
-    ...snapshot.records
-      .filter((record) => record.kind === kind)
-      .map((record) => ({ label: record.data.name, value: record.id })),
-  ];
+    }, "بدأت جميع تركيبات المكائن والمنتجات ذريًا؛ أوقات البداية والباركود من الخادم.");
   return (
     <Card title="بدء تشغيل — حتى خمسة منتجات">
       {action.notices}
@@ -391,93 +558,174 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           onPress={() => router.push("/operations/orders")}
         />
       ) : null}
+      <MachineCompletion {...props} />
+      <Text style={styles.title}>المكائن — اختيار متعدد</Text>
+      <View
+        style={{
+          direction: "rtl",
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+          maxWidth: "100%",
+        }}
+        accessibilityLabel="المكائن المسجلة للاختيار المتعدد"
+      >
+        {machines.map((machine) => (
+          <Pressable
+            key={machine.id}
+            accessibilityRole="checkbox"
+            accessibilityLabel={`اختيار الماكينة ${machine.data.name}`}
+            accessibilityState={{
+              checked: machineIds.includes(machine.id),
+              disabled: action.disabled,
+            }}
+            disabled={action.disabled}
+            onPress={() => {
+              if (action.disabled) return;
+              setMachineIds((previous) =>
+                previous.includes(machine.id)
+                  ? previous.filter((id) => id !== machine.id)
+                  : [...previous, machine.id],
+              );
+            }}
+            style={{
+              direction: "rtl",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              minHeight: 44,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: machineIds.includes(machine.id)
+                ? "#237451"
+                : "#DDE5DF",
+              backgroundColor: machineIds.includes(machine.id)
+                ? "#E8F3ED"
+                : "#FFFFFF",
+              maxWidth: "100%",
+            }}
+          >
+            <Text style={styles.text}>
+              {machineIds.includes(machine.id) ? "☑" : "☐"}
+            </Text>
+            <Text
+              style={[styles.text, { writingDirection: "ltr", flexShrink: 1 }]}
+            >
+              {machine.data.name}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
       <Row>
-        <Select
-          label="الماكينة"
-          value={machineId}
-          onChange={setMachineId}
-          options={directory("machine")}
-        />
         <Select
           label="الوردية"
           value={shiftId}
           onChange={setShiftId}
-          options={directory("shift")}
+          options={[
+            { label: "اختر وردية", value: "" },
+            ...snapshot.records
+              .filter((record) => record.kind === "shift")
+              .map((record) => ({ label: record.data.name, value: record.id })),
+          ]}
         />
       </Row>
+      {machines
+        .filter((machine) => machineIds.includes(machine.id))
+        .map((machine) => (
+          <Text key={machine.id} style={styles.muted}>
+            {machine.data.name}: منتجات مسجلة على الماكينة والوردية اليوم:{" "}
+            {activeVariants(machine.id).size} / 5 أنواع؛ بعد الاختيار{" "}
+            {
+              new Set([
+                ...activeVariants(machine.id),
+                ...products.flatMap((product) => {
+                  const order = orders.find(
+                    (record) => record.id === product.orderId,
+                  );
+                  return order ? [variant(order.data)] : [];
+                }),
+              ]).size
+            }{" "}
+            / 5.
+          </Text>
+        ))}
       <Text style={styles.muted}>
-        منتجات مسجلة على الماكينة والوردية اليوم: {active} أنواع. لا تُدخل
-        أوقاتًا؛ الخادم يسجلها تلقائيًا.
+        كل منتج مختار ينفذ على جميع المكائن المحددة في الوردية نفسها، بدفعة
+        مستقلة لكل تركيبة. لا تتضاعف كمية أمر الإنتاج بعدد المكائن؛ الخادم يراجع
+        إجمالي الإنتاج الفعلي. أوقات التشغيل من الخادم.
       </Text>
       {products.map((product, index) => {
         const order = orders.find((record) => record.id === product.orderId);
-        const yarns = snapshot.records.filter(
-          (record) =>
-            record.kind === "yarn_request" &&
-            number(record.data.receivedGrams) > 0 &&
-            (!record.data.productionOrderId ||
-              record.data.productionOrderId === product.orderId),
+        const yarns = snapshot.records.filter((record) =>
+          receivedYarn(record, product.orderId),
         );
         return (
           <View key={index} style={styles.group}>
             <Text style={styles.title}>منتج {index + 1}</Text>
-            <Select
-              label="أمر الإنتاج"
-              value={product.orderId}
-              onChange={(value) => update(index, "orderId", value)}
-              options={[
-                { label: "اختر أمرًا مرسلًا ومستلمًا", value: "" },
-                ...orders.map((record) => ({
-                  label: `${record.reference} · ${orderKindLabel(record.data.orderKind)} · ${record.data.name} · ${record.data.size} · ${record.data.color}`,
-                  value: record.id,
-                })),
-              ]}
-            />
-            {order ? <OrderDetails record={order} snapshot={snapshot} /> : null}
-            <Select
-              label="عهدة خيوط مستلمة مرتبطة"
-              value={product.yarnRequestId}
-              onChange={(value) => update(index, "yarnRequestId", value)}
-              options={[
-                {
-                  label: "لا يحتاج مواد خام من المستودع — إنتاج مباشر",
-                  value: "",
-                },
-                ...yarns.map((record) => ({
-                  label: `${record.reference} · مستلم ${record.data.receivedGrams} جم`,
-                  value: record.id,
-                })),
-              ]}
-            />
-            <Select
-              label="صورة المنتج من المرفقات الخاصة"
-              value={product.image}
-              onChange={(value) => update(index, "image", value)}
-              options={[
-                { label: "بدون صورة", value: "" },
-                ...attachments
-                  .filter((item) =>
-                    String(item.mime ?? "").startsWith("image/"),
-                  )
-                  .map((item) => ({
-                    label: item.name || "صورة مرفوعة",
-                    value: item.key,
+            <Row>
+              <Select
+                label="أمر الإنتاج"
+                value={product.orderId}
+                onChange={(value) => update(index, "orderId", value)}
+                options={[
+                  { label: "اختر أمرًا مرسلًا ومستلمًا", value: "" },
+                  ...orders.map((record) => ({
+                    label: `${record.reference} · ${orderKindLabel(record.data.orderKind)} · ${record.data.name} · ${record.data.size} · ${record.data.color}`,
+                    value: record.id,
                   })),
-              ]}
-            />
-            {products.length > 1 ? (
-              <Button
-                title="إزالة المنتج"
-                secondary
-                danger
-                disabled={action.disabled}
-                onPress={() =>
-                  setProducts((previous) =>
-                    previous.filter((_, i) => i !== index),
-                  )
-                }
+                ]}
               />
-            ) : null}
+              <Select
+                label="عهدة خيوط مستلمة مرتبطة"
+                value={product.yarnRequestId}
+                onChange={(value) => update(index, "yarnRequestId", value)}
+                options={[
+                  {
+                    label: "لا يحتاج مواد خام من المستودع — إنتاج مباشر",
+                    value: "",
+                  },
+                  ...yarns.map((record) => ({
+                    label:
+                      record.data.materialsWorkflowVersion === 2
+                        ? `${record.reference} · رد مستلم بإقرار — ${number(record.data.receivedResponseCount)} جولة`
+                        : `${record.reference} · مستلم ${record.data.receivedGrams} جم`,
+                    value: record.id,
+                  })),
+                ]}
+              />
+              <Select
+                label="صورة المنتج من المرفقات الخاصة"
+                value={product.image}
+                onChange={(value) => update(index, "image", value)}
+                options={[
+                  { label: "بدون صورة", value: "" },
+                  ...attachments
+                    .filter((item) =>
+                      String(item.mime ?? "").startsWith("image/"),
+                    )
+                    .map((item) => ({
+                      label: item.name || "صورة مرفوعة",
+                      value: item.key,
+                    })),
+                ]}
+              />
+              {products.length > 1 ? (
+                <Button
+                  title="إزالة المنتج"
+                  secondary
+                  danger
+                  disabled={action.disabled}
+                  onPress={() =>
+                    setProducts((previous) =>
+                      previous.filter((_, i) => i !== index),
+                    )
+                  }
+                />
+              ) : null}
+            </Row>
+            {order ? <OrderDetails record={order} snapshot={snapshot} /> : null}
           </View>
         );
       })}
@@ -493,20 +741,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             ])
           }
         />
-        <Button
-          title="بدء المنتجات المحددة الآن"
-          disabled={
-            action.disabled ||
-            products.length === 0 ||
-            products.some(
-              (product) =>
-                !orders.some((order) => order.id === product.orderId),
-            )
-          }
-          onPress={() => void start()}
-        />
       </Row>
-      <Signature value={signature} onChange={setSignature} />
       <Attachments
         value={attachments}
         onChange={(values) => {
@@ -524,8 +759,56 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             );
         }}
       />
-      <Notice text="كل منتج سجل مستقل؛ إذا فشل منتج لاحق، تبقى المنتجات التي بدأها الخادم وتُحذف من قائمة البدء فقط لمنع التكرار." />
+      <Notice text="يحفظ البدء جميع المكائن والمنتجات في معاملة واحدة أو لا يحفظ شيئًا؛ تبقى المدخلات والتوقيع عند الخطأ أو الرد الناقص. راجع البيانات ثم وقّع وأكد البدء أخيرًا." />
+      <Signature value={signature} onChange={setSignature} />
+      <Row>
+        <Button
+          title="بدء المنتجات المحددة الآن"
+          disabled={
+            action.disabled ||
+            products.length === 0 ||
+            products.some(
+              (product) =>
+                !orders.some((order) => order.id === product.orderId),
+            )
+          }
+          onPress={() => void start()}
+        />
+      </Row>
     </Card>
+  );
+}
+function WasteSummary({
+  used,
+  waste,
+  rate,
+  historical = false,
+}: {
+  used: unknown;
+  waste: unknown;
+  rate: number | null;
+  historical?: boolean;
+}) {
+  const atLimit = rate !== null && rate === 5;
+  const color =
+    rate === null
+      ? "#66776E"
+      : atLimit
+        ? "#946200"
+        : rate < 5
+          ? "#237451"
+          : "#AA3434";
+  return (
+    <Text accessibilityLiveRegion="polite" style={[styles.text, { color }]}>
+      {historical
+        ? "الخيوط المستخدمة المسجلة بالجرام"
+        : "الخيوط المستخدمة بالجرام — محسوبة آليًا"}
+      : {used == null ? "غير محسوب" : String(used)} · كمية الهدر:{" "}
+      {waste == null ? "غير مسجلة" : String(waste)} جم · نسبة الهدر:{" "}
+      {rate === null
+        ? "غير محسوب — لا مقام موجب مكتمل"
+        : `${rate.toFixed(2)}% — ${atLimit ? "عند الحد 5%" : rate < 5 ? "أقل من الحد 5%" : "يتجاوز الحد 5% — تحذير لا يمنع الحفظ"}`}
+    </Text>
   );
 }
 function BatchCard(props: PanelProps & { record: OpRecord }) {
@@ -540,27 +823,34 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   const hasReusedProfile =
     Array.isArray(record.data.technicalProfile?.components) &&
     record.data.technicalProfile.components.length > 0;
-  const [components, setComponents] = useState<Component[]>(() =>
+  const [components, setComponentsDraft] = useState<Component[]>(() =>
     initialComponents(record, order),
   );
-  const [manufacturing, setManufacturing] = useState(() => {
+  const [manufacturing, setManufacturingDraft] = useState(() => {
     const cost = savedManufacturing(record);
     return cost === null ? "" : String(cost);
   });
-  const [firstPairs, setFirst] = useState(number(record.data.firstPairs));
-  const [secondPairs, setSecond] = useState(number(record.data.secondPairs));
-  const [needles, setNeedles] = useState(number(record.data.needles));
-  const [used, setUsed] = useState(String(record.data.yarnUsedGrams ?? ""));
-  const [waste, setWaste] = useState(String(record.data.wasteGrams ?? ""));
-  const [receiver, setReceiver] = useState(
-    String(record.data.receiverId ?? ""),
+  const [firstPairs, setFirstDraft] = useState(number(record.data.firstPairs));
+  const [secondPairs, setSecondDraft] = useState(
+    number(record.data.secondPairs),
   );
+  const [needles, setNeedlesDraft] = useState(number(record.data.needles));
+  const [waste, setWasteDraft] = useState(String(record.data.wasteGrams ?? ""));
+  const [receiver, setReceiver] = useState("");
   const [signature, setSignature] = useState("");
+  const [signedDraft, setSignedDraft] = useState("");
+  const [finishReview, setFinishReview] = useState<string | null>(null);
   const [editingFinished, setEditingFinished] = useState(false);
   const editBase = useRef(record);
   const action = useBatchAction(props);
-  const [reviewedTechnicalProductVersion, setReviewedTechnicalProductVersion] = useState<number | null>(null);
-  const currentMaster = (snapshot.productCatalog ?? snapshot.records).find(item => item.kind === "product" && item.id === record.data.productId && item.status === "active");
+  const [reviewedTechnicalProductVersion, setReviewedTechnicalProductVersion] =
+    useState<number | null>(null);
+  const currentMaster = (snapshot.productCatalog ?? snapshot.records).find(
+    (item) =>
+      item.kind === "product" &&
+      item.id === record.data.productId &&
+      item.status === "active",
+  );
   const costs = technicalCosts(components, optionalCost(manufacturing));
   const weight = costs.weight;
   const knownComponent = (name: string) =>
@@ -568,52 +858,144 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     ORDER_YARN_TYPES.includes(name as (typeof ORDER_YARN_TYPES)[number]);
   const savedComponents = initialComponents(record, order);
   const savedWeight = technicalCosts(savedComponents, null).weight;
-  const wastePercent =
-    Number(used) > 0 ? (Number(waste || 0) / Number(used)) * 100 : null;
+  const usage = calculateProductionYarnUsage(
+    firstPairs,
+    secondPairs,
+    components,
+    waste.trim() ? Number(waste) : NaN,
+  );
+  const rossoWorkers = stageStaff(snapshot, "rosso").filter(
+    (worker) =>
+      (worker as typeof worker & { isActive?: number }).isActive !== 0,
+  );
+  const draftKey = JSON.stringify([
+    record.version,
+    currentMaster?.version,
+    reviewedTechnicalProductVersion,
+    components,
+    manufacturing,
+    firstPairs,
+    secondPairs,
+    needles,
+    waste,
+  ]);
+  const signatureKey = JSON.stringify([draftKey, receiver]);
+  const reviewing = record.status === "running" && finishReview === draftKey;
+  const invalidateReview = () => {
+    setSignature("");
+    setSignedDraft("");
+    if (finishReview !== null) setFinishReview("invalidated");
+  };
+  const setComponents = (value: React.SetStateAction<Component[]>) => {
+    invalidateReview();
+    setComponentsDraft(value);
+  };
+  const setManufacturing = (value: string) => {
+    invalidateReview();
+    setManufacturingDraft(value);
+  };
+  const setFirst = (value: number) => {
+    invalidateReview();
+    setFirstDraft(value);
+  };
+  const setSecond = (value: number) => {
+    invalidateReview();
+    setSecondDraft(value);
+  };
+  const setNeedles = (value: number) => {
+    invalidateReview();
+    setNeedlesDraft(value);
+  };
+  const setWaste = (value: string) => {
+    invalidateReview();
+    setWasteDraft(value);
+  };
+  const changeReceiver = (value: string) => {
+    setReceiver(value);
+    setSignature("");
+    setSignedDraft("");
+  };
+  const sign = (value: string) => {
+    setSignature(value);
+    setSignedDraft(signatureKey);
+  };
+  const validateFinish = () => {
+    if (
+      ![firstPairs, secondPairs, needles].every(integer) ||
+      firstPairs + secondPairs <= 0
+    )
+      throw new Error(
+        "الأول والثاني والإبر أعداد صحيحة غير سالبة؛ أدخل كمية إنتاج موجبة",
+      );
+    if (
+      !waste.trim() ||
+      [Number(waste)].some((value) => !Number.isFinite(value) || value < 0)
+    )
+      throw new Error(
+        "أدخل وزن الهدر بالجرام؛ القيم أرقام غير سالبة فقط، والاستهلاك يحسب آليًا من أوزان المكونات الفعلية",
+      );
+    if (components.length > 11)
+      throw new Error(
+        "الحد 11 مكونًا؛ راجع الصفوف دون حذف الأوزان المحفوظة تلقائيًا",
+      );
+    components.forEach((component) => {
+      requireText(component.name, "اسم المكون");
+      if (!Number.isFinite(component.grams) || component.grams < 0)
+        throw new Error("وزن المكون يجب أن يكون غير سالب");
+      if (
+        component.unitPricePerKg !== null &&
+        (!Number.isFinite(component.unitPricePerKg) ||
+          component.unitPricePerKg < 0)
+      )
+        throw new Error(
+          "سعر كيلو المكون اختياري؛ عند إدخاله يجب أن يكون رقمًا غير سالب",
+        );
+    });
+    if (manufacturing.trim() && optionalCost(manufacturing) === null)
+      throw new Error(
+        "تكلفة تصنيع الزوج اختيارية؛ عند إدخالها يجب أن تكون رقمًا غير سالب",
+      );
+    if (
+      new Set(components.map((component) => component.name.trim())).size !==
+      components.length
+    )
+      throw new Error("لا تكرر اسم مكون");
+    if (
+      currentMaster &&
+      currentMaster.version !== record.data.technicalProductVersion &&
+      reviewedTechnicalProductVersion !== currentMaster.version
+    )
+      throw new Error(
+        "راجع واعتمد أحدث إصدار فني للمنتج قبل المراجعة والتوقيع النهائي؛ احتُفظ بالمدخلات",
+      );
+  };
+  const reviewFinish = () =>
+    action.perform(async () => {
+      validateFinish();
+      editBase.current = record;
+      setFinishReview(draftKey);
+      setSignature("");
+      setSignedDraft("");
+    }, "راجع الكميات واختر موظف الروسو المستلم، ثم وقّع وأكد التحويل. لم يُحفظ إنهاء أو إرسال بعد.");
   const finish = () =>
     action.perform(async () => {
-      requireSignature(signature);
-      if (
-        ![firstPairs, secondPairs, needles].every(integer) ||
-        firstPairs + secondPairs <= 0
-      )
-        throw new Error(
-          "الأول والثاني والإبر أعداد صحيحة غير سالبة؛ أدخل كمية إنتاج موجبة",
-        );
-      if (
-        !waste.trim() ||
-        [Number(used), Number(waste)].some(
-          (value) => !Number.isFinite(value) || value < 0,
-        )
-      )
-        throw new Error(
-          "أدخل وزن الهدر بالجرام؛ الخيوط المستخدمة اختيارية، والقيم أرقام غير سالبة فقط",
-        );
-      if (components.length > 11) throw new Error("الحد 11 مكونًا؛ راجع الصفوف دون حذف الأوزان المحفوظة تلقائيًا");
-      components.forEach((component) => {
-        requireText(component.name, "اسم المكون");
-        if (!Number.isFinite(component.grams) || component.grams < 0)
-          throw new Error("وزن المكون يجب أن يكون غير سالب");
-        if (
-          component.unitPricePerKg !== null &&
-          (!Number.isFinite(component.unitPricePerKg) ||
-            component.unitPricePerKg < 0)
-        )
+      validateFinish();
+      const atomic = record.status === "running";
+      if (atomic) {
+        if (!reviewing)
           throw new Error(
-            "سعر كيلو المكون اختياري؛ عند إدخاله يجب أن يكون رقمًا غير سالب",
+            "تغيرت البيانات أو إصدار المنتج؛ افتح مراجعة الإنهاء مجددًا",
           );
-      });
-      if (manufacturing.trim() && optionalCost(manufacturing) === null)
+        if (!rossoWorkers.some((worker) => worker.id === Number(receiver)))
+          throw new Error("اختر موظف الروسو المستلم المفعّل");
+      }
+      requireSignature(signature);
+      if (signedDraft !== signatureKey)
         throw new Error(
-          "تكلفة تصنيع الزوج اختيارية؛ عند إدخالها يجب أن تكون رقمًا غير سالب",
+          "تغيرت البيانات أو المستلم أو إصدار المنتج بعد التوقيع؛ راجع ووقّع مجددًا",
         );
-      if (
-        new Set(components.map((component) => component.name.trim())).size !==
-        components.length
-      )
-        throw new Error("لا تكرر اسم مكون");
       const saved = await action.issue(
-        "batch.finish",
+        atomic ? "batch.finishAndSend" : "batch.finish",
         {
           components: components.map((component) => ({
             name: component.name.trim(),
@@ -621,336 +1003,512 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
             unitPricePerKg: component.unitPricePerKg,
           })),
           manufacturingCostPerPair: optionalCost(manufacturing),
-          ...(reviewedTechnicalProductVersion !== null ? { reviewedTechnicalProductVersion } : {}),
+          ...(reviewedTechnicalProductVersion !== null
+            ? { reviewedTechnicalProductVersion }
+            : {}),
           firstPairs,
           secondPairs,
           needles,
-          yarnUsedGrams: Number(used),
+          yarnUsedGrams: usage.yarnUsedGrams ?? 0,
+          yarnUsageCalculation: "production_components",
           wasteGrams: Number(waste),
+          ...(atomic ? { receiverId: Number(receiver) } : {}),
           signature,
         },
         editBase.current,
       );
-      if (saved?.record) editBase.current = saved.record;
+      const confirmed: OpRecord | undefined = saved?.record;
+      if (
+        !confirmed ||
+        confirmed.id !== record.id ||
+        confirmed.kind !== "batch" ||
+        confirmed.version <= editBase.current.version ||
+        confirmed.status !== (atomic ? "sent" : "finished") ||
+        confirmed.data?.firstPairs !== firstPairs ||
+        confirmed.data?.secondPairs !== secondPairs ||
+        confirmed.data?.needles !== needles ||
+        confirmed.data?.wasteGrams !== Number(waste) ||
+        (confirmed.data?.yarnUsedGrams ?? null) !== usage.yarnUsedGrams
+      )
+        throw new Error(
+          "رد حفظ الإنتاج غير مكتمل أو غير مطابق؛ احتُفظ بالمدخلات والتوقيع للتحقق وإعادة المحاولة",
+        );
+      if (atomic) {
+        const known: OpRecord[] = [
+          ...(Array.isArray(saved?.records) ? saved.records : []),
+          ...(saved?.snapshot?.records ?? saved?.state?.records ?? []),
+        ];
+        if (
+          confirmed.data.receiverId !== Number(receiver) ||
+          !known.some(
+            (item) =>
+              item.kind === "stage" &&
+              item.data?.stage === "rosso" &&
+              item.data?.batchId === record.id &&
+              item.assigneeId === Number(receiver) &&
+              item.data?.firstPairs === firstPairs &&
+              item.data?.secondPairs === secondPairs,
+          )
+        )
+          throw new Error(
+            "لم يؤكد الرد عهدة الروسو المرتبطة بالدفعة والموظف المختار؛ احتُفظ بالمدخلات والتوقيع دون افتراض إتمام التحويل",
+          );
+      }
+      editBase.current = confirmed;
       setSignature("");
+      setSignedDraft("");
+      setFinishReview(null);
       setEditingFinished(false);
-    }, "حُفظت كميات الإنتاج؛ تُحفظ نتائج الملف الفني تلقائيًا للمنتج المتوافق عند تسجيل أوزان فعلية. اللقطات التاريخية لا تتغير. اختر موظف الروسو ثم أرسل من السجل المحدث.");
+    }, "حُفظت كميات الإنتاج ونتائج الملف الفني تلقائيًا؛ الدفعة الجارية تُنهى وتُحوّل إلى الروسو في معاملة واحدة، وتعديل المنتهية القديمة يبقى قبل الإرسال.");
   const send = () =>
     action.perform(async () => {
-      requireSignature(signature);
-      if (
-        !stageStaff(snapshot, "rosso").some(
-          (worker) => worker.id === Number(receiver),
-        )
-      )
+      if (!rossoWorkers.some((worker) => worker.id === Number(receiver)))
         throw new Error("اختر موظفًا من الروسو");
-      await action.issue(
+      requireSignature(signature);
+      if (signedDraft !== signatureKey)
+        throw new Error("راجع المستلم ووقّع مجددًا بعد آخر تغيير");
+      const saved = await action.issue(
         "batch.send",
         { receiverId: Number(receiver), signature },
         record,
       );
+      if (
+        saved?.record?.id !== record.id ||
+        saved.record.status !== "sent" ||
+        saved.record.data?.receiverId !== Number(receiver)
+      )
+        throw new Error(
+          "رد إرسال الإنتاج غير مكتمل؛ احتُفظ بالمدخلات والتوقيع",
+        );
       setSignature("");
+      setSignedDraft("");
     });
   return (
     <Card title={`إنتاج ${record.reference}`}>
-      <Header record={record} snapshot={snapshot} />
-      {action.notices}
-      <Text style={styles.text}>
-        {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
-        {record.data.type}
-      </Text>
-      <Text style={styles.muted}>
-        الماكينة:{" "}
-        {snapshot.records.find((item) => item.id === record.data.machineId)
-          ?.data.name ?? record.data.machineId}{" "}
-        · الوردية:{" "}
-        {snapshot.records.find((item) => item.id === record.data.shiftId)?.data
-          .name ?? record.data.shiftId}
-      </Text>
-      <Text style={styles.muted}>
-        بداية: {time(record.data.startedAt)} · نهاية:{" "}
-        {time(record.data.endedAt)}
-      </Text>
-      {currentMaster && currentMaster.version !== record.data.technicalProductVersion && (record.status === "running" || editingFinished) ? (
-        <View style={styles.group}>
-          <Notice text={`ملف المنتج أصبح بالإصدار ${currentMaster.version}، وهذه الدفعة بدأت بالإصدار ${record.data.technicalProductVersion ?? "غير مسجل"}. راجع أحدث ملف قبل اعتماد نتائجك؛ لن تُستبدل أوزان المسودة تلقائيًا.`} tone="warning" />
-          <TechnicalSummary components={currentMaster.data.technicalProfile?.components ?? []} manufacturing={currentMaster.data.technicalProfile?.manufacturingCostPerPair ?? null} />
-          <Button title="مراجعة واعتماد أحدث إصدار فني لهذه الدفعة" secondary disabled={action.disabled} onPress={() => { setReviewedTechnicalProductVersion(currentMaster.version); setSignature(""); }} />
-          {reviewedTechnicalProductVersion === currentMaster.version ? <Text style={styles.muted}>تمت مراجعة الإصدار الحالي؛ أضف توقيعًا جديدًا لحفظ نتائج هذه الدفعة.</Text> : null}
-        </View>
-      ) : null}
-      <Text style={styles.text} selectable>
-        باركود التتبع الثابت: {record.data.barcode}
-      </Text>
-      <ProductImage value={record.data.image} />
-      <Text style={styles.muted}>
-        {hasSavedComponents
-          ? "المكونات محفوظة في هذه الدفعة؛ لا تُستبدل بتحديثات دليل المنتجات. الملف الفني المحفوظ يظهر بالأوزان والأسعار الفعلية."
-          : hasReusedProfile
-            ? "أُعيد استخدام الملف الفني المحفوظ عند بدء هذه الدفعة؛ الأوزان والأسعار قابلة للتحديث الفعلي."
-            : "لا توجد أوزان فعلية محفوظة؛ نسب الأمر المطلوبة لا تُحوّل تلقائيًا إلى جرامات."}
-        {record.data.technicalProductVersion != null
-          ? ` · إصدار المنتج الفني: ${record.data.technicalProductVersion}`
-          : ""}
-        {record.data.productVersion != null
-          ? ` · إصدار لقطة المنتج: ${record.data.productVersion}`
-          : ""}
-      </Text>
-      {requested.length ? (
-        <Text style={styles.muted}>
-          تركيب الأمر المطلوب (للقراءة فقط):{" "}
-          {requested
-            .map((component) => `${component.name} ${component.percentage}%`)
-            .join(" + ")}
+      <View style={rtl}>
+        <Header record={record} snapshot={snapshot} />
+        {action.notices}
+        <Text style={styles.title}>بيان كميات الإنتاج</Text>
+        {record.status === "running" || editingFinished ? (
+          <>
+            <Row>
+              <Quantity
+                label="النخب الأول"
+                value={firstPairs}
+                onChange={setFirst}
+              />
+              <Quantity
+                label="النخب الثاني"
+                value={secondPairs}
+                onChange={setSecond}
+              />
+              <Field
+                label="إبر تالفة أثناء الإنتاج"
+                value={String(Number.isNaN(needles) ? "" : needles)}
+                onChange={(value) =>
+                  setNeedles(value.trim() ? Number(value) : NaN)
+                }
+                keyboardType="number-pad"
+              />
+              <Field
+                label="الهدر بالجرام"
+                value={waste}
+                onChange={setWaste}
+                keyboardType="decimal-pad"
+              />
+            </Row>
+            <Text style={styles.text}>
+              الإنتاج: {pairsText(firstPairs + secondPairs)}
+            </Text>
+            <WasteSummary
+              used={usage.yarnUsedGrams}
+              waste={waste.trim() || null}
+              rate={usage.wastePercent}
+            />
+            <Text style={styles.muted}>
+              الاستهلاك الآلي = (أزواج النخب الأول + أزواج النخب الثاني) × مجموع
+              أوزان مكونات الزوج الفعلية + الهدر. النخب الثاني إنتاج وليس هدرًا؛
+              دون وزن زوج فعلي مكتمل لا يحسب الاستهلاك أو النسبة، ولا تستخدم نسب
+              الأمر أو صرف المواد كمقام.
+            </Text>
+          </>
+        ) : (
+          <>
+            <Text style={styles.text}>
+              النخب الأول: {pairsText(number(record.data.firstPairs))} · النخب
+              الثاني: {pairsText(number(record.data.secondPairs))} · إبر تالفة
+              أثناء الإنتاج: {number(record.data.needles)}
+            </Text>
+            <WasteSummary
+              historical
+              used={record.data.yarnUsedGrams}
+              waste={record.data.wasteGrams}
+              rate={
+                record.data.wastePercentage == null ||
+                !Number.isFinite(Number(record.data.wastePercentage))
+                  ? null
+                  : Number(record.data.wastePercentage)
+              }
+            />
+          </>
+        )}
+        <Text style={styles.text}>
+          {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
+          {record.data.type}
         </Text>
-      ) : null}
-      {record.status === "finished" ? (
-        <Row>
-          <Button
-            title={
-              editingFinished
-                ? "إلغاء تعديل الكميات"
-                : "تعديل الكميات والمكونات قبل الإرسال"
-            }
-            secondary
-            disabled={action.disabled}
-            onPress={() => {
-              if (!editingFinished) editBase.current = record;
-              setEditingFinished(!editingFinished);
-            }}
-          />
+        <Text style={styles.muted}>
+          الماكينة:{" "}
+          {snapshot.records.find((item) => item.id === record.data.machineId)
+            ?.data.name ?? record.data.machineId}{" "}
+          · الوردية:{" "}
+          {snapshot.records.find((item) => item.id === record.data.shiftId)
+            ?.data.name ?? record.data.shiftId}
+        </Text>
+        <Text style={styles.muted}>
+          بداية: {time(record.data.startedAt)} · نهاية:{" "}
+          {time(record.data.endedAt)}
+        </Text>
+        {currentMaster &&
+        currentMaster.version !== record.data.technicalProductVersion &&
+        (record.status === "running" || editingFinished) ? (
+          <View style={styles.group}>
+            <Notice
+              text={`ملف المنتج أصبح بالإصدار ${currentMaster.version}، وهذه الدفعة بدأت بالإصدار ${record.data.technicalProductVersion ?? "غير مسجل"}. راجع أحدث ملف قبل اعتماد نتائجك؛ لن تُستبدل أوزان المسودة تلقائيًا.`}
+              tone="warning"
+            />
+            <TechnicalSummary
+              components={currentMaster.data.technicalProfile?.components ?? []}
+              manufacturing={
+                currentMaster.data.technicalProfile?.manufacturingCostPerPair ??
+                null
+              }
+            />
+            <Row>
+              <Button
+                title="مراجعة واعتماد أحدث إصدار فني لهذه الدفعة"
+                secondary
+                disabled={action.disabled}
+                onPress={() => {
+                  setReviewedTechnicalProductVersion(currentMaster.version);
+                  setFinishReview(null);
+                  setSignature("");
+                  setSignedDraft("");
+                }}
+              />
+            </Row>
+            {reviewedTechnicalProductVersion === currentMaster.version ? (
+              <Text style={styles.muted}>
+                تمت مراجعة الإصدار الحالي؛ أضف توقيعًا جديدًا لحفظ نتائج هذه
+                الدفعة.
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+        <Text style={styles.text} selectable>
+          باركود التتبع الثابت: {record.data.barcode}
+        </Text>
+        <ProductImage value={record.data.image} />
+        <Text style={styles.muted}>
+          {hasSavedComponents
+            ? "المكونات محفوظة في هذه الدفعة؛ لا تُستبدل بتحديثات دليل المنتجات. الملف الفني المحفوظ يظهر بالأوزان والأسعار الفعلية."
+            : hasReusedProfile
+              ? "أُعيد استخدام الملف الفني المحفوظ عند بدء هذه الدفعة؛ الأوزان والأسعار قابلة للتحديث الفعلي."
+              : "لا توجد أوزان فعلية محفوظة؛ نسب الأمر المطلوبة لا تُحوّل تلقائيًا إلى جرامات."}
+          {record.data.technicalProductVersion != null
+            ? ` · إصدار المنتج الفني: ${record.data.technicalProductVersion}`
+            : ""}
+          {record.data.productVersion != null
+            ? ` · إصدار لقطة المنتج: ${record.data.productVersion}`
+            : ""}
+        </Text>
+        {requested.length ? (
           <Text style={styles.muted}>
-            التعديل موثّق بإصدار جديد؛ البداية والنهاية الأصليتان والباركود لا
-            تتغير.
+            تركيب الأمر المطلوب (للقراءة فقط):{" "}
+            {requested
+              .map((component) => `${component.name} ${component.percentage}%`)
+              .join(" + ")}
           </Text>
-        </Row>
-      ) : null}
-      {record.status === "running" || editingFinished ? (
-        <>
-          <Text style={styles.title}>
-            مكونات الزوج — الوزن الفعلي والنسبة الفعلية والتكلفة
-          </Text>
-          {components.map((component, index) => (
-            <View key={index} style={styles.group}>
-              <Row>
-                {!knownComponent(component.name) ? (
+        ) : null}
+        {record.status === "finished" ? (
+          <Row>
+            <Button
+              title={
+                editingFinished
+                  ? "إلغاء تعديل الكميات"
+                  : "تعديل الكميات والمكونات قبل الإرسال"
+              }
+              secondary
+              disabled={action.disabled}
+              onPress={() => {
+                if (!editingFinished) editBase.current = record;
+                setEditingFinished(!editingFinished);
+                setSignature("");
+                setSignedDraft("");
+                setFinishReview(null);
+              }}
+            />
+            <Text style={styles.muted}>
+              التعديل موثّق بإصدار جديد؛ البداية والنهاية الأصليتان والباركود لا
+              تتغير.
+            </Text>
+          </Row>
+        ) : null}
+        {record.status === "running" || editingFinished ? (
+          <>
+            <Text style={styles.title}>
+              مكونات الزوج — الوزن الفعلي والنسبة الفعلية والتكلفة
+            </Text>
+            {components.map((component, index) => (
+              <View key={index} style={styles.group}>
+                <Row>
+                  {!knownComponent(component.name) ? (
+                    <Field
+                      label="مكون إضافي"
+                      value={component.name}
+                      onChange={(value) =>
+                        setComponents((previous) =>
+                          previous.map((item, i) =>
+                            i === index ? { ...item, name: value } : item,
+                          ),
+                        )
+                      }
+                    />
+                  ) : (
+                    <Text style={styles.text}>{component.name}</Text>
+                  )}
+                  {requested.some((item) => item.name === component.name) ? (
+                    <Text style={styles.muted}>
+                      النسبة المطلوبة:{" "}
+                      {
+                        requested.find((item) => item.name === component.name)
+                          ?.percentage
+                      }
+                      % (للقراءة فقط)
+                    </Text>
+                  ) : null}
                   <Field
-                    label="مكون إضافي"
-                    value={component.name}
+                    label="وزن المكون بالجرام"
+                    value={String(
+                      Number.isNaN(component.grams)
+                        ? ""
+                        : component.grams || "",
+                    )}
+                    keyboardType="decimal-pad"
                     onChange={(value) =>
                       setComponents((previous) =>
                         previous.map((item, i) =>
-                          i === index ? { ...item, name: value } : item,
+                          i === index
+                            ? { ...item, grams: Number(value) }
+                            : item,
                         ),
                       )
                     }
                   />
-                ) : (
-                  <Text style={styles.text}>{component.name}</Text>
-                )}
-                {requested.some((item) => item.name === component.name) ? (
-                  <Text style={styles.muted}>
-                    النسبة المطلوبة:{" "}
-                    {
-                      requested.find((item) => item.name === component.name)
-                        ?.percentage
+                  <Field
+                    label="سعر الكيلو للمكون (ر.س — اختياري)"
+                    value={
+                      component.unitPricePerKg === null
+                        ? ""
+                        : String(component.unitPricePerKg)
                     }
-                    % (للقراءة فقط)
-                  </Text>
-                ) : null}
-                <Field
-                  label="وزن المكون بالجرام"
-                  value={String(
-                    Number.isNaN(component.grams) ? "" : component.grams || "",
-                  )}
-                  keyboardType="decimal-pad"
-                  onChange={(value) =>
-                    setComponents((previous) =>
-                      previous.map((item, i) =>
-                        i === index ? { ...item, grams: Number(value) } : item,
-                      ),
-                    )
-                  }
-                />
-                <Field
-                  label="سعر الكيلو للمكون (ر.س — اختياري)"
-                  value={
-                    component.unitPricePerKg === null
-                      ? ""
-                      : String(component.unitPricePerKg)
-                  }
-                  keyboardType="decimal-pad"
-                  onChange={(value) =>
-                    setComponents((previous) =>
-                      previous.map((item, i) =>
-                        i === index
-                          ? {
-                              ...item,
-                              unitPricePerKg: value.trim()
-                                ? Number(value)
-                                : null,
-                            }
-                          : item,
-                      ),
-                    )
-                  }
-                />
-                <Text style={styles.text}>
-                  النسبة الفعلية:{" "}
-                  {weight !== null && weight > 0
-                    ? `${((component.grams / weight) * 100).toFixed(2)}%`
-                    : "غير محسوبة"}
-                </Text>
-                {!knownComponent(component.name) ? (
-                  <Button
-                    title="حذف الإضافي"
-                    danger
-                    secondary
-                    disabled={action.disabled}
-                    onPress={() =>
+                    keyboardType="decimal-pad"
+                    onChange={(value) =>
                       setComponents((previous) =>
-                        previous.filter((_, i) => i !== index),
+                        previous.map((item, i) =>
+                          i === index
+                            ? {
+                                ...item,
+                                unitPricePerKg: value.trim()
+                                  ? Number(value)
+                                  : null,
+                              }
+                            : item,
+                        ),
                       )
                     }
                   />
-                ) : null}
-              </Row>
-            </View>
-          ))}
-          <Button
-            title="إضافة مكون — 11 مكونًا كحد أقصى"
-            secondary
-            disabled={action.disabled || components.length >= 11}
-            onPress={() =>
-              setComponents((previous) => [
-                ...previous,
-                { name: "", grams: 0, unitPricePerKg: null },
-              ])
-            }
-          />
-          <Field
-            label="تكلفة تصنيع الزوج (ر.س — اختياري)"
-            value={manufacturing}
-            onChange={setManufacturing}
-            keyboardType="decimal-pad"
-          />
-          <TechnicalSummary
-            components={components}
-            manufacturing={optionalCost(manufacturing)}
-          />
-          <Notice text="عند إنهاء التشغيل بأوزان فعلية يحفظ الخادم الأوزان والأسعار تلقائيًا في الملف الفني للمنتج المرتبط المتوافق، دون تغيير أوامر الإنتاج أو الدفعات التاريخية." />
-          <Row>
-            <Quantity
-              label="أزواج أول"
-              value={firstPairs}
-              onChange={setFirst}
-            />
-            <Quantity
-              label="أزواج ثانٍ"
-              value={secondPairs}
-              onChange={setSecond}
-            />
-            <Field
-              label="عدد الإبر — عدد صحيح"
-              value={String(needles)}
-              onChange={(value) => setNeedles(Number(value))}
-              keyboardType="number-pad"
-            />
-            <Field
-              label="الخيوط المستخدمة بالجرام (اختياري)"
-              value={used}
-              onChange={setUsed}
-              keyboardType="decimal-pad"
-            />
-            <Field
-              label="الهدر بالجرام"
-              value={waste}
-              onChange={setWaste}
-              keyboardType="decimal-pad"
-            />
-          </Row>
-          <Text style={styles.text}>
-            الإنتاج: {pairsText(firstPairs + secondPairs)} · الهدر:{" "}
-            {wastePercent === null
-              ? "غير محسوب — لا مقام موجب"
-              : `${wastePercent.toFixed(2)}%`}
-          </Text>
-          {wastePercent !== null && wastePercent > 5 ? (
-            <Notice
-              text="تحذير: الهدر يتجاوز 5%. تبقى القيمة كما أُدخلت ولا يُمنع حفظها بسبب التحذير."
-              tone="warning"
-            />
-          ) : null}
-          <Signature value={signature} onChange={setSignature} />
-          <Button
-            title={
-              record.status === "finished"
-                ? "حفظ تعديل الكميات والمكونات"
-                : "حفظ الكميات وإنهاء التشغيل الآن"
-            }
-            disabled={action.disabled}
-            onPress={() => void finish()}
-          />
-        </>
-      ) : (
-        <>
-          <TechnicalSummary
-            components={savedComponents}
-            manufacturing={savedManufacturing(record)}
-          />
-          {savedComponents.map((component, index) => {
-            return (
-              <Text key={index} style={styles.text}>
-                {component.name} · الوزن الفعلي: {component.grams} جم · النسبة
-                الفعلية:{" "}
-                {savedWeight !== null && savedWeight > 0
-                  ? `${((component.grams / savedWeight) * 100).toFixed(2)}%`
-                  : "غير محسوبة"}{" "}
-                · سعر الكيلو: {costText(component.unitPricePerKg)}
-                {requested.some((item) => item.name === component.name)
-                  ? ` · النسبة المطلوبة: ${requested.find((item) => item.name === component.name)?.percentage}%`
-                  : ""}
-              </Text>
-            );
-          })}
-          <Text style={styles.text}>
-            أول: {pairsText(number(record.data.firstPairs))} · ثانٍ:{" "}
-            {pairsText(number(record.data.secondPairs))} · إبر:{" "}
-            {number(record.data.needles)}
-          </Text>
-          <Text style={styles.text}>
-            الخيوط المستخدمة {record.data.yarnUsedGrams ?? "—"} جم · هدر{" "}
-            {record.data.wasteGrams ?? "—"} جم ·{" "}
-            {record.data.wastePercentage == null
-              ? "النسبة غير محسوبة"
-              : `${number(record.data.wastePercentage).toFixed(2)}%`}
-          </Text>
-          {record.data.wasteWarning ? (
-            <Notice text="الهدر المسجل يتجاوز 5%." tone="warning" />
-          ) : null}
-          {record.status === "finished" ? (
-            <>
-              <Select
-                label="موظف الروسو المستلم"
-                value={receiver}
-                onChange={setReceiver}
-                options={workerOptions(stageStaff(snapshot, "rosso"))}
-              />
-              <Signature value={signature} onChange={setSignature} />
+                  <Text style={styles.text}>
+                    النسبة الفعلية:{" "}
+                    {weight !== null && weight > 0
+                      ? `${((component.grams / weight) * 100).toFixed(2)}%`
+                      : "غير محسوبة"}
+                  </Text>
+                  {!knownComponent(component.name) ? (
+                    <Button
+                      title="حذف الإضافي"
+                      danger
+                      secondary
+                      disabled={action.disabled}
+                      onPress={() =>
+                        setComponents((previous) =>
+                          previous.filter((_, i) => i !== index),
+                        )
+                      }
+                    />
+                  ) : null}
+                </Row>
+              </View>
+            ))}
+            <Row>
               <Button
-                title="إرسال الإنتاج إلى الروسو"
-                disabled={action.disabled}
-                onPress={() => void send()}
+                title="إضافة مكون — 11 مكونًا كحد أقصى"
+                secondary
+                disabled={action.disabled || components.length >= 11}
+                onPress={() =>
+                  setComponents((previous) => [
+                    ...previous,
+                    { name: "", grams: 0, unitPricePerKg: null },
+                  ])
+                }
               />
-            </>
-          ) : (
-            <Text style={styles.muted}>
-              الإنتاج أُرسل؛ تابع الاستلام من صندوق مراحل التصنيع.
-            </Text>
-          )}
-        </>
-      )}
-      <RecordPrint record={record} snapshot={snapshot} disabled={props.busy} />
+              <Field
+                label="تكلفة تصنيع الزوج (ر.س — اختياري)"
+                value={manufacturing}
+                onChange={setManufacturing}
+                keyboardType="decimal-pad"
+              />
+            </Row>
+            <TechnicalSummary
+              components={components}
+              manufacturing={optionalCost(manufacturing)}
+            />
+            <Notice text="عند إنهاء التشغيل بأوزان فعلية يحفظ الخادم الأوزان والأسعار تلقائيًا في الملف الفني للمنتج المرتبط المتوافق، دون تغيير أوامر الإنتاج أو الدفعات التاريخية." />
+            {record.status === "running" ? (
+              <Row>
+                <Button
+                  title="حفظ الكميات وإنهاء التشغيل الآن"
+                  disabled={action.disabled}
+                  onPress={() => void reviewFinish()}
+                />
+              </Row>
+            ) : null}
+            {finishReview !== null &&
+            !reviewing &&
+            record.status === "running" ? (
+              <Notice
+                tone="warning"
+                text="تغيرت الكميات أو المكونات أو إصدار المنتج؛ ألغيت صلاحية التأكيد السابق. افتح مراجعة الإنهاء ووقّع مجددًا دون فقد المدخلات."
+              />
+            ) : null}
+            {reviewing ? (
+              <View style={styles.group}>
+                <Notice
+                  tone="warning"
+                  text={`مراجعة إنهاء الدفعة ${record.reference}: النخب الأول ${firstPairs} زوج، النخب الثاني ${secondPairs} زوج، إبر تالفة ${needles}، الهدر ${waste} جم. لن ينفذ الحفظ أو التحويل إلا بالتأكيد الأخير.`}
+                />
+                <Row>
+                  <Select
+                    label="موظف الروسو المستلم"
+                    value={receiver}
+                    onChange={changeReceiver}
+                    options={workerOptions(
+                      rossoWorkers,
+                      "اختر موظف الروسو المستلم",
+                    )}
+                  />
+                  <Button
+                    title="إلغاء مراجعة إنهاء التشغيل"
+                    secondary
+                    disabled={action.disabled}
+                    onPress={() => {
+                      setFinishReview(null);
+                      setSignature("");
+                      setSignedDraft("");
+                    }}
+                  />
+                </Row>
+                {!rossoWorkers.length ? (
+                  <Notice
+                    tone="warning"
+                    text="لا يوجد موظف روسو مفعّل متاح؛ لا يمكن إنهاء التشغيل دون اختيار مستلم فعلي."
+                  />
+                ) : null}
+                <Signature
+                  value={signedDraft === signatureKey ? signature : ""}
+                  onChange={sign}
+                />
+                <Row>
+                  <Button
+                    title="تأكيد إنهاء التشغيل والتحويل إلى الروسو"
+                    disabled={action.disabled}
+                    onPress={() => void finish()}
+                  />
+                </Row>
+              </View>
+            ) : record.status === "finished" ? (
+              <>
+                <Notice text="مراجعة تعديل دفعة منتهية قديمة: راجع الكميات والمكونات والاستهلاك الآلي ثم وقّع للحفظ فقط؛ لا يُنشأ تحويل إلى الروسو من زر التعديل." />
+                <Signature
+                  value={signedDraft === signatureKey ? signature : ""}
+                  onChange={sign}
+                />
+                <Row>
+                  <Button
+                    title="حفظ تعديل الكميات والمكونات"
+                    disabled={action.disabled}
+                    onPress={() => void finish()}
+                  />
+                </Row>
+              </>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <TechnicalSummary
+              components={savedComponents}
+              manufacturing={savedManufacturing(record)}
+            />
+            {savedComponents.map((component, index) => {
+              return (
+                <Text key={index} style={styles.text}>
+                  {component.name} · الوزن الفعلي: {component.grams} جم · النسبة
+                  الفعلية:{" "}
+                  {savedWeight !== null && savedWeight > 0
+                    ? `${((component.grams / savedWeight) * 100).toFixed(2)}%`
+                    : "غير محسوبة"}{" "}
+                  · سعر الكيلو: {costText(component.unitPricePerKg)}
+                  {requested.some((item) => item.name === component.name)
+                    ? ` · النسبة المطلوبة: ${requested.find((item) => item.name === component.name)?.percentage}%`
+                    : ""}
+                </Text>
+              );
+            })}
+            {record.status === "finished" ? (
+              <>
+                <Row>
+                  <Select
+                    label="موظف الروسو المستلم"
+                    value={receiver}
+                    onChange={changeReceiver}
+                    options={workerOptions(rossoWorkers)}
+                  />
+                </Row>
+                <Notice text="راجع موظف الروسو المستلم ثم وقّع وأكد إرسال الدفعة القديمة المنتهية؛ لا يعاد إنهاؤها أو تغيير كمياتها عند الإرسال." />
+                <Signature
+                  value={signedDraft === signatureKey ? signature : ""}
+                  onChange={sign}
+                />
+                <Row>
+                  <Button
+                    title="إرسال الإنتاج إلى الروسو"
+                    disabled={action.disabled}
+                    onPress={() => void send()}
+                  />
+                </Row>
+              </>
+            ) : (
+              <Text style={styles.muted}>
+                الإنتاج أُرسل؛ تابع الاستلام من صندوق مراحل التصنيع.
+              </Text>
+            )}
+          </>
+        )}
+        <RecordPrint
+          record={record}
+          snapshot={snapshot}
+          disabled={props.busy}
+        />
+      </View>
     </Card>
   );
 }
@@ -974,12 +1532,15 @@ export function BatchPanel(props: PanelProps) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const options = (kind: string) => [
     { label: "الكل", value: "" },
-    ...props.snapshot.records
-      .filter((record) => record.kind === kind)
-      .map((record) => ({ label: record.data.name, value: record.id })),
+    ...(kind === "machine"
+      ? sortMachines(
+          props.snapshot.records.filter((record) => record.kind === kind),
+        )
+      : props.snapshot.records.filter((record) => record.kind === kind)
+    ).map((record) => ({ label: record.data.name, value: record.id })),
   ];
   return (
-    <View style={styles.panel}>
+    <View style={[styles.panel, { direction: "rtl" }]}>
       <Row>
         <Button
           title={open ? "إخفاء البدء" : "بدء إنتاج جديد"}

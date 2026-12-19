@@ -66,7 +66,9 @@ function harness(initial = EMPTY_OP_STATE()) {
       data,
       ...(current ? { id: current.id, version: current.version } : {}),
     };
-    const result = applyCommand(state, command, actor, at);
+    const result = applyCommand(state, command, actor, at, {
+      staff: [admin, production, { ...store, role: "manager" }],
+    });
     state = result.state;
     return result.record!;
   };
@@ -108,7 +110,12 @@ function setupBatch(
   const machine = h.run("machine.save", { name: "M1" }),
     shift = h.run("shift.save", { name: "وردية 1" });
   const order = h.run("order.save", orderData(type), undefined, production);
-  h.run("order.send", { signature, assigneeId: production.id }, order, production);
+  h.run(
+    "order.send",
+    { signature, assigneeId: production.id },
+    order,
+    production,
+  );
   h.run("order.receive", { signature }, order, production);
   const batch = h.run(
     "batch.start",
@@ -292,28 +299,58 @@ describe("operations engine", () => {
   );
   it("tracks yarn partial issue, one automatic purchase, receiving increments and later full issue", () => {
     const h = harness();
+    const order = h.run(
+      "order.submit",
+      { ...orderData(), assigneeId: production.id },
+      undefined,
+      production,
+    );
+    h.run("order.receive", { signature }, order, production);
     const yarn = h.run(
       "yarn.save",
       {
+        productionOrderId: order.id,
+        warehouseManagerId: store.id,
+        notes: "طلب المواد",
         lines: [{ name: "قطن", number: "30", color: "أبيض", grams: 100 }],
         signature,
       },
       undefined,
       production,
     );
-    h.run("yarn.send", { signature }, yarn, production);
+    h.run("yarn.send", { notes: "إرسال", signature }, yarn, production);
+    h.run("yarn.warehouseReceive", { notes: "استلام", signature }, yarn, {
+      ...store,
+      role: "manager",
+    });
     h.run(
       "yarn.issue",
-      { lines: [{ issuedGrams: 40 }], mode: "partial", signature },
+      {
+        lines: [{ index: 0, issuedGrams: 40 }],
+        mode: "partial",
+        notes: "صرف جزئي",
+        shortageDueAt: "2090-01-01T10:00:00Z",
+        signature,
+      },
       yarn,
-      store,
+      { ...store, role: "manager" },
     );
-    h.run("yarn.receive", { signature }, yarn, production);
+    h.run(
+      "yarn.receive",
+      { notes: "استلام الإنتاج", signature },
+      yarn,
+      production,
+    );
     expect(
       h.state.records.find((r) => r.id === yarn.id)?.data.receivedGrams,
     ).toBe(40);
     expect(() =>
-      h.run("yarn.receive", { signature }, yarn, production),
+      h.run(
+        "yarn.receive",
+        { notes: "استلام الإنتاج", signature },
+        yarn,
+        production,
+      ),
     ).toThrow();
     expect(
       h.state.records.filter((r) => r.kind === "purchase_request"),
@@ -322,17 +359,29 @@ describe("operations engine", () => {
       h.state.records.find((r) => r.kind === "purchase_request")?.data.lines[0]
         .missingGrams,
     ).toBe(60);
-    h.run("yarn.send", { signature }, yarn, production);
+    expect(() =>
+      h.run("yarn.send", { notes: "تذكير", signature }, yarn, production),
+    ).toThrow();
     expect(h.state.records.find((r) => r.id === yarn.id)?.status).toBe(
       "partial",
     );
     h.run(
       "yarn.issue",
-      { lines: [{ issuedGrams: 60 }], mode: "full", signature },
+      {
+        lines: [{ index: 0, issuedGrams: 60 }],
+        mode: "full",
+        notes: "صرف كامل",
+        signature,
+      },
       yarn,
-      store,
+      { ...store, role: "manager" },
     );
-    h.run("yarn.receive", { signature }, yarn, production);
+    h.run(
+      "yarn.receive",
+      { notes: "استلام الإنتاج", signature },
+      yarn,
+      production,
+    );
     expect(h.state.records.find((r) => r.id === yarn.id)?.status).toBe(
       "received",
     );
@@ -694,7 +743,7 @@ describe("operations engine", () => {
     for (let i = 0; i < 6; i++) {
       const order = h.run("order.save", { ...orderData(), name: `منتج-${i}` });
       h.run("order.send", { signature, assigneeId: admin.id }, order);
-    h.run("order.receive", { signature }, order);
+      h.run("order.receive", { signature }, order);
       if (i === 5) {
         sixth = order;
         break;
@@ -953,9 +1002,19 @@ describe("operations engine", () => {
     expect(sale.data.invoicedAmount).toBeUndefined();
     expect(sale.data.approvedAt).toBeUndefined();
     expect(sale.data.lines[0].deliveredPairs).toBe(0);
+    const order = h.run(
+      "order.submit",
+      { ...orderData(), assigneeId: production.id },
+      undefined,
+      production,
+    );
+    h.run("order.receive", { signature }, order, production);
     const yarn = h.run(
       "yarn.save",
       {
+        productionOrderId: order.id,
+        warehouseManagerId: store.id,
+        notes: "طلب",
         lines: [
           {
             name: "قطن",
@@ -972,7 +1031,7 @@ describe("operations engine", () => {
       undefined,
       production,
     );
-    expect(yarn.data.receivedGrams).toBeUndefined();
+    expect(yarn.data.receivedGrams).toBe(0);
     expect(yarn.data.lines[0].issuedGrams).toBe(0);
   });
   it("protects active production orders from post-effect corrections", () => {
@@ -1638,16 +1697,31 @@ describe("confirmed correction and identity acceptance", () => {
         order,
       ),
     ).toThrow();
-    const yarn = h.run(
-      "yarn.save",
-      {
-        lines: [{ name: "قطن", number: "30", color: "أبيض", grams: 100 }],
+    const yarn: OpRecord = {
+      id: "op-999-1",
+      kind: "yarn_request",
+      reference: "YARN-LEGACY",
+      status: "sent",
+      version: 1,
+      ownerId: production.id,
+      assigneeId: null,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      data: {
+        lines: [
+          {
+            name: "قطن",
+            number: "30",
+            color: "أبيض",
+            grams: 100,
+            issuedGrams: 0,
+          },
+        ],
         signature,
       },
-      undefined,
-      production,
-    );
-    h.run("yarn.send", { signature }, yarn, production);
+    };
+    h.state.records.push(yarn);
+
     h.run(
       "yarn.issue",
       { lines: [{ issuedGrams: 40 }], mode: "partial", signature },

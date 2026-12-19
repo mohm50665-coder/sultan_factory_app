@@ -2591,3 +2591,36 @@ describe("تدقيق دورات التعطيل وإعادة التفعيل ال�
     });
   });
 });
+
+describe("تسميات الإنتاج وحد الهدر الدقيق", () => {
+  it.each([
+    [4, "ضمن الحد: أقل من 5%"],
+    [5, "تنبيه: يساوي 5%"],
+    [6, "تحذير: تجاوز 5%"],
+  ])(
+    "يعرض هدر %s من100 والإبر التالفة من نفس صورة إنهاء الإنتاج",
+    (waste, expected) => {
+      const state = machines();
+      const batch = state.records.find((record) => record.kind === "batch")!;
+      batch.data = {
+        ...batch.data,
+        needles: 3,
+        yarnUsedGrams: 100,
+        wasteGrams: waste,
+      };
+      const report = buildOperationsReport(state, day, day);
+      expect(
+        report.sections.find((section) => section.id === "production")!.rows[0]
+          .values["إبر تالفة أثناء الإنتاج"],
+      ).toBe(3);
+      const quality = report.sections
+        .find((section) => section.id === "plansQuality")!
+        .rows.find((row) => row.values["النوع"] === "جودة التشغيل")!;
+      expect(quality.values).toMatchObject({
+        "النسبة %": waste,
+        الحالة: expected,
+      });
+      expect(report.metrics.productionPairs).toBe(29);
+    },
+  );
+});

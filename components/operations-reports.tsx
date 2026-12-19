@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Modal,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,6 +12,12 @@ import {
 import type { OpCommand, OpSnapshot } from "../shared/operations-model";
 import {
   ADMIN_LIFECYCLE_ACTION_NAMES,
+  MATERIALS_ACTION_NAMES,
+  buildMaterialsRequestHistory,
+  materialsWorkflowValues,
+  materialsLineValues,
+  isOrderSignatureImage,
+  orderTimelineProductValues,
   adminLifecycleEventValues,
   adminLifecycleRecordValues,
 } from "../shared/operations-order-timeline";
@@ -50,9 +57,19 @@ const display = (value: string | number | null | undefined) =>
     : typeof value === "number"
       ? numeric(value)
       : value || "—";
+const reportValueTone = (label: string, value: unknown) =>
+  label !== "الحالة" || typeof value !== "string"
+    ? undefined
+    : value.includes("تجاوز 5%")
+      ? { color: "#B3261E" }
+      : value.includes("يساوي 5%")
+        ? { color: "#986600" }
+        : value.includes("أقل من 5%")
+          ? { color: "#18733E" }
+          : undefined;
 const kindNames: Record<string, string> = {
   production_order: "أمر إنتاج",
-  yarn_request: "عهدة خيوط",
+  yarn_request: "طلب خيوط الإنتاج والمواد الخام",
   purchase_request: "طلب شراء",
   batch: "دفعة إنتاج",
   stage: "مرحلة تصنيع",
@@ -69,12 +86,10 @@ const kindNames: Record<string, string> = {
 };
 const actionNames: Record<string, string> = {
   ...ADMIN_LIFECYCLE_ACTION_NAMES,
+  ...MATERIALS_ACTION_NAMES,
   "order.save": "حفظ أمر الإنتاج",
   "order.send": "إرسال أمر الإنتاج",
-  "yarn.save": "حفظ العهدة",
-  "yarn.send": "إرسال العهدة",
-  "yarn.issue": "صرف خيوط",
-  "yarn.receive": "استلام خيوط",
+
   "batch.start": "بدء الإنتاج",
   "batch.finish": "إنهاء الإنتاج",
   "batch.send": "إرسال للروسو",
@@ -102,7 +117,8 @@ const actionNames: Record<string, string> = {
 const fieldNames: Record<string, string> = {
   name: "المنتج / الاسم",
   size: "المقاس",
-  color: "اللون",
+  color: "اسم اللون",
+  colorNumber: "رقم اللون",
   type: "نوع المنتج",
   firstPairs: "أول (زوج)",
   secondPairs: "ثانٍ (زوج)",
@@ -123,6 +139,7 @@ const fieldNames: Record<string, string> = {
   deliveredAt: "التسليم",
   savedAt: "حفظ التحصيل",
   wasteGrams: "الهدر (جم)",
+  needles: "إبر تالفة أثناء الإنتاج",
   yarnUsedGrams: "الخيوط المستخدمة (جم)",
   target: "المستهدف",
   startDate: "بداية الهدف",
@@ -317,7 +334,10 @@ function SectionView({
               {section.columns
                 .filter((c) => r.values[c] != null && r.values[c] !== "")
                 .map((c) => (
-                  <Text key={c} style={styles.text}>
+                  <Text
+                    key={c}
+                    style={[styles.text, reportValueTone(c, r.values[c])]}
+                  >
                     {c}: {display(r.values[c])}
                   </Text>
                 ))}
@@ -374,44 +394,124 @@ function SourceModal({
   if (sources === null) return null;
   const selected = sources.map((s, i) => {
     const record = snapshot.records.find((r) => r.id === s.recordId);
-    const event = snapshot.events.find((e) => e.id === s.eventId);
+    const event = record
+      ? snapshot.events.find(
+          (e) =>
+            e.id === s.eventId &&
+            e.recordId === record.id &&
+            e.recordKind === record.kind,
+        )
+      : undefined;
+    const material =
+      record && ["yarn_request", "purchase_request"].includes(record.kind)
+        ? buildMaterialsRequestHistory(snapshot, { requestId: record.id }).find(
+            (entry) => entry.eventId === event?.id,
+          )
+        : undefined;
+    const data = event?.snapshot ?? record?.data;
+    const materialValues =
+      record &&
+      data &&
+      ["yarn_request", "purchase_request"].includes(record.kind)
+        ? {
+            ...orderTimelineProductValues(data),
+            ...(material?.values ??
+              materialsWorkflowValues(
+                data,
+                record.kind === "purchase_request"
+                  ? "purchase.prepare"
+                  : event?.action,
+                snapshot.serverTime,
+              )),
+            ...Object.fromEntries(
+              (
+                [
+                  ["lines", "threads"],
+                  ["materials", "materials"],
+                ] as const
+              ).flatMap(([field, section]) =>
+                Array.isArray(data[field])
+                  ? data[field].map((line: any, index: number) => {
+                      const fact = material?.lines.find(
+                        (saved) =>
+                          saved.section === section && saved.index === index,
+                      );
+                      return [
+                        `${section === "threads" ? "خيط" : "مادة خام"} ${index + 1}`,
+                        Object.entries({
+                          ...materialsLineValues(
+                            record.kind === "purchase_request"
+                              ? {
+                                  ...line,
+                                  grams: line.missingGrams ?? line.grams,
+                                  quantity:
+                                    line.missingQuantity ?? line.quantity,
+                                  issuedGrams: undefined,
+                                  receivedGrams: undefined,
+                                  issuedQuantity: undefined,
+                                  receivedQuantity: undefined,
+                                }
+                              : line,
+                            section,
+                          ),
+                          ...(fact
+                            ? {
+                                "صرف الجولة": fact.issueDelta,
+                                "استلام الجولة": fact.receiveDelta,
+                              }
+                            : {}),
+                        })
+                          .filter(([, value]) => value != null)
+                          .map(([label, value]) => `${label}: ${value}`)
+                          .join(" · "),
+                      ];
+                    })
+                  : [],
+              ),
+            ),
+          }
+        : {};
+
     const movement = snapshot.movements.find((m) => m.id === s.movementId);
-    return { s, record, event, movement, i };
+    return { s, record, event, movement, materialValues, i };
   });
-  const printable = selected.map(({ s, record, event, movement }) => ({
-    المرجع: s.reference,
-    "نوع المستند": kindNames[s.kind] ?? "مستند تشغيل",
-    "تاريخ المصدر": s.date,
-    الحدث: event ? (actionNames[event.action] ?? "إجراء تشغيل") : "—",
-    "معرّف الحدث": s.eventId ?? "",
-    "معرّف الحركة": s.movementId ?? "",
-    "الموقّع / المنفذ":
-      event?.actorName ??
-      snapshot.staff.find((a) => a.id === s.actorId)?.name ??
-      s.actorId ??
-      "",
-    الإصدار: s.version ?? record?.version,
-    المبلغ: event?.snapshot.amount ?? record?.data.amount ?? "",
-    الأزواج:
-      movement?.pairs ?? event?.snapshot.pairs ?? record?.data.pairs ?? "",
-    التوقيع: s.signature ? "موثق" : "غير مسجل",
-    ...(record ? adminLifecycleRecordValues(record) : {}),
-    ...(event ? adminLifecycleEventValues(event) : {}),
-    "تفاصيل التصحيح":
-      record?.kind === "correction"
-        ? `${record.data.mode === "replace" ? "استبدال" : "إلغاء"} • الأصل ${record.data.originalId ?? ""} • السبب ${record.data.reason ?? ""}`
-        : "",
-    "الأثر المالي للتصحيح":
-      record?.kind === "correction" &&
-      Array.isArray(record.data.financialEffects)
-        ? record.data.financialEffects
-            .map(
-              (effect: any) =>
-                `${effect.account === "sales" ? "مفوتر" : effect.account === "returns" ? "مرتجع" : "تحصيل"}: ${display(effect.amount)} ريال`,
-            )
-            .join(" | ")
-        : "",
-  }));
+  const printable = selected.map(
+    ({ s, record, event, movement, materialValues }) => ({
+      ...materialValues,
+      المرجع: s.reference,
+      "نوع المستند": kindNames[s.kind] ?? "مستند تشغيل",
+      "تاريخ المصدر": s.date,
+      الحدث: event ? (actionNames[event.action] ?? "إجراء تشغيل") : "—",
+      "معرّف الحدث": s.eventId ?? "",
+      "معرّف الحركة": s.movementId ?? "",
+      "الموقّع / المنفذ":
+        event?.actorName ??
+        snapshot.staff.find((a) => a.id === s.actorId)?.name ??
+        s.actorId ??
+        "",
+      الإصدار: s.version ?? record?.version,
+      المبلغ: event?.snapshot.amount ?? record?.data.amount ?? "",
+      الأزواج:
+        movement?.pairs ?? event?.snapshot.pairs ?? record?.data.pairs ?? "",
+      التوقيع: s.signature ? "موثق" : "غير مسجل",
+      ...(record ? adminLifecycleRecordValues(record) : {}),
+      ...(event ? adminLifecycleEventValues(event) : {}),
+      "تفاصيل التصحيح":
+        record?.kind === "correction"
+          ? `${record.data.mode === "replace" ? "استبدال" : "إلغاء"} • الأصل ${record.data.originalId ?? ""} • السبب ${record.data.reason ?? ""}`
+          : "",
+      "الأثر المالي للتصحيح":
+        record?.kind === "correction" &&
+        Array.isArray(record.data.financialEffects)
+          ? record.data.financialEffects
+              .map(
+                (effect: any) =>
+                  `${effect.account === "sales" ? "مفوتر" : effect.account === "returns" ? "مرتجع" : "تحصيل"}: ${display(effect.amount)} ريال`,
+              )
+              .join(" | ")
+          : "",
+    }),
+  );
   return (
     <Modal visible transparent animationType="fade" onRequestClose={close}>
       <View style={styles.overlay}>
@@ -434,93 +534,114 @@ function SourceModal({
             {!selected.length ? (
               <Empty text="لا سجلات مصدر لهذا المؤشر في الفترة والفلاتر المختارة." />
             ) : (
-              selected.map(({ s, record, event, movement, i }) => (
-                <View
-                  key={`${s.recordId}:${s.eventId}:${s.movementId}:${i}`}
-                  style={styles.listItem}
-                >
-                  <Text style={styles.heading}>
-                    {s.reference} — {kindNames[s.kind] ?? "مستند تشغيل"}
-                  </Text>
-                  <Text style={styles.text}>
-                    معرّف السجل: {s.recordId || "محجوب بالصلاحيات"} • تاريخ
-                    العمل: {s.date}
-                  </Text>
-                  <Text style={styles.text}>
-                    الإصدار: {s.version ?? record?.version ?? "غير مسجل"} •
-                    المسؤول:{" "}
-                    {event?.actorName ??
-                      snapshot.staff.find((a) => a.id === s.actorId)?.name ??
-                      s.actorId ??
-                      "غير مسجل"}{" "}
-                    • التوقيع: {s.signature ? "موثق في الحدث" : "غير مسجل"}
-                  </Text>
-                  {event ? (
+              selected.map(
+                ({ s, record, event, movement, materialValues, i }) => (
+                  <View
+                    key={`${s.recordId}:${s.eventId}:${s.movementId}:${i}`}
+                    style={styles.listItem}
+                  >
+                    <Text style={styles.heading}>
+                      {s.reference} — {kindNames[s.kind] ?? "مستند تشغيل"}
+                    </Text>
                     <Text style={styles.text}>
-                      الحدث: {actionNames[event.action] ?? "إجراء تشغيل"} •{" "}
-                      {event.id} • وقت الخادم: {event.at}
+                      معرّف السجل: {s.recordId || "محجوب بالصلاحيات"} • تاريخ
+                      العمل: {s.date}
                     </Text>
-                  ) : null}
-                  {Object.entries({
-                    ...(record ? adminLifecycleRecordValues(record) : {}),
-                    ...(event ? adminLifecycleEventValues(event) : {}),
-                  })
-                    .filter(([, value]) => value != null)
-                    .map(([label, value]) => (
-                      <Text key={label} style={styles.text}>
-                        {label}: {value}
-                      </Text>
-                    ))}
-                  {record ? (
-                    <Text style={styles.muted}>
-                      وقت الإنشاء: {record.createdAt} — لا يستخدم بدل تاريخ
-                      الإنتاج أو الفاتورة.
+                    <Text style={styles.text}>
+                      الإصدار: {s.version ?? record?.version ?? "غير مسجل"} •
+                      المسؤول:{" "}
+                      {event?.actorName ??
+                        snapshot.staff.find((a) => a.id === s.actorId)?.name ??
+                        s.actorId ??
+                        "غير مسجل"}{" "}
+                      • التوقيع: {s.signature ? "موثق في الحدث" : "غير مسجل"}
                     </Text>
-                  ) : (
-                    <Notice text="تفاصيل المستند غير متاحة ضمن الصلاحيات؛ مرجع الحركة المسموح فقط ظاهر." />
-                  )}
-                  {Object.entries(fieldNames)
-                    .filter(
-                      ([k]) => (event?.snapshot ?? record?.data)?.[k] != null,
-                    )
-                    .map(([k, label]) => (
-                      <Text key={k} style={styles.text}>
-                        {label}:{" "}
-                        {String((event?.snapshot ?? record?.data)?.[k])}
+                    {event ? (
+                      <Text style={styles.text}>
+                        الحدث: {actionNames[event.action] ?? "إجراء تشغيل"} •{" "}
+                        {event.id} • وقت الخادم: {event.at}
                       </Text>
-                    ))}
-                  {record?.kind === "correction" &&
-                  Array.isArray(record.data.financialEffects)
-                    ? record.data.financialEffects.map(
-                        (effect: any, index: number) => (
-                          <Text key={`effect:${index}`} style={styles.text}>
-                            دلتا التصحيح{" "}
-                            {effect.account === "sales"
-                              ? "المفوتر"
-                              : effect.account === "returns"
-                                ? "المرتجع"
-                                : "التحصيل"}
-                            : {display(effect.amount)} ريال • الأصل{" "}
-                            {effect.originalRecordId}
-                            {effect.replacementRecordId
-                              ? ` • البديل ${effect.replacementRecordId}`
-                              : ""}
-                            {" — بتاريخ التصحيح، لا بديلًا عن تاريخ الأصل."}
-                          </Text>
-                        ),
+                    ) : null}
+                    {Object.entries({
+                      ...(record ? adminLifecycleRecordValues(record) : {}),
+                      ...(event ? adminLifecycleEventValues(event) : {}),
+                    })
+                      .filter(([, value]) => value != null)
+                      .map(([label, value]) => (
+                        <Text key={label} style={styles.text}>
+                          {label}: {value}
+                        </Text>
+                      ))}
+                    {record ? (
+                      <Text style={styles.muted}>
+                        وقت الإنشاء: {record.createdAt} — لا يستخدم بدل تاريخ
+                        الإنتاج أو الفاتورة.
+                      </Text>
+                    ) : (
+                      <Notice text="تفاصيل المستند غير متاحة ضمن الصلاحيات؛ مرجع الحركة المسموح فقط ظاهر." />
+                    )}
+                    {Object.entries(materialValues)
+                      .filter(([, value]) => value != null)
+                      .map(([label, value]) => (
+                        <Text key={label} style={styles.text}>
+                          {label}: {value}
+                        </Text>
+                      ))}
+                    {Object.entries(fieldNames)
+                      .filter(
+                        ([k]) =>
+                          (event?.snapshot ?? record?.data)?.[k] != null &&
+                          !(
+                            ["yarn_request", "purchase_request"].includes(
+                              record?.kind ?? "",
+                            ) &&
+                            [
+                              "receivedAt",
+                              "issuedAt",
+                              "receivedGrams",
+                              "mode",
+                            ].includes(k)
+                          ),
                       )
-                    : null}
-                  {movement ? (
-                    <Text style={styles.text}>
-                      حركة {movement.id}:{" "}
-                      {movementNames[movement.type] ?? "نوع حركة غير مدعوم"} —{" "}
-                      {numeric(movement.pairs)} زوج • {movement.name} /{" "}
-                      {movement.size} / {movement.color} • وقت الخادم:{" "}
-                      {movement.at}
-                    </Text>
-                  ) : null}
-                </View>
-              ))
+                      .map(([k, label]) => (
+                        <Text key={k} style={styles.text}>
+                          {label}:{" "}
+                          {String((event?.snapshot ?? record?.data)?.[k])}
+                        </Text>
+                      ))}
+                    {record?.kind === "correction" &&
+                    Array.isArray(record.data.financialEffects)
+                      ? record.data.financialEffects.map(
+                          (effect: any, index: number) => (
+                            <Text key={`effect:${index}`} style={styles.text}>
+                              دلتا التصحيح{" "}
+                              {effect.account === "sales"
+                                ? "المفوتر"
+                                : effect.account === "returns"
+                                  ? "المرتجع"
+                                  : "التحصيل"}
+                              : {display(effect.amount)} ريال • الأصل{" "}
+                              {effect.originalRecordId}
+                              {effect.replacementRecordId
+                                ? ` • البديل ${effect.replacementRecordId}`
+                                : ""}
+                              {" — بتاريخ التصحيح، لا بديلًا عن تاريخ الأصل."}
+                            </Text>
+                          ),
+                        )
+                      : null}
+                    {movement ? (
+                      <Text style={styles.text}>
+                        حركة {movement.id}:{" "}
+                        {movementNames[movement.type] ?? "نوع حركة غير مدعوم"} —{" "}
+                        {numeric(movement.pairs)} زوج • {movement.name} /{" "}
+                        {movement.size} / {movement.color} • وقت الخادم:{" "}
+                        {movement.at}
+                      </Text>
+                    ) : null}
+                  </View>
+                ),
+              )
             )}
           </ScrollView>
         </View>
@@ -857,7 +978,8 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   tableRow: {
-    flexDirection: "row-reverse",
+    flexDirection: "row",
+    direction: "rtl",
     borderBottomWidth: 1,
     borderColor: palette.border,
   },

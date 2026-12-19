@@ -223,6 +223,7 @@ export function Field({
             fontSize: 14,
             fontFamily: "inherit",
             direction: "rtl",
+            textAlign: "right",
           },
         })
       ) : (
@@ -289,6 +290,7 @@ export function Select({
             <Field label="بحث في القائمة" value={search} onChange={setSearch} />
             <ScrollView
               style={{ maxHeight: 340 }}
+              contentContainerStyle={s.options}
               keyboardShouldPersistTaps="handled"
             >
               {options
@@ -298,6 +300,10 @@ export function Select({
                 .map((o) => (
                   <Pressable
                     accessibilityRole="button"
+                    accessibilityLabel={o.label}
+                    accessibilityState={{
+                      selected: String(value) === String(o.value),
+                    }}
                     key={o.value}
                     onPress={() => {
                       onChange(String(o.value));
@@ -614,7 +620,9 @@ export function Page({
 }) {
   const { width } = useWindowDimensions();
   return (
-    <View style={{ flex: 1, backgroundColor: palette.background }}>
+    <View
+      style={{ flex: 1, backgroundColor: palette.background, direction: "rtl" }}
+    >
       <View style={[s.header, { paddingHorizontal: width < 600 ? 12 : 24 }]}>
         <Row>
           {onBack && (
@@ -650,7 +658,8 @@ export function Page({
 }
 const s = StyleSheet.create({
   row: {
-    flexDirection: "row-reverse",
+    direction: "rtl",
+    flexDirection: "row",
     alignItems: "center",
     flexWrap: "wrap",
     gap: 8,
@@ -668,11 +677,13 @@ const s = StyleSheet.create({
     fontWeight: "700",
     color: palette.text,
     textAlign: "right",
+    writingDirection: "rtl",
   },
   text: {
     fontSize: 14,
     color: palette.text,
     textAlign: "right",
+    writingDirection: "rtl",
     lineHeight: 22,
   },
   muted: {
@@ -696,7 +707,8 @@ const s = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 8,
     backgroundColor: palette.primary,
-    flexDirection: "row-reverse",
+    direction: "rtl",
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 6,
@@ -711,6 +723,8 @@ const s = StyleSheet.create({
     fontSize: 13,
     fontWeight: "700",
     textAlign: "center",
+    writingDirection: "rtl",
+    flexShrink: 1,
   },
   error: {
     color: palette.danger,
@@ -724,6 +738,7 @@ const s = StyleSheet.create({
     fontSize: 12,
     fontWeight: "600",
     textAlign: "right",
+    writingDirection: "rtl",
   },
   input: {
     minHeight: 44,
@@ -735,6 +750,7 @@ const s = StyleSheet.create({
     color: palette.text,
     fontSize: 14,
     textAlign: "right",
+    writingDirection: "rtl",
   },
   select: {
     minHeight: 44,
@@ -742,7 +758,8 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: palette.border,
     borderRadius: 8,
-    flexDirection: "row-reverse",
+    direction: "rtl",
+    flexDirection: "row",
     alignItems: "center",
     backgroundColor: "white",
   },
@@ -762,11 +779,24 @@ const s = StyleSheet.create({
     borderRadius: 14,
     gap: 12,
   },
+  options: {
+    direction: "rtl",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    paddingVertical: 4,
+  },
   option: {
-    padding: 12,
+    padding: 10,
     minHeight: 44,
-    borderBottomWidth: 1,
-    borderBottomColor: palette.border,
+    flexBasis: 145,
+    flexGrow: 1,
+    minWidth: 120,
+    maxWidth: "100%",
+    borderWidth: 1,
+    borderColor: palette.border,
+    borderRadius: 8,
+    justifyContent: "center",
   },
   header: { backgroundColor: palette.primary, paddingVertical: 16 },
   title: {

@@ -44,11 +44,18 @@ export default function OperationsModuleScreen() {
     lastAction.current = command.action;
     return run(command);
   };
-  // The admin panel verifies the returned record before announcing lifecycle success.
-  const lifecycleAction = [
+  // These panels verify record quantities, assignment and child records before announcing success.
+  const panelConfirmedAction = [
     "record.delete",
     "record.disable",
     "record.restore",
+    "yarn.submit",
+    "yarn.warehouseReceive",
+    "yarn.issue",
+    "yarn.receive",
+    "batch.startGroup",
+    "batch.finishAndSend",
+    "machine.syncApproved",
   ].includes(lastAction.current);
   const valid = OP_MODULES.includes(module);
   const Panel = valid ? panels[module] : null;
@@ -76,7 +83,9 @@ export default function OperationsModuleScreen() {
         {busy && <ActivityIndicator color={palette.primary} />}
       </Row>
       {error && <Notice text={error} tone="error" />}
-      {message && !lifecycleAction && <Notice text={message} tone="success" />}
+      {message && !panelConfirmedAction && (
+        <Notice text={message} tone="success" />
+      )}
       {loading && <ActivityIndicator color={palette.primary} />}
       {snapshot && valid && snapshot.permissions.includes(module) && (
         <OperationsAdminLifecycle

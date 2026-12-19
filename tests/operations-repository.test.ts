@@ -48,8 +48,16 @@ const admin = actors[0],
   store = actors[2],
   salesman = actors[3],
   marketing = actors[4];
-const orderAttachment = { key: "private/operations/2/order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
-const salesAttachment = { key: "private/operations/4/sales-order-design.pdf", name: "تصميم اختبار.pdf", mime: "application/pdf" };
+const orderAttachment = {
+  key: "private/operations/2/order-design.pdf",
+  name: "تصميم اختبار.pdf",
+  mime: "application/pdf",
+};
+const salesAttachment = {
+  key: "private/operations/4/sales-order-design.pdf",
+  name: "تصميم اختبار.pdf",
+  mime: "application/pdf",
+};
 const isolated =
   process.env.MANUS_WEBDEV_TEST_ACTIVE === "1" &&
   Boolean(process.env.DATABASE_URL);
@@ -112,11 +120,24 @@ describe.skipIf(!isolated)(
           "INSERT INTO legacy_archive_sentinel VALUES (1,'must remain untouched')",
         ),
       );
-      await db.execute(sql.raw("CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY, barcode VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, size VARCHAR(100), color VARCHAR(100), weightGrams DECIMAL(10,2) DEFAULT 0, yarnDetails JSON, imageUrl TEXT, attachments JSON, isActive INT NOT NULL DEFAULT 1, createdBy INT, createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"));
+      await db.execute(
+        sql.raw(
+          "CREATE TABLE products (id INT AUTO_INCREMENT PRIMARY KEY, barcode VARCHAR(32) NOT NULL UNIQUE, name VARCHAR(255) NOT NULL, size VARCHAR(100), color VARCHAR(100), weightGrams DECIMAL(10,2) DEFAULT 0, yarnDetails JSON, imageUrl TEXT, attachments JSON, isActive INT NOT NULL DEFAULT 1, createdBy INT, createdAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updatedAt TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        ),
+      );
       await ensureOperationsSchema(db);
-      await db.execute(sql.raw("CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))"));
-      for (const [file, ownerId] of [[orderAttachment, production.id], [salesAttachment, salesman.id]] as const)
-        await db.execute(sql`INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (${file.key},${ownerId},${file.name},${file.mime},0)`);
+      await db.execute(
+        sql.raw(
+          "CREATE TABLE IF NOT EXISTS op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX (owner_id))",
+        ),
+      );
+      for (const [file, ownerId] of [
+        [orderAttachment, production.id],
+        [salesAttachment, salesman.id],
+      ] as const)
+        await db.execute(
+          sql`INSERT INTO op_files (file_key,owner_id,name,mime,byte_count) VALUES (${file.key},${ownerId},${file.name},${file.mime},0)`,
+        );
     }, 60_000);
     afterAll(async () => {
       await pool?.end();
@@ -339,10 +360,35 @@ describe.skipIf(!isolated)(
       60_000,
     );
     it("persists yarn shortages, a single purchase and partial/full receipt", async () => {
+      const order = (
+        await run(
+          "order.submit",
+          {
+            name: "جورب مواد",
+            size: "M",
+            color: "أبيض",
+            type: "رياضي",
+            source: "warehouse",
+            pairs: 36,
+            yarnComposition: [{ name: "قطن ممشط", percentage: 100 }],
+            customer: { name: "عميل", phone: "0500000000" },
+            dueAt: "2090-01-01T10:00:00Z",
+            signature: sig,
+            attachments: [orderAttachment],
+            receiverId: production.id,
+          },
+          undefined,
+          production,
+        )
+      ).record!;
+      await run("order.receive", { signature: sig }, order, production);
       const yarn = (
         await run(
           "yarn.save",
           {
+            productionOrderId: order.id,
+            warehouseManagerId: admin.id,
+            notes: "طلب",
             lines: [{ name: "قطن", number: "1", color: "أبيض", grams: 100 }],
             signature: sig,
           },
@@ -350,14 +396,36 @@ describe.skipIf(!isolated)(
           production,
         )
       ).record!;
-      await run("yarn.send", { signature: sig }, yarn, production);
+      await run(
+        "yarn.send",
+        { notes: "إرسال", signature: sig },
+        yarn,
+        production,
+      );
+      await run(
+        "yarn.warehouseReceive",
+        { notes: "استلام", signature: sig },
+        yarn,
+        admin,
+      );
       await run(
         "yarn.issue",
-        { lines: [{ issuedGrams: 25 }], mode: "partial", signature: sig },
+        {
+          lines: [{ index: 0, issuedGrams: 25 }],
+          mode: "partial",
+          notes: "نقص",
+          shortageDueAt: "2090-01-01T10:00:00Z",
+          signature: sig,
+        },
         yarn,
-        store,
+        admin,
       );
-      await run("yarn.receive", { signature: sig }, yarn, production);
+      await run(
+        "yarn.receive",
+        { notes: "تم", signature: sig },
+        yarn,
+        production,
+      );
       let state = await getOperationsSnapshot(admin, db);
       expect(
         state.records.find((r) => r.id === yarn.id)?.data.receivedGrams,
@@ -370,11 +438,21 @@ describe.skipIf(!isolated)(
       ).toHaveLength(1);
       await run(
         "yarn.issue",
-        { lines: [{ issuedGrams: 75 }], mode: "full", signature: sig },
+        {
+          lines: [{ index: 0, issuedGrams: 75 }],
+          mode: "full",
+          notes: "كامل",
+          signature: sig,
+        },
         yarn,
-        store,
+        admin,
       );
-      await run("yarn.receive", { signature: sig }, yarn, production);
+      await run(
+        "yarn.receive",
+        { notes: "تم", signature: sig },
+        yarn,
+        production,
+      );
       state = await getOperationsSnapshot(admin, db);
       expect(
         state.records.find((r) => r.id === yarn.id)?.data.receivedGrams,
@@ -406,7 +484,13 @@ describe.skipIf(!isolated)(
       expect(dispatched.record!.data.invoicedAmount).toBe(120);
       await run(
         "sales.toProduction",
-        { index: 0, pairs: 13, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: [salesAttachment] },
+        {
+          index: 0,
+          pairs: 13,
+          type: "رياضي",
+          dueAt: "2026-12-20T11:30:00.000Z",
+          attachments: [salesAttachment],
+        },
         record,
         salesman,
       );
@@ -617,7 +701,13 @@ describe.skipIf(!isolated)(
       ).rejects.toThrow();
       await run(
         "sales.toProduction",
-        { index: 0, pairs: 6, type: "رياضي", dueAt: "2026-12-20T11:30:00.000Z", attachments: [salesAttachment] },
+        {
+          index: 0,
+          pairs: 6,
+          type: "رياضي",
+          dueAt: "2026-12-20T11:30:00.000Z",
+          attachments: [salesAttachment],
+        },
         record,
         salesman,
       );

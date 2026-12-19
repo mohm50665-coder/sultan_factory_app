@@ -71,7 +71,19 @@ function fixture(
       command,
       actor,
       new Date(initialTime.getTime() + index * 60000),
-      { productionReceiverId: 2 },
+      {
+        productionReceiverId: 2,
+        staff: [
+          admin,
+          {
+            id: 2,
+            name: "مدير استلام",
+            role: "manager",
+            department: "production",
+            isActive: 1,
+          },
+        ],
+      },
     );
     history.push(command);
     state = result.state;
@@ -92,7 +104,13 @@ function fixture(
     signature,
     attachments: [orderAttachment],
   });
-  run("order.receive", { signature }, order, { id: 2, name: "مدير استلام", role: "manager", department: "production", isActive: 1 });
+  run("order.receive", { signature }, order, {
+    id: 2,
+    name: "مدير استلام",
+    role: "manager",
+    department: "production",
+    isActive: 1,
+  });
   const machine = run("machine.save", { name: "RB1" }),
     shift = run("shift.save", { name: "صباحية" });
   const batch = (first: number, second = 0, damage = 0, convert = 0) => {
@@ -430,18 +448,39 @@ describe("production order number, date and warehouse completion", () => {
   });
   it("carries identity to optional materials and purchase shortages from the server", () => {
     const h = fixture();
-    const yarn = h.run("yarn.save", {
-      productionOrderId: h.order.id,
-      orderNumber: "FORGED",
-      orderDate: "2000-01-01",
-      lines: [{ name: "قطن", number: "20", color: "أبيض", grams: 100 }],
-      signature,
-      attachments: [],
-    });
-    h.run("yarn.send", { signature }, yarn);
+    const director: OpActor = {
+      id: 2,
+      name: "مدير استلام",
+      role: "manager",
+      department: "production",
+      isActive: 1,
+    };
+    const yarn = h.run(
+      "yarn.save",
+      {
+        warehouseManagerId: admin.id,
+        notes: "طلب",
+        productionOrderId: h.order.id,
+        orderNumber: "FORGED",
+        orderDate: "2000-01-01",
+        lines: [{ name: "قطن", number: "20", color: "أبيض", grams: 100 }],
+        signature,
+        attachments: [],
+      },
+      undefined,
+      director,
+    );
+    h.run("yarn.send", { notes: "إرسال", signature }, yarn, director);
+    h.run("yarn.warehouseReceive", { notes: "استلام", signature }, yarn);
     h.run(
       "yarn.issue",
-      { mode: "partial", lines: [{ issuedGrams: 50 }], signature },
+      {
+        mode: "partial",
+        lines: [{ index: 0, issuedGrams: 50 }],
+        notes: "نقص",
+        shortageDueAt: "2090-01-01T10:00:00Z",
+        signature,
+      },
       yarn,
     );
     const identity = productionOrderIdentity(h.state.records, h.order)!;
@@ -562,7 +601,19 @@ describe.skipIf(!isolated)(
         if (command.action === "batch.send") delivery = 0;
         if (command.action === "stage.deliver")
           command.data.receiverId = departments[++delivery];
-        await runOperationsCommand(command, command.action === "order.receive" ? { id: 2, name: "مدير مستقل", role: "manager", department: "production", isActive: 1 } : admin, db);
+        await runOperationsCommand(
+          command,
+          command.action === "order.receive"
+            ? {
+                id: 2,
+                name: "مدير مستقل",
+                role: "manager",
+                department: "production",
+                isActive: 1,
+              }
+            : admin,
+          db,
+        );
       }
     }
     async function replayUntilTransfer(type = "رياضي") {

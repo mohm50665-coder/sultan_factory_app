@@ -20,6 +20,10 @@ import {
   adminLifecycleEventValues,
   adminLifecycleRecordValues,
   buildProductionOrderTimeline,
+  buildMaterialsRequestHistory,
+  MATERIALS_REQUEST_TERMS,
+  materialsWorkflowValues,
+  materialsLineValues,
   currentProductionOrderReceipt,
   isOrderSignatureImage,
   orderLifecycleStatusLabel,
@@ -63,7 +67,12 @@ export const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "700",
   },
-  summary: { flexDirection: "row-reverse", flexWrap: "wrap", gap: 12 },
+  summary: {
+    flexDirection: "row",
+    direction: "rtl",
+    flexWrap: "wrap",
+    gap: 12,
+  },
 });
 export const number = (value: unknown) =>
   Number.isFinite(Number(value)) ? Number(value) : 0;
@@ -292,6 +301,7 @@ export function Header({
     draft: "مسودة",
     sent: "مرسل",
     received: "مستلم",
+    warehouse_received: "استلمه المستودع — قيد التجهيز",
     returned: orderLifecycleStatusLabel("returned"),
     filed: orderLifecycleStatusLabel("filed"),
     issued: "مصروف",
@@ -348,11 +358,14 @@ export function orderPrintHtml(
   title: string,
   rows: OpData[],
   signatures: (string | undefined)[],
+  images: (string | undefined)[] = [],
 ): string {
   return `<h1>${printEscape(title)}</h1><p>الأهداف وإجراءات التنفيذ والمراقبة · جميع الأحداث المتاحة ضمن الصلاحيات · الأوقات الفعلية بتوقيت الرياض</p>${rows
     .map(
       (row, index) =>
-        `<section><table>${Object.entries(row)
+        `<section>${images[index] ? `<img alt="صورة منتج أمر الإنتاج" src="${printEscape(images[index])}" style="width:120px;height:120px;object-fit:contain" />` : ""}<table>${Object.entries(
+          row,
+        )
           .map(
             ([label, value]) =>
               `<tr><th>${printEscape(label)}</th><td>${printEscape(value)}</td></tr>`,
@@ -365,47 +378,230 @@ export function orderPrintHtml(
 }
 /** Keep operational values and line quantities printable, never nested audit/command/customer snapshots. */
 function operationalPrintValues(data: OpData): OpData {
+  const fields = [
+    "name",
+    "number",
+    "size",
+    "color",
+    "colorNumber",
+    "type",
+    "orderKind",
+    "pairs",
+    "sendCount",
+    "durationHours",
+    "resendNotes",
+    "resendAt",
+    "resendBy",
+    "resendByName",
+    "resendCount",
+    "source",
+    "instructions",
+    "barcode",
+    "firstPairs",
+    "secondPairs",
+    "deliveredFirstPairs",
+    "deliveredSecondPairs",
+    "damagedPairs",
+    "damagedFirstPairs",
+    "damagedSecondPairs",
+    "convertedPairs",
+    "remainingFirstPairs",
+    "remainingSecondPairs",
+    "transferredFirstPairs",
+    "transferredSecondPairs",
+    "stage",
+    "batchId",
+    "stageId",
+    "orderId",
+    "productionOrderId",
+    "linkedProductionOrderId",
+    "orderNumber",
+    "orderDate",
+    "planId",
+    "yarnRequestId",
+    "machineId",
+    "shiftId",
+    "receiverId",
+    "amount",
+    "invoiceNumber",
+    "invoiceDate",
+    "method",
+    "grade",
+    "packPairs",
+    "price",
+    "labelBarcode",
+    "printCount",
+    "startedAt",
+    "endedAt",
+    "receivedAt",
+    "receivedBy",
+    "receivedByName",
+    "receivedVersion",
+    "receivedSendCount",
+    "deliveredAt",
+    "sentAt",
+    "sentBy",
+    "sentByName",
+    "savedAt",
+    "dueAt",
+    "issuedAt",
+    "grams",
+    "issuedGrams",
+    "receivedGrams",
+    "missingGrams",
+    "quantity",
+    "unit",
+    "otherUnit",
+    "issuedQuantity",
+    "receivedQuantity",
+    "missingQuantity",
+    "yarnUsedGrams",
+    "wasteGrams",
+    "needles",
+    "materialsWorkflowVersion",
+    "requestNotes",
+    "warehouseReceiptNotes",
+    "warehouseNotes",
+    "receiptNotes",
+    "productionManagerId",
+    "productionManagerName",
+    "warehouseManagerId",
+    "warehouseManagerName",
+    "warehouseReceivedAt",
+    "warehouseReceivedBy",
+    "warehouseReceivedByName",
+    "respondedAt",
+    "respondedBy",
+    "respondedByName",
+    "responseCount",
+    "receivedResponseCount",
+    "supplyDeadlineAt",
+    "shortageDueAt",
+    "issueMode",
+    "mode",
+    "preparedBy",
+    "preparedByName",
+    "preparedAt",
+    "notes",
+    "purchaseRequestId",
+    "purchaseRequestReference",
+    "target",
+    "goalType",
+    "assigneeId",
+    "startDate",
+    "endDate",
+    "reason",
+    "originalId",
+    "originalKind",
+    "originalVersion",
+    "correctedAt",
+    "correctedBy",
+    "replacementId",
+  ];
   const values = Object.fromEntries(
-    Object.entries(data).filter(
-      ([field, value]) =>
-        !field.startsWith("_") &&
-        ![
-          "signature",
-          "managerSignature",
-          "deleteSignature",
-          "adminLifecycle",
-        ].includes(field) &&
-        (value == null ||
-          ["string", "number", "boolean"].includes(typeof value)),
-    ),
+    fields
+      .filter(
+        (field) =>
+          data[field] != null &&
+          ["string", "number", "boolean"].includes(typeof data[field]),
+      )
+      .map((field) => [field, data[field]]),
   );
   if (Array.isArray(data.lines))
     values["البنود المحفوظة"] = data.lines
-      .map((line: OpData) =>
-        [
+      .map((line: OpData) => {
+        const safeFields = [
           "name",
           "number",
           "size",
           "color",
+          "colorNumber",
           "grams",
           "issuedGrams",
+          "receivedGrams",
           "missingGrams",
+          "quantity",
+          "unit",
+          "otherUnit",
+          "issuedQuantity",
+          "receivedQuantity",
+          "missingQuantity",
           "pairs",
           "deliveredPairs",
           "amount",
           "barcode",
-        ]
+        ];
+        return safeFields
           .filter(
             (field) =>
               line?.[field] != null &&
               ["string", "number"].includes(typeof line[field]),
           )
           .map((field) => `${field}: ${line[field]}`)
+          .join(" · ");
+      })
+      .join(" | ");
+  if (Array.isArray(data.materials))
+    values["بنود المواد الخام المحفوظة"] = data.materials
+      .map((line: OpData) =>
+        Object.entries(materialsLineValues(line, "materials"))
+          .filter(([, value]) => value != null)
+          .map(([label, value]) => `${label}: ${value}`)
           .join(" · "),
       )
       .join(" | ");
+  if (values.needles != null) {
+    values["إبر تالفة أثناء الإنتاج"] = values.needles;
+    delete values.needles;
+  }
   return values;
 }
+
+function materialsPrintableLines(data: OpData, purchase = false): OpData {
+  return Object.fromEntries(
+    (
+      [
+        ["lines", "threads"],
+        ["materials", "materials"],
+      ] as const
+    ).flatMap(([field, section]) =>
+      Array.isArray(data[field])
+        ? data[field].map((line: OpData, index: number) => [
+            `${section === "threads" ? "خيط" : "مادة خام"} ${index + 1}`,
+            Object.entries(
+              materialsLineValues(
+                purchase
+                  ? {
+                      ...line,
+                      grams: line.missingGrams ?? line.grams,
+                      quantity: line.missingQuantity ?? line.quantity,
+                      issuedGrams: undefined,
+                      receivedGrams: undefined,
+                      issuedQuantity: undefined,
+                      receivedQuantity: undefined,
+                    }
+                  : line,
+                section,
+              ),
+            )
+              .filter(([, value]) => value != null)
+              .map(([label, value]) => `${label}: ${value}`)
+              .join(" · "),
+          ])
+        : [],
+    ),
+  );
+}
+
+function materialsPrintProduct(data: OpData): OpData {
+  return {
+    ...orderTimelineProductValues(data),
+    "كمية منتج الأمر (زوج)": data.pairs ?? "غير مسجلة",
+    "كمية منتج الأمر (درزن وزوج)":
+      data.pairs == null ? "غير مسجلة" : pairsText(Number(data.pairs)),
+  };
+}
+
 export function RecordPrint({
   record,
   snapshot,
@@ -416,6 +612,13 @@ export function RecordPrint({
   disabled?: boolean;
 }) {
   const action = useAction(async () => undefined, disabled);
+  const isMaterials = ["yarn_request", "purchase_request"].includes(
+    record.kind,
+  );
+  const materialHistory = isMaterials
+    ? buildMaterialsRequestHistory(snapshot, { requestId: record.id })
+    : [];
+
   const identity = productionOrderIdentity(snapshot.records, record);
   const tracking = identity
     ? {
@@ -437,7 +640,26 @@ export function RecordPrint({
             "sendCount",
           ].map((field) => [field, record.data[field]]),
         )
-      : operationalPrintValues(record.data);
+      : isMaterials
+        ? {
+            ...operationalPrintValues(record.data),
+            ...materialsPrintProduct(record.data),
+            ...materialsPrintableLines(
+              record.data,
+              record.kind === "purchase_request",
+            ),
+            ...materialsWorkflowValues(
+              record.data,
+              record.kind === "purchase_request"
+                ? "purchase.prepare"
+                : undefined,
+              snapshot.serverTime,
+            ),
+            "شروط الطلب": MATERIALS_REQUEST_TERMS.join(" "),
+            "دوام المستودعات":
+              "الأحد–الخميس 10:00–19:00، الجمعة والسبت خارج الدوام — Asia/Riyadh",
+          }
+        : operationalPrintValues(record.data);
   const timeline =
     record.kind === "production_order"
       ? buildProductionOrderTimeline(snapshot, { orderId: record.id })
@@ -537,11 +759,13 @@ export function RecordPrint({
       ...tracking,
       المرجع: record.reference,
       الحالة:
-        record.kind === "production_order"
-          ? orderLifecycleStatusLabel(record.status)
-          : record.status === "completed"
-            ? "مكتمل"
-            : record.status,
+        record.kind === "purchase_request"
+          ? "نموذج نواقص قيد المتابعة — ليس اعتماد مشتريات"
+          : record.kind === "production_order"
+            ? orderLifecycleStatusLabel(record.status)
+            : record.status === "completed"
+              ? "مكتمل"
+              : record.status,
       المسؤول:
         snapshot.staff.find(
           (person) => person.id === (record.assigneeId ?? record.ownerId),
@@ -594,10 +818,90 @@ export function RecordPrint({
           "حركات المخزون": entry.movementIds.join("، "),
           ...entry.productValues,
           ...entry.decisionValues,
+          "بنود المواد وكميات الجولة":
+            entry.materialsLines
+              ?.map(
+                (line) =>
+                  `${line.name ?? "غير مسجل"} · رقم ${line.number ?? "غير مسجل"}${line.color ? ` · اللون ${line.color}` : ""}${line.colorNumber ? ` · رقم اللون ${line.colorNumber}` : ""} · المطلوب ${line.requested ?? "غير مسجل"} ${line.unit} · المصروف ${line.issued ?? "غير مسجل"} · المستلم ${line.received ?? "غير مسجل"} · صرف الجولة ${line.issueDelta} · استلام الجولة ${line.receiveDelta} · الناقص ${line.missing ?? "غير مسجل"}`,
+              )
+              .join(" | ") ?? null,
           الحدث: entry.eventId,
           التوقيع: entry.signature ? "موثق" : "غير مسجل",
         }))
-      : history;
+      : isMaterials
+        ? materialHistory.map((entry) => ({
+            المرجع: entry.reference,
+            "رقم أمر الإنتاج": entry.order?.orderNumber ?? "غير مسجل",
+            "تاريخ أمر الإنتاج": entry.order?.orderDate ?? "غير مسجل",
+            الإجراء: entry.actionLabel,
+            "رمز الإجراء": entry.action,
+            "الوقت الفعلي": entry.at,
+            الموظف: entry.actorName,
+            الإصدار: entry.version,
+            ...entry.productValues,
+            "كمية منتج الأمر (زوج)": entry.requestedPairs,
+            "كمية منتج الأمر (درزن وزوج)":
+              entry.requestedPairs == null
+                ? "غير مسجلة"
+                : pairsText(entry.requestedPairs),
+            ...entry.values,
+            ...Object.fromEntries(
+              entry.lines.map((line) => [
+                `${line.section === "threads" ? "خيط" : "مادة خام"} ${line.index + 1}`,
+                `${line.name ?? "غير مسجل"} · رقم ${line.number ?? "غير مسجل"}${line.color ? ` · اللون ${line.color}` : ""}${line.colorNumber ? ` · رقم اللون ${line.colorNumber}` : ""} · الوحدة ${line.unit} · المطلوب ${line.requested ?? "غير مسجل"} · المصروف التراكمي ${line.issued ?? "غير مسجل"} · المستلم التراكمي ${line.received ?? "غير مسجل"} · صرف الجولة ${line.issueDelta} · استلام الجولة ${line.receiveDelta} · الناقص للصرف ${line.missing ?? "غير مسجل"} · المتبقي للاستلام ${line.awaitingReceipt ?? "غير مسجل"}`,
+              ]),
+            ),
+            الحدث: entry.eventId,
+          }))
+        : history;
+  const printMaterials = async (includeCurrent: boolean) => {
+    const rows = includeCurrent
+      ? [...detail, ...timelineHistory]
+      : timelineHistory;
+    const eventData = materialHistory.map(
+      (entry) =>
+        snapshot.events.find((event) => event.id === entry.eventId)?.snapshot ??
+        {},
+    );
+    const dataRows = includeCurrent ? [record.data, ...eventData] : eventData;
+    const cache = new Map<string, string>();
+    const images: (string | undefined)[] = [];
+    for (const data of dataRows) {
+      const product =
+        data.productSnapshot?.data ?? data.productSnapshot ?? data;
+      const image = product.image ?? data.image;
+      if (isOrderSignatureImage(image)) images.push(image);
+      else if (
+        typeof image === "string" &&
+        image.startsWith("private/operations/")
+      ) {
+        if (!cache.has(image)) {
+          const resolved = await openOperationsFile(image);
+          if (!/^https?:\/\//.test(resolved))
+            throw new Error("رابط صورة المنتج الخاصة غير صالح");
+          cache.set(image, resolved);
+        }
+        images.push(cache.get(image));
+      } else images.push(undefined);
+    }
+    await printHtml(
+      orderPrintHtml(
+        `تفاصيل ${record.reference} — خيوط الإنتاج والمواد الخام`,
+        rows,
+        includeCurrent
+          ? [
+              record.kind === "purchase_request"
+                ? record.data.signature
+                : materialHistory.length
+                  ? undefined
+                  : record.data.signature,
+              ...materialHistory.map((entry) => entry.signature),
+            ]
+          : materialHistory.map((entry) => entry.signature),
+        images,
+      ),
+    );
+  };
   return (
     <>
       {action.notices}
@@ -609,20 +913,22 @@ export function RecordPrint({
           onPress={() =>
             void action.perform(
               () =>
-                Promise.resolve(
-                  record.kind === "production_order"
-                    ? printHtml(
-                        orderPrintHtml(
-                          `تفاصيل ${record.reference}`,
-                          [...detail, ...timelineHistory],
-                          [
-                            undefined,
-                            ...timeline.map((entry) => entry.signature),
-                          ],
-                        ),
-                      )
-                    : printRecords(`تفاصيل ${record.reference}`, detail),
-                ),
+                isMaterials
+                  ? printMaterials(true)
+                  : Promise.resolve(
+                      record.kind === "production_order"
+                        ? printHtml(
+                            orderPrintHtml(
+                              `تفاصيل ${record.reference}`,
+                              [...detail, ...timelineHistory],
+                              [
+                                undefined,
+                                ...timeline.map((entry) => entry.signature),
+                              ],
+                            ),
+                          )
+                        : printRecords(`تفاصيل ${record.reference}`, detail),
+                    ),
               "تم فتح التفاصيل للطباعة.",
             )
           }
@@ -634,20 +940,22 @@ export function RecordPrint({
           onPress={() =>
             void action.perform(
               () =>
-                Promise.resolve(
-                  record.kind === "production_order"
-                    ? printHtml(
-                        orderPrintHtml(
-                          `سجل إجراءات ${record.reference}`,
-                          timelineHistory,
-                          timeline.map((entry) => entry.signature),
-                        ),
-                      )
-                    : printRecords(
-                        `سجل إجراءات ${record.reference}`,
-                        timelineHistory,
-                      ),
-                ),
+                isMaterials
+                  ? printMaterials(false)
+                  : Promise.resolve(
+                      record.kind === "production_order"
+                        ? printHtml(
+                            orderPrintHtml(
+                              `سجل إجراءات ${record.reference}`,
+                              timelineHistory,
+                              timeline.map((entry) => entry.signature),
+                            ),
+                          )
+                        : printRecords(
+                            `سجل إجراءات ${record.reference}`,
+                            timelineHistory,
+                          ),
+                    ),
               "تم فتح سجل الإجراءات للطباعة.",
             )
           }

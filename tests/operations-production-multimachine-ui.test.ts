@@ -1,0 +1,1081 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
+import { URL } from "node:url";
+import React from "react";
+import ts from "typescript";
+import { describe, expect, it, vi } from "vitest";
+import * as model from "../shared/operations-model";
+import { operationDepartment } from "../shared/operations-engine";
+import * as composition from "../shared/operations-order-composition";
+import * as receipt from "../shared/operations-order-receipt";
+import * as tracking from "../shared/operations-order-tracking";
+import * as input from "../shared/operations-order-input";
+import * as timeline from "../shared/operations-order-timeline";
+import * as machines from "../shared/operations-machines";
+import * as products from "../shared/operations-products";
+import * as calculations from "../shared/operations-production-calculations";
+import type {
+  OpActor,
+  OpCommand,
+  OpRecord,
+  OpSnapshot,
+} from "../shared/operations-model";
+
+const require = createRequire(import.meta.url);
+const now = "2026-12-19T07:00:00.000Z";
+const admin: OpActor = {
+  id: 2,
+  name: "مدير الإنتاج",
+  role: "admin",
+  isActive: 1,
+};
+const make = (
+  id: string,
+  kind: OpRecord["kind"],
+  data: Record<string, any>,
+  status = "active",
+): OpRecord => ({
+  id,
+  kind,
+  data,
+  status,
+  reference: id,
+  version: 3,
+  ownerId: 2,
+  assigneeId: 2,
+  createdAt: now,
+  updatedAt: now,
+});
+const order = (id = "order-1", name = "منتج اختبار") =>
+  make(
+    id,
+    "production_order",
+    {
+      name,
+      size: "M",
+      color: "أبيض",
+      type: "رياضي",
+      pairs: 120,
+      sendCount: 1,
+      receivedAt: now,
+      receivedBy: 2,
+      receivedSendCount: 1,
+      receivedVersion: 3,
+    },
+    "sent",
+  );
+const machine = (name: string) => make(`machine-${name}`, "machine", { name });
+const shift = make("shift-1", "shift", { name: "صباحية" });
+const running = (data: Record<string, any> = {}, status = "running") =>
+  make(
+    "batch-1",
+    "batch",
+    {
+      ...order().data,
+      orderId: "order-1",
+      machineId: "machine-RS2",
+      shiftId: shift.id,
+      barcode: "UNCHANGED",
+      firstPairs: 12,
+      secondPairs: 0,
+      needles: 0,
+      wasteGrams: 6,
+      components: [{ name: "قطن ممشط", grams: 10, unitPricePerKg: null }],
+      ...data,
+    },
+    status,
+  );
+const snapshot = (records: OpRecord[]): OpSnapshot => ({
+  revision: 1,
+  records,
+  events: [],
+  movements: [],
+  permissions: ["production", "orders"],
+  serverTime: now,
+  staff: [
+    { id: 8, name: "أحمد روسو", role: "user", department: "الروسو" },
+    { id: 9, name: "علي روسو", role: "user", department: "الروسو" },
+    { id: 10, name: "موظف القلب", role: "user", department: "القلب" },
+  ],
+});
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+type Elements = React.ReactElement<any>[];
+
+// Only native controls, transport, and auth are inert. The real components, action hook,
+// sorting, receipt, permissions, cost calculations and yarn calculations execute unchanged.
+function harness(actor: OpActor = admin) {
+  const cache: Record<string, any> = {};
+  const hooks = new Map<string, any[]>();
+  let active: any[] = [],
+    cursor = 0;
+  const react = {
+    ...React,
+    useState: (initial: any) => {
+      const states = active,
+        index = cursor++;
+      if (!(index in states))
+        states[index] = typeof initial === "function" ? initial() : initial;
+      return [
+        states[index],
+        (next: any) => {
+          states[index] =
+            typeof next === "function" ? next(states[index]) : next;
+        },
+      ];
+    },
+    useRef: (initial: any) => {
+      const index = cursor++;
+      if (!(index in active)) active[index] = { current: initial };
+      return active[index];
+    },
+    useEffect: () => undefined,
+  };
+  const controls = Object.fromEntries(
+    [
+      "Attachments",
+      "Button",
+      "Card",
+      "Empty",
+      "Field",
+      "Notice",
+      "Quantity",
+      "Row",
+      "Select",
+      "Signature",
+    ].map((name) => [name, name]),
+  );
+  const dependencies: Record<string, any> = {
+    react,
+    "react/jsx-runtime": require("react/jsx-runtime"),
+    "react-native": {
+      Text: "Text",
+      View: "View",
+      Image: "Image",
+      Pressable: "Pressable",
+      StyleSheet: { create: (styles: any) => styles },
+    },
+    "expo-router": {
+      useLocalSearchParams: () => ({}),
+      useRouter: () => ({ push: vi.fn() }),
+    },
+    "../../shared/operations-model": model,
+    "../../shared/operations-engine": { operationDepartment },
+    "../../shared/operations-order-composition": composition,
+    "../../shared/operations-order-receipt": receipt,
+    "../../shared/operations-order-tracking": tracking,
+    "../../shared/operations-order-input": input,
+    "../../shared/operations-order-timeline": timeline,
+    "../../shared/operations-machines": machines,
+    "../../shared/operations-products": products,
+    "../../shared/operations-production-calculations": calculations,
+    "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
+    "../../lib/operations-client": { openOperationsFile: vi.fn() },
+    "../operations-ui": { ...controls, printRecords: vi.fn() },
+    "./order-details": { OrderDetails: "OrderDetails" },
+  };
+  function load(name: string): any {
+    if (cache[name]) return cache[name];
+    const exports: Record<string, any> = {};
+    cache[name] = exports;
+    const source = readFileSync(
+      new URL(
+        `../components/operations-production/${name}.tsx`,
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    const code = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+    }).outputText;
+    runInNewContext(
+      code +
+        (name === "batches"
+          ? "\nexports.BatchStart=BatchStart; exports.BatchCard=BatchCard; exports.MachineCompletion=MachineCompletion;"
+          : ""),
+      {
+        exports,
+        crypto: { randomUUID: () => "multi-machine-ui-key" },
+        require: (dependency: string) => {
+          if (dependency in dependencies) return dependencies[dependency];
+          if (dependency === "./common") return load("common");
+          throw new Error(`Unmapped actual UI dependency: ${dependency}`);
+        },
+      },
+    );
+    return exports;
+  }
+  function render(component: any, props: any): Elements {
+    const elements: Elements = [];
+    const visit = (node: React.ReactNode, path: string) =>
+      React.Children.forEach(node, (child, index) => {
+        if (!React.isValidElement<any>(child)) return;
+        const element = child as React.ReactElement<any>;
+        const childPath = `${path}/${element.key ?? index}`;
+        if (typeof element.type === "function") {
+          active = hooks.get(childPath) ?? [];
+          hooks.set(childPath, active);
+          cursor = 0;
+          visit((element.type as any)(element.props), `${childPath}/component`);
+        } else {
+          elements.push(element);
+          visit(element.props.children, childPath);
+        }
+      });
+    visit(React.createElement(component, props), "root");
+    return elements;
+  }
+  return { load, render };
+}
+const control = (
+  elements: Elements,
+  type: string,
+  label?: string,
+  index = 0,
+) => {
+  const found = elements.filter(
+    (element) =>
+      element.type === type && (!label || element.props.label === label),
+  )[index];
+  expect(found, `${type}: ${label ?? ""}`).toBeDefined();
+  return found!;
+};
+const button = (elements: Elements, title: string) => {
+  const found = elements.find(
+    (element) => element.type === "Button" && element.props.title === title,
+  );
+  expect(found, title).toBeDefined();
+  return found!;
+};
+const checkbox = (elements: Elements, name: string) => {
+  const found = elements.find(
+    (element) =>
+      element.props.accessibilityRole === "checkbox" &&
+      element.props.accessibilityLabel === `اختيار الماكينة ${name}`,
+  );
+  expect(found, name).toBeDefined();
+  return found!;
+};
+const flatten = (value: React.ReactNode): string =>
+  React.Children.toArray(value)
+    .map((child) =>
+      React.isValidElement<any>(child)
+        ? flatten((child as React.ReactElement<any>).props.children)
+        : String(child),
+    )
+    .join("");
+const text = (elements: Elements) =>
+  elements
+    .filter((element) => element.type === "Text")
+    .map((element) => flatten(element.props.children))
+    .join("\n");
+const notices = (elements: Elements) =>
+  elements
+    .filter((element) => element.type === "Notice")
+    .map((element) => element.props.text)
+    .join("\n");
+function startForm(extra: OpRecord[] = [], actor = admin) {
+  const ui = harness(actor);
+  const run = vi.fn(async (command: OpCommand): Promise<any> => {
+    const records = command.data.machineIds.flatMap((machineId: string) =>
+      command.data.products.map((product: any) =>
+        make(
+          `${machineId}:${product.orderId}`,
+          "batch",
+          { ...product, machineId, shiftId: command.data.shiftId },
+          "running",
+        ),
+      ),
+    );
+    return { record: records[0], records };
+  });
+  const props = {
+    snapshot: snapshot([
+      order(),
+      machine("RS10"),
+      machine("RB1"),
+      machine("RS2"),
+      shift,
+      ...extra,
+    ]),
+    initialOrderId: "order-1",
+    run,
+    busy: false,
+  };
+  const render = () => ui.render(ui.load("batches").BatchStart, props);
+  const change = (
+    type: string,
+    label: string | undefined,
+    value: any,
+    index = 0,
+  ) => control(render(), type, label, index).props.onChange(value);
+  const select = (...names: string[]) =>
+    names.forEach((name) => checkbox(render(), name).props.onPress());
+  const submit = async () => {
+    button(render(), "بدء المنتجات المحددة الآن").props.onPress();
+    await tick();
+  };
+  const ready = () => {
+    select("RS2", "RS10", "RB1");
+    change("Select", "الوردية", shift.id);
+    change("Signature", undefined, "signed");
+  };
+  return { ui, run, props, render, change, select, submit, ready };
+}
+function finishForm(current = running(), extra: OpRecord[] = []) {
+  const ui = harness();
+  const run = vi.fn(async (command: OpCommand): Promise<any> => {
+    const canonical = calculations.calculateProductionYarnUsage(
+      command.data.firstPairs,
+      command.data.secondPairs,
+      command.data.components,
+      command.data.wasteGrams,
+    );
+    const saved = {
+      ...current,
+      status: command.action === "batch.finish" ? "finished" : "sent",
+      version: current.version + 1,
+      data: {
+        ...current.data,
+        ...command.data,
+        yarnUsedGrams:
+          command.action === "batch.send"
+            ? current.data.yarnUsedGrams
+            : canonical.yarnUsedGrams,
+      },
+    };
+    const stage = make(
+      "stage-rosso",
+      "stage",
+      {
+        stage: "rosso",
+        batchId: current.id,
+        firstPairs: command.data.firstPairs,
+        secondPairs: command.data.secondPairs,
+      },
+      "pending",
+    );
+    stage.assigneeId = Number(command.data.receiverId);
+    return {
+      record: saved,
+      records: [saved, stage],
+      snapshot: snapshot([saved, stage]),
+    };
+  });
+  const props = {
+    record: current,
+    snapshot: snapshot([current, order(), ...extra]),
+    run,
+    busy: false,
+  };
+  const render = () => ui.render(ui.load("batches").BatchCard, props);
+  const change = (
+    type: string,
+    label: string | undefined,
+    value: any,
+    index = 0,
+  ) => control(render(), type, label, index).props.onChange(value);
+  const open = async () => {
+    button(render(), "حفظ الكميات وإنهاء التشغيل الآن").props.onPress();
+    await tick();
+  };
+  const confirm = async () => {
+    button(render(), "تأكيد إنهاء التشغيل والتحويل إلى الروسو").props.onPress();
+    await tick();
+  };
+  const sign = () => change("Signature", undefined, "signed");
+  return { ui, run, props, render, change, open, confirm, sign };
+}
+
+describe("registered machine helper and multi-machine actual UI", () => {
+  it("exports exactly 28 immutable approved names, numeric families, custom stable sort, without mutating input", () => {
+    expect(machines.APPROVED_MACHINE_NAMES).toHaveLength(28);
+    expect(Object.isFrozen(machines.APPROVED_MACHINE_NAMES)).toBe(true);
+    expect(machines.APPROVED_MACHINE_NAMES).toEqual([
+      ...[...Array(11)].map((_, i) => `RS${i + 1}`),
+      ...[...Array(9)].map((_, i) => `RB${i + 1}`),
+      ...[...Array(6)].map((_, i) => `NS${i + 1}`),
+      "LT1",
+      "LT2",
+    ]);
+    const rows = [
+      machine("خاص10"),
+      machine("LT2"),
+      machine("NS6"),
+      machine("RB9"),
+      machine("RS10"),
+      machine("RS2"),
+      machine("خاص2"),
+      machine("خاص2"),
+    ];
+    const original = [...rows];
+    const sorted = machines.sortMachines(rows);
+    expect(sorted.map((record) => record.data.name)).toEqual([
+      "RS2",
+      "RS10",
+      "RB9",
+      "NS6",
+      "LT2",
+      "خاص2",
+      "خاص2",
+      "خاص10",
+    ]);
+    expect(sorted[5]).toBe(rows[6]);
+    expect(sorted[6]).toBe(rows[7]);
+    expect(rows).toEqual(original);
+  });
+  it("renders registered-only horizontal wrapped RTL checkboxes with LTR codes, selects three, and starts the entire 3x2 matrix in one API call", async () => {
+    const form = startForm([order("order-2", "منتج ثان")]);
+    expect(
+      form
+        .render()
+        .filter((element) => element.props.accessibilityRole === "checkbox")
+        .map((element) => element.props.accessibilityLabel),
+    ).toEqual([
+      "اختيار الماكينة RS2",
+      "اختيار الماكينة RS10",
+      "اختيار الماكينة RB1",
+    ]);
+    const grid = form
+      .render()
+      .find(
+        (element) =>
+          element.props.accessibilityLabel ===
+          "المكائن المسجلة للاختيار المتعدد",
+      )!;
+    expect(grid.props.style).toMatchObject({
+      direction: "rtl",
+      flexDirection: "row",
+      flexWrap: "wrap",
+    });
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.type === "Select" && element.props.label === "الماكينة",
+        ),
+    ).toBe(false);
+    expect(
+      checkbox(form.render(), "RS2").props.children[1].props.style[1]
+        .writingDirection,
+    ).toBe("ltr");
+    form.ready();
+    button(form.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
+    form.change("Select", "أمر الإنتاج", "order-2", 1);
+    form.change("Signature", undefined, "signed-last");
+    const before = form.render();
+    expect(
+      before.findIndex((element) => element.type === "Signature"),
+    ).toBeGreaterThan(
+      before.findIndex((element) => element.type === "Attachments"),
+    );
+    expect(
+      before.findIndex(
+        (element) =>
+          element.type === "Button" &&
+          element.props.title === "بدء المنتجات المحددة الآن",
+      ),
+    ).toBeGreaterThan(
+      before.findIndex((element) => element.type === "Signature"),
+    );
+    expect(text(before)).toContain("RS2: منتجات مسجلة");
+    expect(text(before)).toContain("RS10: منتجات مسجلة");
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      action: "batch.startGroup",
+      data: {
+        machineIds: ["machine-RS2", "machine-RS10", "machine-RB1"],
+        shiftId: shift.id,
+        products: [{ orderId: "order-1" }, { orderId: "order-2" }],
+        signature: "signed-last",
+        attachments: [],
+      },
+    });
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("pairs");
+    expect(control(form.render(), "Signature").props.value).toBe("");
+    expect(control(form.render(), "Select", "أمر الإنتاج").props.value).toBe(
+      "",
+    );
+  });
+  it("allows one order across three machines without multiplying the requested quantity", async () => {
+    const form = startForm();
+    form.ready();
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.products).toEqual([
+      { orderId: "order-1" },
+    ]);
+    expect(text(form.render())).toContain("لا تتضاعف كمية أمر الإنتاج");
+  });
+  it("validates all selected machine variant caps before signature or API and never silently removes a product", async () => {
+    const active = Array.from({ length: 5 }, (_, i) =>
+      make(
+        `active-${i}`,
+        "batch",
+        {
+          machineId: "machine-RS10",
+          shiftId: shift.id,
+          startedAt: now,
+          name: `منتج ${i}`,
+          size: "M",
+          color: "أبيض",
+          type: "رياضي",
+        },
+        "sent",
+      ),
+    );
+    const form = startForm(active);
+    form.ready();
+    await form.submit();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain(
+      "الحد خمسة أنواع منتجات على الماكينة RS10",
+    );
+    expect(control(form.render(), "Select", "أمر الإنتاج").props.value).toBe(
+      "order-1",
+    );
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+    const other = startForm();
+    for (let i = 1; i < 5; i++)
+      button(other.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
+    expect(
+      other
+        .render()
+        .filter(
+          (element) =>
+            element.type === "Select" && element.props.label === "أمر الإنتاج",
+        ),
+    ).toHaveLength(5);
+    expect(
+      button(other.render(), "إضافة منتج للتشغيل نفسه").props.disabled,
+    ).toBe(true);
+  });
+  it.each([undefined, {}, { record: running() }, { records: [running()] }])(
+    "retains all fields and signature on incomplete group response %j",
+    async (response) => {
+      const form = startForm();
+      form.ready();
+      form.run.mockImplementation(async () => response);
+      await form.submit();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      expect(control(form.render(), "Select", "أمر الإنتاج").props.value).toBe(
+        "order-1",
+      );
+      expect(
+        checkbox(form.render(), "RS10").props.accessibilityState.checked,
+      ).toBe(true);
+      expect(notices(form.render())).toMatch(/غير مكتمل|تعذر تأكيد/);
+    },
+  );
+  it("retains inputs on a thrown group failure and locks rapid double presses through actual useAction", async () => {
+    const form = startForm();
+    form.ready();
+    let release!: () => void;
+    form.run.mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      throw new Error("تعذر البدء الذري");
+    });
+    const press = button(form.render(), "بدء المنتجات المحددة الآن").props
+      .onPress;
+    press();
+    press();
+    expect(form.run).toHaveBeenCalledOnce();
+    release();
+    await tick();
+    expect(notices(form.render())).toContain("تعذر البدء الذري");
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+  });
+  it("offers raw-only v2 requests only after an acknowledged response and retains legacy received-grams eligibility", async () => {
+    const request = (id: string, data: Record<string, any>) =>
+      make(
+        id,
+        "yarn_request",
+        { productionOrderId: "order-1", ...data },
+        "partial",
+      );
+    const form = startForm([
+      request("raw-received", {
+        materialsWorkflowVersion: 2,
+        receivedResponseCount: 1,
+        receiveSignature: "ack",
+        receivedGrams: 0,
+        materials: [{ receivedQuantity: 3 }],
+      }),
+      request("raw-no-ack", {
+        materialsWorkflowVersion: 2,
+        receivedResponseCount: 1,
+        receivedGrams: 10,
+      }),
+      request("raw-no-round", {
+        materialsWorkflowVersion: 2,
+        receivedResponseCount: 0,
+        receiveSignature: "ack",
+        receivedGrams: 10,
+      }),
+      request("legacy-received", { receivedGrams: 1 }),
+      request("legacy-empty", { receivedGrams: 0 }),
+      request("other-order", {
+        receivedGrams: 10,
+        productionOrderId: "order-2",
+      }),
+    ]);
+    expect(
+      control(
+        form.render(),
+        "Select",
+        "عهدة خيوط مستلمة مرتبطة",
+      ).props.options.map((option: any) => option.value),
+    ).toEqual(["", "raw-received", "legacy-received"]);
+    form.ready();
+    form.change("Select", "عهدة خيوط مستلمة مرتبطة", "raw-received");
+    await form.submit();
+    expect(form.run.mock.calls[0][0].data.products[0]).toEqual({
+      orderId: "order-1",
+      yarnRequestId: "raw-received",
+    });
+  });
+  it("reviews missing approved names before an explicit sync and never writes on view", async () => {
+    const initial = machines.APPROVED_MACHINE_NAMES.filter(
+      (name) => !["NS2", "NS3", "NS4", "NS5", "NS6"].includes(name),
+    ).map(machine);
+    const added = ["NS2", "NS3", "NS4", "NS5", "NS6"].map(machine);
+    const ui = harness(),
+      props = {
+        snapshot: snapshot(initial),
+        busy: false,
+        run: vi.fn(async (_command: OpCommand) => ({
+          record: added[0],
+          records: added,
+          snapshot: snapshot([...initial, ...added]),
+        })),
+      };
+    const render = () => ui.render(ui.load("batches").MachineCompletion, props);
+    render();
+    expect(props.run).not.toHaveBeenCalled();
+    button(render(), "استكمال قائمة المكائن المعتمدة").props.onPress();
+    expect(props.run).not.toHaveBeenCalled();
+    expect(notices(render())).toContain(
+      "مراجعة قبل الإضافة: NS2، NS3، NS4، NS5، NS6",
+    );
+    button(render(), "تأكيد استكمال قائمة المكائن المعتمدة").props.onPress();
+    await tick();
+    expect(props.run).toHaveBeenCalledOnce();
+    expect(props.run.mock.calls[0][0]).toMatchObject({
+      action: "machine.syncApproved",
+      data: {},
+    });
+  });
+  it("keeps machine completion review on a truthy incomplete response and accepts an explicit historical-name skip", async () => {
+    const ui = harness(),
+      existing = machine("RS1");
+    const run = vi.fn(async (_command: OpCommand): Promise<any> => ({}));
+    const props = { snapshot: snapshot([existing]), run, busy: false };
+    const render = () => ui.render(ui.load("batches").MachineCompletion, props);
+    button(render(), "استكمال قائمة المكائن المعتمدة").props.onPress();
+    button(render(), "تأكيد استكمال قائمة المكائن المعتمدة").props.onPress();
+    await tick();
+    expect(notices(render())).toContain("رد استكمال المكائن غير مكتمل");
+    button(render(), "تأكيد استكمال قائمة المكائن المعتمدة");
+    run.mockImplementation(async () => ({
+      record: existing,
+      records: [],
+      snapshot: snapshot([existing]),
+    }));
+    button(render(), "تأكيد استكمال قائمة المكائن المعتمدة").props.onPress();
+    await tick();
+    expect(
+      render().some(
+        (element) =>
+          element.props.title === "تأكيد استكمال قائمة المكائن المعتمدة",
+      ),
+    ).toBe(false);
+  });
+  it.each([
+    { ...admin, role: "user", department: "الإنتاج" },
+    { ...admin, role: "manager", department: "المستودعات" },
+    { ...admin, isActive: 0 },
+  ])("does not offer sync to an unqualified actor %j", (actor) => {
+    const ui = harness(actor),
+      run = vi.fn();
+    const output = ui.render(ui.load("batches").MachineCompletion, {
+      snapshot: snapshot([machine("RS1")]),
+      run,
+      busy: false,
+    });
+    expect(output.some((element) => element.type === "Button")).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe("actual automatic production consumption and quantity-first display", () => {
+  it("uses both grades, actual component weights plus waste, rounds six decimals, and never uses order grams", () => {
+    expect(
+      calculations.calculateProductionYarnUsage(10, 2, [{ grams: 10 }], 6),
+    ).toEqual({
+      pairWeightGrams: 10,
+      productWeightGrams: 120,
+      yarnUsedGrams: 126,
+      wastePercent: 4.761905,
+    });
+    expect(
+      calculations.calculateProductionYarnUsage(1, 0, [{ grams: NaN }], 6)
+        .wastePercent,
+    ).toBeNull();
+    expect(
+      calculations.calculateProductionYarnUsage(1, 0, [{ grams: 0 }], 0)
+        .yarnUsedGrams,
+    ).toBeNull();
+    expect(
+      calculations.calculateProductionYarnUsage(1, 0, [{ grams: 1 }], NaN)
+        .wastePercent,
+    ).toBeNull();
+  });
+  it("places first then second grade and damaged needles before lengthy components, updates usage live and has no manual consumption field", () => {
+    const form = finishForm(),
+      output = form.render();
+    expect(
+      output
+        .filter((element) => element.type === "Quantity")
+        .map((element) => element.props.label),
+    ).toEqual(["النخب الأول", "النخب الثاني"]);
+    expect(
+      output.findIndex((element) => element.type === "Quantity"),
+    ).toBeLessThan(
+      output.findIndex(
+        (element) =>
+          element.type === "Field" &&
+          element.props.label === "وزن المكون بالجرام",
+      ),
+    );
+    control(output, "Field", "إبر تالفة أثناء الإنتاج");
+    expect(
+      output.some(
+        (element) =>
+          element.type === "Field" &&
+          /الخيوط المستخدمة/.test(element.props.label),
+      ),
+    ).toBe(false);
+    expect(text(output)).toContain(
+      "الخيوط المستخدمة بالجرام — محسوبة آليًا: 126",
+    );
+    expect(text(output)).toContain("4.76%");
+    form.change("Quantity", "النخب الثاني", 2);
+    expect(text(form.render())).toContain("محسوبة آليًا: 146");
+    form.change("Field", "وزن المكون بالجرام", "20");
+    expect(text(form.render())).toContain("محسوبة آليًا: 286");
+  });
+  it.each([
+    [0, "#237451", "أقل من الحد 5%"],
+    [4.99, "#237451", "أقل من الحد 5%"],
+    [5, "#946200", "عند الحد 5%"],
+    [5.01, "#AA3434", "يتجاوز الحد 5%"],
+  ])(
+    "uses explicit threshold text and color for %s percent",
+    (percent, color, label) => {
+      const waste = (120 * Number(percent)) / (100 - Number(percent));
+      const form = finishForm(running({ wasteGrams: waste }));
+      const summary = form
+        .render()
+        .find(
+          (element) =>
+            element.type === "Text" &&
+            flatten(element.props.children).includes("نسبة الهدر:"),
+        )!;
+      expect(flatten(summary.props.children)).toContain(label);
+      expect(summary.props.style[1].color).toBe(color);
+    },
+  );
+  it("keeps a missing denominator unknown and preserves historical consumption without rewriting or recalculation on view", () => {
+    const form = finishForm(
+      running({ components: [{ name: "قطن ممشط", grams: 0 }], wasteGrams: 0 }),
+    );
+    expect(text(form.render())).toContain("غير محسوب — لا مقام موجب مكتمل");
+    expect(text(form.render())).not.toContain("0.00%");
+    expect(form.run).not.toHaveBeenCalled();
+    const historical = finishForm(
+      running(
+        { yarnUsedGrams: 777, wasteGrams: 9, wastePercentage: 1.158301 },
+        "sent",
+      ),
+    );
+    expect(text(historical.render())).toContain(
+      "الخيوط المستخدمة المسجلة بالجرام: 777",
+    );
+    expect(text(historical.render())).toContain("كمية الهدر: 9 جم");
+    expect(historical.run).not.toHaveBeenCalled();
+  });
+});
+
+describe("actual finish review, atomic transfer and legacy compatibility", () => {
+  it("first click only opens receiver review, receiver is required, signature is last, then sends one atomic command", async () => {
+    const form = finishForm();
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(
+      control(form.render(), "Select", "موظف الروسو المستلم").props.value,
+    ).toBe("");
+    await form.confirm();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("اختر موظف الروسو المستلم");
+    const options = control(form.render(), "Select", "موظف الروسو المستلم")
+      .props.options;
+    expect(options.map((option: any) => option.label)).toEqual([
+      "اختر موظف الروسو المستلم",
+      "أحمد روسو",
+      "علي روسو",
+    ]);
+    form.change("Select", "موظف الروسو المستلم", "8");
+    await form.confirm();
+    expect(notices(form.render())).toContain("التوقيع مطلوب");
+    form.sign();
+    const elements = form.render();
+    expect(
+      elements.findIndex((element) => element.type === "Signature"),
+    ).toBeGreaterThan(
+      elements.findIndex(
+        (element) =>
+          element.type === "Select" &&
+          element.props.label === "موظف الروسو المستلم",
+      ),
+    );
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      action: "batch.finishAndSend",
+      id: "batch-1",
+      version: 3,
+      data: {
+        receiverId: 8,
+        firstPairs: 12,
+        secondPairs: 0,
+        needles: 0,
+        wasteGrams: 6,
+        yarnUsedGrams: 126,
+        signature: "signed",
+      },
+    });
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
+  });
+  it("locks double confirmation clicks in the actual action hook", async () => {
+    const form = finishForm();
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    let release!: () => void;
+    form.run.mockImplementation(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      throw new Error("تعذر التحويل");
+    });
+    const press = button(
+      form.render(),
+      "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+    ).props.onPress;
+    press();
+    press();
+    expect(form.run).toHaveBeenCalledOnce();
+    release();
+    await tick();
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+  });
+  it("accepts canonical null consumption for missing actual weights without clearing on an incomplete response", async () => {
+    const form = finishForm(
+      running({
+        components: [{ name: "قطن ممشط", grams: 0, unitPricePerKg: null }],
+        wasteGrams: 0,
+      }),
+    );
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).toMatchObject({
+      yarnUsedGrams: 0,
+      yarnUsageCalculation: "production_components",
+    });
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
+    expect(notices(form.render())).not.toContain("غير مكتمل");
+  });
+  it.each([
+    undefined,
+    {},
+    { record: running({}, "finished") },
+    { record: { ...running({}, "sent"), version: 4 } },
+  ])(
+    "holds values and signature if atomic response is absent or lacks Rosso stage %j",
+    async (response) => {
+      const form = finishForm();
+      await form.open();
+      form.change("Select", "موظف الروسو المستلم", "8");
+      form.sign();
+      form.run.mockImplementation(async () => response);
+      await form.confirm();
+      expect(control(form.render(), "Signature").props.value).toBe("signed");
+      expect(control(form.render(), "Field", "الهدر بالجرام").props.value).toBe(
+        "6",
+      );
+      expect(
+        control(form.render(), "Select", "موظف الروسو المستلم").props.value,
+      ).toBe("8");
+      expect(notices(form.render())).toMatch(/غير مكتمل|تعذر تأكيد/);
+    },
+  );
+  it("rejects a sent-batch response with a Rosso stage assigned to a different receiver", async () => {
+    const form = finishForm();
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    form.run.mockImplementation(async (command) => ({
+      record: { ...running({ ...command.data }, "sent"), version: 4 },
+      records: [
+        {
+          ...make(
+            "wrong-stage",
+            "stage",
+            {
+              stage: "rosso",
+              batchId: "batch-1",
+              firstPairs: 12,
+              secondPairs: 0,
+            },
+            "pending",
+          ),
+          assigneeId: 9,
+        },
+      ],
+    }));
+    await form.confirm();
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+    expect(notices(form.render())).toContain("لم يؤكد الرد عهدة الروسو");
+  });
+  it("invalidates confirmation after a field edit and requires a fresh signature after receiver change", async () => {
+    const form = finishForm();
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    const stale = button(
+      form.render(),
+      "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+    );
+    form.change("Field", "الهدر بالجرام", "7");
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+        ),
+    ).toBe(false);
+    expect(notices(form.render())).toContain("ألغيت صلاحية التأكيد السابق");
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Field", "الهدر بالجرام", "6");
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+        ),
+    ).toBe(false);
+    await form.open();
+    form.sign();
+    form.change("Select", "موظف الروسو المستلم", "9");
+    expect(control(form.render(), "Signature").props.value).toBe("");
+    await form.confirm();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(stale).toBeDefined();
+  });
+  it("blocks invalid quantities without opening review and preserves the draft reason", async () => {
+    const form = finishForm();
+    form.change("Field", "إبر تالفة أثناء الإنتاج", "-1");
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("أعداد صحيحة غير سالبة");
+    expect(
+      control(form.render(), "Field", "إبر تالفة أثناء الإنتاج").props.value,
+    ).toBe("-1");
+  });
+  it("requires explicit latest technical version review and invalidates it if the master changes", async () => {
+    const master = make("product-1", "product", {
+      technicalProfile: { components: [{ name: "قطن ممشط", grams: 11 }] },
+    });
+    master.version = 8;
+    const form = finishForm(
+      running({ productId: master.id, technicalProductVersion: 7 }),
+      [master],
+    );
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("راجع واعتمد أحدث إصدار");
+    button(
+      form.render(),
+      "مراجعة واعتماد أحدث إصدار فني لهذه الدفعة",
+    ).props.onPress();
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    master.version = 9;
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
+        ),
+    ).toBe(false);
+    button(
+      form.render(),
+      "مراجعة واعتماد أحدث إصدار فني لهذه الدفعة",
+    ).props.onPress();
+    await form.open();
+    form.sign();
+    await form.confirm();
+    expect(form.run.mock.calls[0][0].data.reviewedTechnicalProductVersion).toBe(
+      9,
+    );
+  });
+  it("retains explicit legacy finished edit-only batch.finish and separate send without deleting printing or barcode", async () => {
+    const form = finishForm(
+      running({ yarnUsedGrams: 777, wastePercentage: 1 }, "finished"),
+    );
+    expect(text(form.render())).toContain("UNCHANGED");
+    button(form.render(), "طباعة التفاصيل");
+    button(form.render(), "طباعة سجل الإجراءات");
+    button(
+      form.render(),
+      "تعديل الكميات والمكونات قبل الإرسال",
+    ).props.onPress();
+    form.sign();
+    button(form.render(), "حفظ تعديل الكميات والمكونات").props.onPress();
+    await tick();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].action).toBe("batch.finish");
+    expect(form.run.mock.calls[0][0].data.yarnUsedGrams).toBe(126);
+    expect(form.run.mock.calls[0][0].data.yarnUsageCalculation).toBe(
+      "production_components",
+    );
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("receiverId");
+    const legacy = finishForm(running({}, "finished"));
+    legacy.change("Select", "موظف الروسو المستلم", "8");
+    legacy.sign();
+    button(legacy.render(), "إرسال الإنتاج إلى الروسو").props.onPress();
+    await tick();
+    expect(legacy.run.mock.calls[0][0].action).toBe("batch.send");
+  });
+});

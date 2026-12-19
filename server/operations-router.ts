@@ -21,14 +21,19 @@ export const operationsCommandSchema = z
       "order.file",
       "product.save",
       "product.delete",
+      "yarn.submit",
+      "yarn.warehouseReceive",
       "yarn.save",
       "yarn.send",
       "yarn.issue",
       "yarn.receive",
       "machine.save",
+      "machine.syncApproved",
       "shift.save",
       "batch.start",
+      "batch.startGroup",
       "batch.finish",
+      "batch.finishAndSend",
       "batch.send",
       "stage.receive",
       "stage.deliver",
@@ -64,12 +69,28 @@ export const operationsCommandSchema = z
   .superRefine((command, ctx) => {
     if (isRecordLifecycleAction(command.action)) {
       if (!command.id || command.version === undefined)
-        ctx.addIssue({ code: "custom", path: ["id"], message: "معرّف السجل وإصداره مطلوبان للإجراء الإداري" });
+        ctx.addIssue({
+          code: "custom",
+          path: ["id"],
+          message: "معرّف السجل وإصداره مطلوبان للإجراء الإداري",
+        });
       const { reason, signature } = command.data;
       if (typeof reason !== "string" || !reason.trim() || reason.length > 4000)
-        ctx.addIssue({ code: "custom", path: ["data", "reason"], message: "سبب الإجراء مطلوب ولا يتجاوز 4000 حرف" });
-      if (typeof signature !== "string" || !signature.trim() || signature.length > 500_000)
-        ctx.addIssue({ code: "custom", path: ["data", "signature"], message: "التوقيع مطلوب وغير صالح" });
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "reason"],
+          message: "سبب الإجراء مطلوب ولا يتجاوز 4000 حرف",
+        });
+      if (
+        typeof signature !== "string" ||
+        !signature.trim() ||
+        signature.length > 500_000
+      )
+        ctx.addIssue({
+          code: "custom",
+          path: ["data", "signature"],
+          message: "التوقيع مطلوب وغير صالح",
+        });
     }
     if (command.id && command.version === undefined)
       ctx.addIssue({

@@ -232,6 +232,7 @@ export interface ProductionOrderTimelineEntry {
   receivedVersion: number | null;
   productValues: Record<string, string | number | null>;
   decisionValues: Record<string, string | number | null>;
+  materialsLines?: MaterialsHistoryLine[];
 }
 
 const expectedKind = (action: string): OpRecord["kind"] | null =>
@@ -414,7 +415,43 @@ export function buildProductionOrderTimeline(
       decisionValues: orderTimelineDecisionValues(event),
     });
   }
-  return entries;
+  for (const material of buildMaterialsRequestHistory(state, options)) {
+    entries.push({
+      id: material.id,
+      eventId: material.eventId,
+      recordId: material.recordId,
+      recordKind: material.recordKind,
+      reference: material.reference,
+      action: material.action,
+      actionLabel: material.actionLabel,
+      at: material.at,
+      actorId: material.actorId,
+      actorName: material.actorName,
+      version: material.version,
+      signature: material.signature,
+      order: material.order,
+      batchId: null,
+      batchReference: null,
+      stage: null,
+      stageLabel: null,
+      requestedPairs: material.requestedPairs,
+      firstPairs: null,
+      secondPairs: null,
+      storedPairs: null,
+      movementIds: [],
+      sendCount: null,
+      receivedVersion: null,
+      productValues: material.productValues,
+      decisionValues: material.values,
+      materialsLines: material.lines,
+    });
+  }
+  return entries.sort(
+    (a, b) =>
+      a.at.localeCompare(b.at) ||
+      a.version - b.version ||
+      a.id.localeCompare(b.id),
+  );
 }
 
 /** The current receipt exists only after the latest send/edit and with an actual receive event. */
@@ -463,4 +500,369 @@ export function currentProductionOrderReceipt(
       (entry) => entry.eventId === receipt.id,
     ) ?? null
   );
+}
+
+/** Shared read-only presentation contract for threads and raw materials. */
+export const MATERIALS_ACTION_NAMES: Record<string, string> = {
+  "yarn.save": "حفظ طلب خيوط الإنتاج والمواد الخام",
+  "yarn.submit": "حفظ وإرسال طلب خيوط الإنتاج والمواد الخام",
+  "yarn.send": "إرسال طلب خيوط الإنتاج والمواد الخام",
+  "yarn.warehouseReceive": "استلام الطلب لدى المستودع",
+  "yarn.issue": "صرف المواد وإرسال رد المستودع",
+  "yarn.receive": "تم الاستلام لدى الإنتاج",
+};
+
+export { MATERIALS_REQUEST_TERMS } from "./operations-materials";
+
+export function materialsUnitLabel(line: OpData): string {
+  const unit = string(line.unit);
+  if (unit === "أخرى" || unit === "other")
+    return string(line.otherUnit) ?? "أخرى — اسم الوحدة غير مسجل";
+  return (
+    ({ piece: "حبة", carton: "كرتون", gallon: "جالون" }[unit ?? ""] ?? unit) ||
+    "وحدة غير مسجلة"
+  );
+}
+
+/** No client clock: a late label is relative to an explicit server snapshot only. */
+export function materialsDeadlineLabel(
+  deadline: unknown,
+  serverTime?: string,
+): string | null {
+  const due = string(deadline);
+  if (!due || !Number.isFinite(Date.parse(due))) return null;
+  if (!serverTime || !Number.isFinite(Date.parse(serverTime)))
+    return "موعد مسجل — تقييم التأخر غير متاح دون وقت الخادم";
+  return Date.parse(serverTime) > Date.parse(due)
+    ? `متأخر حسب لقطة الخادم ${serverTime}`
+    : `ضمن الموعد حسب لقطة الخادم ${serverTime}`;
+}
+
+/** Only the note belonging to this action is exposed in historical rows. */
+export function materialsWorkflowValues(
+  data: OpData,
+  action?: string,
+  serverTime?: string,
+): Record<string, string | number | null> {
+  const send =
+    !action || ["yarn.save", "yarn.submit", "yarn.send"].includes(action);
+  const warehouse = !action || action === "yarn.warehouseReceive";
+  const issue = !action || action === "yarn.issue";
+  const receive = !action || action === "yarn.receive";
+  const purchase = action === "purchase.prepare";
+  const mode = string(
+    data.issueMode ?? data.mode ?? object(data.lastResponse).mode,
+  );
+  const resend = action === "yarn.send" && !!string(data.resendAt);
+  return {
+    "إصدار دورة المواد": numeric(data.materialsWorkflowVersion),
+    "مدير الإنتاج":
+      string(data.productionManagerName) ?? numeric(data.productionManagerId),
+    "معرّف مدير الإنتاج": numeric(data.productionManagerId),
+    "مدير المستودعات":
+      string(data.warehouseManagerName) ?? numeric(data.warehouseManagerId),
+    "معرّف مدير المستودعات": numeric(data.warehouseManagerId),
+    "ملاحظات الطلب والإجراءات":
+      send && !resend ? string(data.requestNotes) : null,
+    "ملاحظات إعادة الإرسال والإجراءات":
+      resend || !action ? string(data.resendNotes) : null,
+    "وقت إعادة الإرسال": resend || !action ? string(data.resendAt) : null,
+    "معيد الإرسال":
+      resend || !action
+        ? (string(data.resendByName) ?? numeric(data.resendBy))
+        : null,
+    "عدد إعادات الإرسال": numeric(data.resendCount),
+    "وقت إرسال الطلب": send ? string(data.sentAt) : null,
+    "مرسل الطلب": send
+      ? (string(data.sentByName) ?? numeric(data.sentBy))
+      : null,
+    "ملاحظات استلام المستودع والإجراءات": warehouse
+      ? string(data.warehouseReceiptNotes)
+      : null,
+    "وقت استلام المستودع": warehouse ? string(data.warehouseReceivedAt) : null,
+    "مستلم المستودع": warehouse
+      ? (string(data.warehouseReceivedByName) ??
+        numeric(data.warehouseReceivedBy))
+      : null,
+    "ملاحظات رد المستودع والإجراءات": issue
+      ? string(data.warehouseNotes)
+      : null,
+    "وقت رد المستودع": issue ? string(data.respondedAt) : null,
+    "مسؤول رد المستودع": issue
+      ? (string(data.respondedByName) ?? numeric(data.respondedBy))
+      : null,
+    "وقت الصرف المسجل": issue ? string(data.issuedAt) : null,
+    "نوع رد المستودع": issue
+      ? mode === "full"
+        ? "متوفر كامل"
+        : mode === "partial"
+          ? "متوفر جزئي"
+          : mode
+      : null,
+    "رقم رد المستودع": numeric(data.responseCount),
+    "رقم الرد المستلم": receive ? numeric(data.receivedResponseCount) : null,
+    "ملاحظات استلام الإنتاج والإجراءات": receive
+      ? string(data.receiptNotes)
+      : null,
+    "وقت استلام الإنتاج": receive ? string(data.receivedAt) : null,
+    "مستلم الإنتاج": receive
+      ? (string(data.receivedByName) ?? numeric(data.receivedBy))
+      : null,
+    "موعد التوفير الأساسي — 8 ساعات عمل": string(data.supplyDeadlineAt),
+    "حالة موعد التوفير الأساسي": materialsDeadlineLabel(
+      data.supplyDeadlineAt,
+      serverTime,
+    ),
+    "موعد وعد توفير النواقص": string(data.shortageDueAt),
+    "حالة موعد النواقص": materialsDeadlineLabel(data.shortageDueAt, serverTime),
+    "مرجع نموذج شراء النواقص": string(
+      data.purchaseRequestReference ?? data.purchaseRequestId,
+    ),
+    "ملاحظات إعداد نموذج النواقص": purchase
+      ? string(data.warehouseNotes ?? data.notes)
+      : null,
+    "مُعد نموذج النواقص": purchase
+      ? (string(data.preparedByName) ?? numeric(data.preparedBy))
+      : null,
+    "وقت إعداد نموذج النواقص": purchase ? string(data.preparedAt) : null,
+    "حالة نموذج النواقص": purchase
+      ? "نموذج نواقص للمتابعة — لا يمثل اعتماد مشتريات أو تنفيذ شراء"
+      : null,
+  };
+}
+
+export type MaterialsSection = "threads" | "materials";
+export interface MaterialsHistoryLine {
+  section: MaterialsSection;
+  index: number;
+  name: string | null;
+  number: string | null;
+  color: string | null;
+  colorNumber: string | null;
+  unit: string;
+  requested: number | null;
+  issued: number | null;
+  received: number | null;
+  issueDelta: number;
+  receiveDelta: number;
+  missing: number | null;
+  awaitingReceipt: number | null;
+}
+
+/** Explicit per-line allowlist, suitable for current details and old immutable snapshots. */
+export function materialsLineValues(
+  line: OpData,
+  section: MaterialsSection,
+): Record<string, string | number | null> {
+  const thread = section === "threads";
+  const required = numeric(
+    thread
+      ? (line.grams ?? line.missingGrams)
+      : (line.quantity ?? line.missingQuantity),
+  );
+  const issued = numeric(thread ? line.issuedGrams : line.issuedQuantity);
+  const received = numeric(thread ? line.receivedGrams : line.receivedQuantity);
+  return {
+    القسم: thread ? "خيوط الإنتاج" : "مواد خام",
+    الصنف: string(line.name),
+    "رقم الصنف": string(line.number),
+    "لون الصنف": thread ? string(line.color) : null,
+    "رقم لون الصنف": thread ? string(line.colorNumber) : null,
+    الوحدة: thread ? "جم" : materialsUnitLabel(line),
+    "المطلوب بوحدة البند": required,
+    "المصروف التراكمي بوحدة البند": issued,
+    "المستلم التراكمي بوحدة البند": received,
+    "المتبقي للصرف بوحدة البند":
+      required !== null && issued !== null
+        ? Math.max(0, Number((required - issued).toFixed(12)))
+        : null,
+    "المتبقي للاستلام بوحدة البند":
+      required !== null && received !== null
+        ? Math.max(0, Number((required - received).toFixed(12)))
+        : null,
+  };
+}
+
+export interface MaterialsRequestHistoryEntry {
+  id: string;
+  eventId: string;
+  recordId: string;
+  recordKind: "yarn_request" | "purchase_request";
+  reference: string;
+  action: string;
+  actionLabel: string;
+  at: string;
+  actorId: number;
+  actorName: string;
+  version: number;
+  signature?: string;
+  order: ProductionOrderIdentity | null;
+  productValues: Record<string, string | number | null>;
+  requestedPairs: number | null;
+  values: Record<string, string | number | null>;
+  lines: MaterialsHistoryLine[];
+}
+
+/**
+ * Replays all authorized immutable snapshots before any caller's period filter.
+ * Cumulative issued/received counters are distinct; each ACK counts only its new
+ * received counter. Legacy snapshots without receivedGrams may acknowledge their
+ * issued counter; version 2 never invents a missing received counter. No ledger
+ * is created, read or summed here. Purchase mirrors are preparation, not issues.
+ */
+export function buildMaterialsRequestHistory(
+  state: Pick<OpState, "records" | "events"> & { serverTime?: string },
+  options: { requestId?: string; orderId?: string } = {},
+): MaterialsRequestHistoryEntry[] {
+  const records = new Map(state.records.map((r) => [r.id, r]));
+  const issuedBefore = new Map<string, number>();
+  const receivedBefore = new Map<string, number>();
+  const events = [...new Map(state.events.map((e) => [e.id, e])).values()].sort(
+    (a, b) =>
+      a.at.localeCompare(b.at) ||
+      a.version - b.version ||
+      a.id.localeCompare(b.id),
+  );
+  const history: MaterialsRequestHistoryEntry[] = [];
+  for (const event of events) {
+    const record = records.get(event.recordId);
+    if (
+      !record ||
+      event.recordKind !== record.kind ||
+      !["yarn_request", "purchase_request"].includes(record.kind)
+    )
+      continue;
+    if (options.requestId && record.id !== options.requestId) continue;
+    const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[event.action];
+    if (!MATERIALS_ACTION_NAMES[event.action] && !administrative) continue;
+    const data = event.snapshot;
+    // Identity fields alone may fall back to the authorized record, never notes or quantities.
+    const order = productionOrderIdentity(state.records, {
+      ...record,
+      data: {
+        orderId:
+          data.orderId ??
+          data.productionOrderId ??
+          data.linkedProductionOrderId ??
+          record.data.orderId ??
+          record.data.productionOrderId ??
+          record.data.linkedProductionOrderId,
+        orderNumber: data.orderNumber ?? record.data.orderNumber,
+        orderDate: data.orderDate ?? record.data.orderDate,
+        orderKind: data.orderKind ?? record.data.orderKind,
+      },
+    });
+    const purchase = record.kind === "purchase_request";
+    const lines: MaterialsHistoryLine[] = [];
+    for (const section of ["threads", "materials"] as const) {
+      const saved = section === "threads" ? data.lines : data.materials;
+      if (!Array.isArray(saved)) continue;
+      saved.forEach((raw: OpData, index: number) => {
+        const line = object(raw);
+        const thread = section === "threads";
+        const requested = numeric(
+          purchase
+            ? thread
+              ? (line.missingGrams ?? line.grams)
+              : (line.missingQuantity ?? line.quantity)
+            : thread
+              ? line.grams
+              : line.quantity,
+        );
+        const issued = numeric(thread ? line.issuedGrams : line.issuedQuantity);
+        const explicitReceived = numeric(
+          thread ? line.receivedGrams : line.receivedQuantity,
+        );
+        const received =
+          explicitReceived ??
+          (!purchase &&
+          data.materialsWorkflowVersion !== 2 &&
+          event.action === "yarn.receive"
+            ? issued
+            : null);
+        const difference = (left: number, right: number) =>
+          Math.max(
+            0,
+            data.materialsWorkflowVersion === 2
+              ? (Math.round(left * 1000) - Math.round(right * 1000)) / 1000
+              : left - right,
+          );
+        const key = `${record.id}:${section}:${index}`;
+        const issueDelta =
+          !purchase && event.action === "yarn.issue" && issued !== null
+            ? difference(issued, issuedBefore.get(key) ?? 0)
+            : 0;
+        const receiveDelta =
+          !purchase && event.action === "yarn.receive" && received !== null
+            ? difference(received, receivedBefore.get(key) ?? 0)
+            : 0;
+        if (!administrative && !purchase) {
+          if (issued !== null)
+            issuedBefore.set(key, Math.max(issued, issuedBefore.get(key) ?? 0));
+          if (received !== null)
+            receivedBefore.set(
+              key,
+              Math.max(received, receivedBefore.get(key) ?? 0),
+            );
+        }
+        lines.push({
+          section,
+          index,
+          name: string(line.name),
+          number: string(line.number),
+          color: thread ? string(line.color) : null,
+          colorNumber: thread ? string(line.colorNumber) : null,
+          unit: thread ? "جم" : materialsUnitLabel(line),
+          requested,
+          issued,
+          received,
+          issueDelta,
+          receiveDelta,
+          missing:
+            requested === null
+              ? null
+              : purchase
+                ? requested
+                : issued === null
+                  ? null
+                  : difference(requested, issued),
+          awaitingReceipt:
+            requested !== null && received !== null
+              ? difference(requested, received)
+              : null,
+        });
+      });
+    }
+    if (options.orderId && order?.orderId !== options.orderId) continue;
+    history.push({
+      id: event.id,
+      eventId: event.id,
+      recordId: record.id,
+      recordKind: record.kind as "yarn_request" | "purchase_request",
+      reference: record.reference,
+      action: event.action,
+      actionLabel:
+        ADMIN_LIFECYCLE_ACTION_NAMES[event.action] ??
+        (purchase
+          ? "إعداد / تحديث نموذج شراء النواقص"
+          : MATERIALS_ACTION_NAMES[event.action]),
+      at: event.at,
+      actorId: event.actorId,
+      actorName: event.actorName,
+      version: event.version,
+      signature: event.signature,
+      order,
+      productValues: orderTimelineProductValues(data),
+      requestedPairs: administrative ? null : numeric(data.pairs),
+      values: administrative
+        ? adminLifecycleEventValues(event)
+        : materialsWorkflowValues(
+            data,
+            purchase ? "purchase.prepare" : event.action,
+            state.serverTime,
+          ),
+      lines,
+    });
+  }
+  return history;
 }

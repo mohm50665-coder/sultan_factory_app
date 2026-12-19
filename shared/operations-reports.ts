@@ -19,6 +19,10 @@ import {
   adminLifecycleEventValues,
   adminLifecycleRecordValues,
   buildProductionOrderTimeline,
+  buildMaterialsRequestHistory,
+  materialsWorkflowValues,
+  materialsUnitLabel,
+  type MaterialsRequestHistoryEntry,
   orderLifecycleStatusLabel,
   orderSignatureHtml,
   orderTimelineDecisionValues,
@@ -764,7 +768,8 @@ export function buildOperationsReport(
     "الأرقام من السجلات المخوّل بها فقط. غياب المصدر يعني عدم وجود نشاط مسجل، وليس إثباتًا على توقف المصنع.",
     "الورديّة والأسبوع: الأسبوع آخر سبعة أيام، والشهر من بدايته إلى اليوم؛ الفترة المخصصة شاملة ليومي البداية والنهاية.",
     "المخزون الافتتاحي قبل يوم البداية والختامي حتى نهاية يوم النهاية من الحركات، لا من الرصيد الحالي.",
-    "عهد الخيوط والمراحل من أحداث الاستلام والصرف والتسليم وصورها؛ النواقص معروضة عند الحدث وليست جمعًا متكررًا للرصيد.",
+    "خيوط الإنتاج والمواد الخام والمراحل من أحداث الاستلام والصرف والتسليم وصورها؛ كميات الجولة فروق العدادات التراكمية، والنواقص آخر صورة وليست جمعًا مكررًا. لا تجمع جرامات الخيوط مع وحدات المواد المختلفة.",
+    "شروط طلب المواد: توفير الكمية خلال 8 ساعات عمل، وتأمين النواقص بواسطة نموذج أمر الشراء المعتمد. الدوام الأحد–الخميس 10:00–19:00 Asia/Riyadh؛ الجمعة والسبت خارج الدوام. الموعد الأساسي ثابت والوعد مستقل، وتقييم التأخر من وقت لقطة الخادم فقط.",
     "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
     "رقم الطلب وتاريخه هوية أصلية للعرض فقط؛ اختيار الفترة يبقى بتاريخ الإجراء الفعلي. إنشاء الملصق أو إعادة طباعته ليس دخولًا للمخزون.",
     "الحذف يستبعد العمل غير المنفذ من الأعداد التشغيلية فقط؛ يبقى تدقيقه. التعطيل وإعادة التفعيل لا يغيران الإنتاج أو المال أو حركات المخزون أو تواريخها الأصلية.",
@@ -1028,6 +1033,13 @@ export function buildOperationsReport(
           "حركات المخزون": entry.movementIds.join("، ") || null,
           ...entry.productValues,
           ...entry.decisionValues,
+          "بنود المواد وكميات الجولة":
+            entry.materialsLines
+              ?.map(
+                (line) =>
+                  `${line.section === "threads" ? "خيط" : "مادة خام"}: ${line.name ?? "غير مسجل"} · رقم ${line.number ?? "غير مسجل"}${line.color ? ` · اللون ${line.color}` : ""}${line.colorNumber ? ` · رقم اللون ${line.colorNumber}` : ""} · المطلوب ${line.requested ?? "غير مسجل"} ${line.unit} · المصروف التراكمي ${line.issued ?? "غير مسجل"} · المستلم التراكمي ${line.received ?? "غير مسجل"} · صرف الجولة ${line.issueDelta} · استلام الجولة ${line.receiveDelta} · الناقص ${line.missing ?? "غير مسجل"}`,
+              )
+              .join(" | ") ?? null,
           التوقيع: entry.signature ? "موثق" : "غير مسجل",
         },
         sources,
@@ -1063,6 +1075,8 @@ export function buildOperationsReport(
       ...Object.keys(
         orderTimelineDecisionValues({ action: "", snapshot: {} } as OpEvent),
       ),
+      ...Object.keys(materialsWorkflowValues({})),
+      "بنود المواد وكميات الجولة",
       "التوقيع",
     ],
     timelineRows,
@@ -1072,156 +1086,257 @@ export function buildOperationsReport(
     yarnDeficitGrams = 0;
   const yarnRows: ReportRow[] = [];
   const yarnSources: ReportSource[] = [];
-  for (const r of state.records.filter(
-    (r) => r.kind === "yarn_request" && matchesRecord(r),
-  )) {
-    const events = recordEvents(state, r.id);
-    const previous = new Map<number, number>();
-    const receivedByLine = new Map<number, number>();
-    let latestDeficit = 0;
-    let hasPeriod = false;
-    for (const e of events) {
-      const date = operationsBusinessDate(e.at);
-      const included = inPeriod(date, from, to);
-      const lines: OpData[] = Array.isArray(e.snapshot.lines)
-        ? e.snapshot.lines
-        : [];
-      if (date && date > to) continue;
-      if (["yarn.save", "yarn.send"].includes(e.action) && included) {
-        latestDeficit = sum(lines, (line) =>
-          Math.max(0, nonnegative(line.grams) - nonnegative(line.issuedGrams)),
-        );
-        hasPeriod = true;
-        lines.forEach((line, index) =>
-          yarnRows.push(
-            row(
-              `${e.id}:${index}`,
-              {
-                المرجع: r.reference,
-                التاريخ: date!,
-                ...orderValues(r, e.snapshot),
-                الصنف: text(line.name),
-                الرقم: text(line.number),
-                اللون: text(line.color),
-                "المطلوب (جم)": nonnegative(line.grams),
-                "الصرف الفعلي (جم)": 0,
-                "الاستلام (جم)": 0,
-                "الناقص عند الحدث (جم)": Math.max(
-                  0,
-                  nonnegative(line.grams) - nonnegative(line.issuedGrams),
-                ),
-                الإجراء:
-                  e.action === "yarn.save" ? "حفظ طلب خيوط" : "إرسال طلب خيوط",
-                المسؤول: e.actorName,
-                التوقيع: e.signature ? "موثق" : "غير مسجل",
-              },
-              [source(r, date!, e)],
+  const materialTotals: Record<string, number> = {};
+  const materialAdd = (left: number, right: number) =>
+    Number((left + right).toFixed(12));
+  const latestDeficits = new Map<
+    string,
+    { grams: number; materials: Map<string, number> }
+  >();
+  const history = buildMaterialsRequestHistory({
+    ...state,
+    serverTime: (snapshot as OpState & { serverTime?: string }).serverTime,
+  });
+  const materialHistoryRows = (entry: MaterialsRequestHistoryEntry) => {
+    const r = byId.get(entry.recordId)!;
+    if (
+      !matchesRecord(r) ||
+      !inPeriod(operationsBusinessDate(entry.at), from, to)
+    )
+      return;
+    const date = operationsBusinessDate(entry.at)!;
+    const purchase = entry.recordKind === "purchase_request";
+    const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[entry.action];
+    const s: ReportSource = {
+      ...source(
+        r,
+        date,
+        state.events.find((event) => event.id === entry.eventId),
+      ),
+      ...(entry.order ?? {}),
+      at: entry.at,
+      actorName: entry.actorName,
+      actorId: entry.actorId,
+      signature: entry.signature,
+    };
+    if (!administrative && !purchase) {
+      const deficits = { grams: 0, materials: new Map<string, number>() };
+      for (const line of entry.lines) {
+        if (line.section === "threads")
+          deficits.grams = materialAdd(deficits.grams, line.missing ?? 0);
+        else
+          deficits.materials.set(
+            line.unit,
+            materialAdd(
+              deficits.materials.get(line.unit) ?? 0,
+              line.missing ?? 0,
             ),
-          ),
-        );
+          );
       }
-      if (["yarn.issue", "yarn.receive"].includes(e.action)) {
-        let deficit = 0;
-        lines.forEach((line, index) => {
-          const issued = nonnegative(line.issuedGrams);
-          const delta = Math.max(0, issued - (previous.get(index) ?? 0));
-          const required = nonnegative(line.grams);
-          const missing = Math.max(0, required - issued);
-          deficit += missing;
-          if (included) {
-            const issue = e.action === "yarn.issue" ? delta : 0;
-            const receive =
-              e.action === "yarn.receive"
-                ? Math.max(0, issued - (receivedByLine.get(index) ?? 0))
-                : 0;
-            yarnIssuedGrams += issue;
-            yarnReceivedGrams += receive;
-            const s = source(r, date!, e);
+      latestDeficits.set(r.id, deficits);
+    }
+    // Even a malformed/legacy no-line event remains auditable without fabricated quantities.
+    for (const line of entry.lines.length ? entry.lines : [null]) {
+      const thread = line?.section === "threads";
+      if (!purchase && !administrative && line) {
+        if (thread) {
+          yarnIssuedGrams = materialAdd(yarnIssuedGrams, line.issueDelta);
+          yarnReceivedGrams = materialAdd(yarnReceivedGrams, line.receiveDelta);
+          if (["yarn.issue", "yarn.receive"].includes(entry.action))
             yarnSources.push(s);
-            yarnRows.push(
-              row(
-                `${e.id}:${index}`,
-                {
-                  المرجع: r.reference,
-                  التاريخ: date!,
-                  ...orderValues(r, e.snapshot),
-                  الصنف: text(line.name),
-                  الرقم: text(line.number),
-                  اللون: text(line.color),
-                  "المطلوب (جم)": required,
-                  "الصرف الفعلي (جم)": issue,
-                  "الاستلام (جم)": receive,
-                  "الناقص عند الحدث (جم)": missing,
-                  الإجراء: e.action === "yarn.issue" ? "صرف" : "استلام",
-                  المسؤول: e.actorName,
-                  التوقيع: e.signature ? "موثق" : "غير مسجل",
-                },
-                [s],
-              ),
-            );
-          }
-          if (e.action === "yarn.issue") previous.set(index, issued);
-          if (e.action === "yarn.receive") receivedByLine.set(index, issued);
-        });
-        if (included) {
-          hasPeriod = true;
-          latestDeficit = deficit;
+        } else {
+          const issueKey = `المواد الخام المصروفة (${line.unit})`,
+            receiveKey = `المواد الخام المستلمة (${line.unit})`;
+          materialTotals[issueKey] = materialAdd(
+            materialTotals[issueKey] ?? 0,
+            line.issueDelta,
+          );
+          materialTotals[receiveKey] = materialAdd(
+            materialTotals[receiveKey] ?? 0,
+            line.receiveDelta,
+          );
         }
       }
-    }
-    if (hasPeriod) yarnDeficitGrams += latestDeficit;
-  }
-  for (const r of state.records.filter(
-    (r) =>
-      r.kind === "purchase_request" &&
-      matchesRecord(r) &&
-      inPeriod(operationsBusinessDate(r.createdAt), from, to),
-  )) {
-    const creation = recordEvents(state, r.id)[0];
-    const d = creation?.snapshot ?? r.data;
-    const lines: OpData[] = Array.isArray(d.lines) ? d.lines : [d];
-    lines.forEach((line, index) =>
       yarnRows.push(
         row(
-          `${r.id}:${index}`,
+          `${entry.id}:${line?.section ?? "event"}:${line?.index ?? 0}`,
           {
             المرجع: r.reference,
-            التاريخ: operationsBusinessDate(r.createdAt)!,
-            ...orderValues(r, d),
-            الإجراء: "طلب شراء للنواقص",
-            الصنف: text(line.name),
-            الرقم: text(line.number),
-            اللون: text(line.color),
-            "المطلوب (جم)":
-              line.missingGrams != null
-                ? nonnegative(line.missingGrams)
-                : Math.max(
-                    0,
-                    nonnegative(line.grams) - nonnegative(line.issuedGrams),
-                  ),
-            المسؤول: r.assigneeId ?? r.ownerId,
+            التاريخ: date,
+            "وقت الإجراء الفعلي": entry.at,
+            ...identityValues(entry.order),
+            "معرّف الطلب": entry.order?.orderId ?? null,
+            ...entry.productValues,
+            "كمية منتج الأمر (زوج)": entry.requestedPairs,
+            "كمية منتج الأمر (درزن)":
+              entry.requestedPairs === null
+                ? null
+                : Math.floor(entry.requestedPairs / 12),
+            "باقي منتج الأمر (زوج)":
+              entry.requestedPairs === null ? null : entry.requestedPairs % 12,
+            القسم: line ? (thread ? "خيوط الإنتاج" : "مواد خام") : null,
+            الصنف: line?.name ?? null,
+            الرقم: line?.number ?? null,
+            اللون: line?.color ?? null,
+            "رقم لون الصنف": line?.colorNumber ?? null,
+            الوحدة: line?.unit ?? null,
+            "المطلوب بوحدة البند": line?.requested ?? null,
+            "المصروف التراكمي بوحدة البند": line?.issued ?? null,
+            "المستلم التراكمي بوحدة البند": line?.received ?? null,
+            "الصرف الفعلي بوحدة البند": line ? line.issueDelta : null,
+            "الاستلام الفعلي بوحدة البند": line ? line.receiveDelta : null,
+            "الناقص عند الحدث بوحدة البند": line?.missing ?? null,
+            "المتبقي للاستلام بوحدة البند": line?.awaitingReceipt ?? null,
+            // Existing gram-only columns retain their contract, never include raw-material units.
+            "المطلوب (جم)": thread ? (line?.requested ?? null) : null,
+            "الصرف الفعلي (جم)": thread ? (line?.issueDelta ?? null) : null,
+            "الاستلام (جم)": thread ? (line?.receiveDelta ?? null) : null,
+            "الناقص عند الحدث (جم)": thread ? (line?.missing ?? null) : null,
+            ...entry.values,
+            الإجراء: entry.actionLabel,
+            "رمز الإجراء": entry.action,
+            المسؤول: entry.actorName,
+            الإصدار: entry.version,
+            "مرجع طلب المواد": purchase
+              ? text(
+                  state.events.find((event) => event.id === entry.eventId)
+                    ?.snapshot.yarnRequestId,
+                ) || null
+              : r.reference,
+            التوقيع: entry.signature ? "موثق" : "غير مسجل",
           },
-          [source(r, operationsBusinessDate(r.createdAt)!, creation)],
+          [s],
         ),
+      );
+    }
+  };
+  for (const entry of history) materialHistoryRows(entry);
+  // Old purchases have no immutable event. Use actual creation/preparation only, never updatedAt.
+  for (const r of state.records.filter(
+    (r) => r.kind === "purchase_request" && matchesRecord(r),
+  )) {
+    if (history.some((entry) => entry.recordId === r.id)) continue;
+    const at = text(r.data.preparedAt) || r.createdAt;
+    if (!inPeriod(operationsBusinessDate(at), from, to)) continue;
+    const d = r.data;
+    const lines = [
+      ...(Array.isArray(d.lines) ? d.lines : d.name ? [d] : []).map(
+        (line: OpData, index: number) => ({
+          section: "threads" as const,
+          index,
+          name: text(line.name) || null,
+          number: text(line.number) || null,
+          color: text(line.color) || null,
+          colorNumber: text(line.colorNumber) || null,
+          unit: "جم",
+          requested: nonnegative(
+            line.missingGrams ??
+              nonnegative(line.grams) - nonnegative(line.issuedGrams),
+          ),
+          issued: null,
+          received: null,
+          issueDelta: 0,
+          receiveDelta: 0,
+          missing: nonnegative(
+            line.missingGrams ??
+              nonnegative(line.grams) - nonnegative(line.issuedGrams),
+          ),
+          awaitingReceipt: null,
+        }),
       ),
-    );
+      ...(Array.isArray(d.materials) ? d.materials : []).map(
+        (line: OpData, index: number) => ({
+          section: "materials" as const,
+          index,
+          name: text(line.name) || null,
+          number: text(line.number) || null,
+          color: null,
+          colorNumber: null,
+          unit: materialsUnitLabel(line),
+          requested: nonnegative(line.missingQuantity ?? line.quantity),
+          issued: null,
+          received: null,
+          issueDelta: 0,
+          receiveDelta: 0,
+          missing: nonnegative(line.missingQuantity ?? line.quantity),
+          awaitingReceipt: null,
+        }),
+      ),
+    ];
+    materialHistoryRows({
+      id: r.id,
+      eventId: "",
+      recordId: r.id,
+      recordKind: "purchase_request",
+      reference: r.reference,
+      action: "purchase.prepare",
+      actionLabel: "طلب شراء للنواقص — لا حدث إعداد متاح",
+      at,
+      actorId: number(d.preparedBy),
+      actorName: text(d.preparedByName) || "المُعد غير مسجل",
+      version: r.version,
+      signature: d.signature,
+      order: productionOrderIdentity(state.records, r),
+      productValues: orderTimelineProductValues(d),
+      requestedPairs: d.pairs == null ? null : nonnegative(d.pairs),
+      values: materialsWorkflowValues(
+        d,
+        "purchase.prepare",
+        (snapshot as OpState & { serverTime?: string }).serverTime,
+      ),
+      lines,
+    });
+  }
+  for (const deficit of latestDeficits.values()) {
+    yarnDeficitGrams = materialAdd(yarnDeficitGrams, deficit.grams);
+    for (const [unit, quantity] of deficit.materials)
+      materialTotals[`آخر نقص مواد خام (${unit})`] = materialAdd(
+        materialTotals[`آخر نقص مواد خام (${unit})`] ?? 0,
+        quantity,
+      );
   }
   section(
     "yarn",
-    "عهد الخيوط والصرف والاستلام والنواقص",
+    "خيوط الإنتاج والمواد الخام والصرف والاستلام ونماذج النواقص",
     [
       "المرجع",
       "التاريخ",
+      "وقت الإجراء الفعلي",
       ...orderColumns,
+      "معرّف الطلب",
+      "المنتج",
+      "المقاس",
+      "اسم اللون",
+      "رقم اللون",
+      "كمية منتج الأمر (زوج)",
+      "كمية منتج الأمر (درزن)",
+      "باقي منتج الأمر (زوج)",
+      "القسم",
       "الصنف",
       "الرقم",
       "اللون",
+      "رقم لون الصنف",
+      "الوحدة",
+      "المطلوب بوحدة البند",
+      "المصروف التراكمي بوحدة البند",
+      "المستلم التراكمي بوحدة البند",
+      "الصرف الفعلي بوحدة البند",
+      "الاستلام الفعلي بوحدة البند",
+      "الناقص عند الحدث بوحدة البند",
+      "المتبقي للاستلام بوحدة البند",
       "المطلوب (جم)",
       "الصرف الفعلي (جم)",
       "الاستلام (جم)",
       "الناقص عند الحدث (جم)",
+      ...Object.keys(materialsWorkflowValues({})),
+      ...Object.keys(
+        adminLifecycleEventValues({ action: "", snapshot: {} } as OpEvent),
+      ),
+      "مرجع طلب المواد",
       "الإجراء",
+      "رمز الإجراء",
       "المسؤول",
+      "الإصدار",
       "التوقيع",
     ],
     yarnRows,
@@ -1229,6 +1344,7 @@ export function buildOperationsReport(
       "المصروف (جم)": yarnIssuedGrams,
       "المستلم (جم)": yarnReceivedGrams,
       "آخر نقص للعهد النشطة بالفترة (جم)": yarnDeficitGrams,
+      ...materialTotals,
     },
   );
   let firstPairs = 0,
@@ -1267,6 +1383,8 @@ export function buildOperationsReport(
             "أول (زوج)": first,
             "ثانٍ (زوج)": second,
             "المجموع (زوج)": first + second,
+            "إبر تالفة أثناء الإنتاج":
+              f.data.needles == null ? null : nonnegative(f.data.needles),
             الباركود: text(p.barcode ?? f.data.barcode),
             "أمر الإنتاج": orderValues(f.record, f.data)["رقم الطلب"],
             التوقيع: s.signature ? "موثق" : "غير مسجل",
@@ -1303,6 +1421,7 @@ export function buildOperationsReport(
       "أول (زوج)",
       "ثانٍ (زوج)",
       "المجموع (زوج)",
+      "إبر تالفة أثناء الإنتاج",
       "الباركود",
       "أمر الإنتاج",
       "التوقيع",
@@ -1956,7 +2075,11 @@ export function buildOperationsReport(
             ? "تحذير: تجاوز 5%"
             : nonnegative(f.data.yarnUsedGrams) === 0
               ? "المقام غير مسجل"
-              : "ضمن الحد",
+              : nonnegative(f.data.wasteGrams) /
+                    nonnegative(f.data.yarnUsedGrams) ===
+                  0.05
+                ? "تنبيه: يساوي 5%"
+                : "ضمن الحد: أقل من 5%",
       },
       [source(f.record, f.date!, f.event)],
     ),
@@ -2191,7 +2314,7 @@ const printableReportCell = (
   column: string,
   section: string,
 ) =>
-  column === "التوقيع" && ["orders", "orderTimeline"].includes(section)
+  column === "التوقيع" && ["orders", "orderTimeline", "yarn"].includes(section)
     ? orderSignatureHtml(reportRow.sources.find((s) => s.eventId)?.signature)
     : escapeHtml(display(reportRow.values[column]));
 /** Text-based print document; includes every row, period, filters, totals and trace references. */

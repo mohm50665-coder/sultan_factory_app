@@ -933,6 +933,9 @@ function productionUi() {
   const localRequire = createRequire(import.meta.url);
   const printHtml = vi.fn(async (_html: string) => undefined);
   const printRecords = vi.fn(async () => undefined);
+  const openOperationsFile = vi.fn(
+    async (_key: string) => "https://files.test/product.png?signed=1",
+  );
   const react = {
     ...React,
     useState: (initial: unknown) => [initial, () => undefined],
@@ -955,7 +958,7 @@ function productionUi() {
     "../../shared/operations-order-tracking": trackingModule,
     "../../shared/operations-order-input": inputModule,
     "../../shared/operations-order-composition": compositionModule,
-    "../../lib/operations-client": { openOperationsFile: vi.fn() },
+    "../../lib/operations-client": { openOperationsFile },
     "../operations-ui": {
       Button: "Button",
       Row: "Row",
@@ -1020,7 +1023,15 @@ function productionUi() {
       return String(node.props?.title ?? "") + content(node.children);
     return node == null ? "" : String(node);
   }
-  return { load, expand, walk, content, printHtml, printRecords };
+  return {
+    load,
+    expand,
+    walk,
+    content,
+    printHtml,
+    printRecords,
+    openOperationsFile,
+  };
 }
 
 function uiSnapshot(): { snapshot: OpSnapshot; order: OpRecord } {
@@ -1377,5 +1388,217 @@ describe("administrative order history and print", () => {
     const report = buildOperationsReport(snapshot, "2026-12-15", "2026-12-19");
     expect(report.signedDocuments).toEqual([]);
     expect(renderOperationsReportHtml(report)).not.toContain("عميل أصل محجوب");
+  });
+});
+
+describe("materials actual common printing", () => {
+  function printableRequest(
+    kind: "yarn_request" | "purchase_request" = "yarn_request",
+  ) {
+    const current = record(
+      kind,
+      "materials-print",
+      {
+        ...orderIdentity,
+        materialsWorkflowVersion: 2,
+        name: "منتج أمر المواد",
+        size: "FREE SIZE",
+        color: "أبيض",
+        colorNumber: "001A",
+        pairs: 29,
+        productSnapshot: {
+          name: "منتج أمر المواد",
+          size: "FREE SIZE",
+          color: "أبيض",
+          colorNumber: "001A",
+          image: "private/operations/product.png",
+        },
+        lines: [
+          {
+            name: "قطن",
+            number: "001",
+            color: "أزرق",
+            colorNumber: "000B",
+            grams: 100,
+            issuedGrams: 40,
+            receivedGrams: 40,
+            missingGrams: 60,
+          },
+        ],
+        materials: [
+          {
+            name: "عبوة",
+            number: "002",
+            quantity: 8,
+            unit: "أخرى",
+            otherUnit: "لفة",
+            issuedQuantity: 3,
+            receivedQuantity: 3,
+            missingQuantity: 5,
+          },
+        ],
+        requestNotes: "طلب المواد الحالي",
+        warehouseNotes: "رد حالي لا يعرض بدل الأول",
+        receiptNotes: "استلام حالي",
+        supplyDeadlineAt: "2026-12-21T14:00:00.000Z",
+        shortageDueAt: "2026-12-23T10:30:00.000Z",
+        preparedBy: 3,
+        preparedByName: "المُعد الحقيقي",
+        preparedAt: "2026-12-21T08:00:00.000Z",
+        signature: "data:image/png;base64,Y3VycmVudA==",
+        customer: { name: "عميل محجوب في المواد", phone: "هاتف محجوب" },
+        _command: { secret: "سر الأمر" },
+        _adminLifecycleBefore: { secret: "سر الأصل الإداري" },
+        arbitrarySecret: "حقل حر محجوب",
+      },
+      { status: "pending" },
+    );
+    const snapshot: OpSnapshot = {
+      ...EMPTY_OP_STATE(),
+      records: [current],
+      staff: [],
+      permissions: ["production"],
+      serverTime: "2026-12-22T08:00:00.000Z",
+    };
+    if (kind === "yarn_request") {
+      for (const [index, action] of [
+        "yarn.submit",
+        "yarn.warehouseReceive",
+        "yarn.issue",
+        "yarn.receive",
+      ].entries()) {
+        const data: OpData = {
+          ...structuredClone(current.data),
+          requestNotes: "طلب أول مستقل",
+          warehouseReceiptNotes: "استلام مستودع مستقل",
+          warehouseNotes: "رد أول <script>آمن</script>",
+          receiptNotes: "استلام إنتاج أول",
+          responseCount: 1,
+          receivedResponseCount: action === "yarn.receive" ? 1 : 0,
+          lastResponse: { mode: "partial" },
+        };
+        if (["yarn.submit", "yarn.warehouseReceive"].includes(action)) {
+          data.lines[0].issuedGrams = 0;
+          data.lines[0].receivedGrams = 0;
+          data.materials[0].issuedQuantity = 0;
+          data.materials[0].receivedQuantity = 0;
+        } else if (action === "yarn.issue") {
+          data.lines[0].receivedGrams = 0;
+          data.materials[0].receivedQuantity = 0;
+        }
+        snapshot.events.push({
+          ...event(
+            current,
+            `materials-${index}`,
+            action,
+            `2026-12-21T${String(8 + index).padStart(2, "0")}:00:00.000Z`,
+            data,
+            index + 1,
+          ),
+          signature: `data:image/png;base64,${Buffer.from(action).toString("base64")}`,
+        });
+      }
+    }
+    return { current, snapshot };
+  }
+
+  it("prints every actual event with its own notes, units, product image and raster signature", async () => {
+    const ui = productionUi(),
+      { current, snapshot } = printableRequest();
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: current, snapshot }),
+    );
+    ui.walk(tree, (n) => n.type === "Button")
+      .find((n) => n.props.title === "طباعة سجل الإجراءات")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledOnce());
+    const html = ui.printHtml.mock.calls[0][0];
+    for (const value of [
+      "PO-001",
+      createdAt,
+      "منتج أمر المواد",
+      "FREE SIZE",
+      "001A",
+      "000B",
+      "29",
+      "لفة",
+      "طلب أول مستقل",
+      "استلام مستودع مستقل",
+      "استلام إنتاج أول",
+      "رد أول &lt;script&gt;آمن&lt;/script&gt;",
+      "صرف الجولة 40",
+      "المستلم التراكمي 40",
+      "data:image/png;base64,",
+    ])
+      expect(html).toContain(value);
+    for (const secret of [
+      "رد حالي لا يعرض",
+      "عميل محجوب",
+      "هاتف محجوب",
+      "سر الأمر",
+      "سر الأصل الإداري",
+      "حقل حر محجوب",
+      "_command",
+      "<script>",
+    ])
+      expect(html).not.toContain(secret);
+    for (const e of snapshot.events)
+      expect(html).toContain(`src="${e.signature}"`);
+    expect(ui.openOperationsFile).toHaveBeenCalledOnce();
+    expect(ui.openOperationsFile).toHaveBeenCalledWith(
+      "private/operations/product.png",
+    );
+    expect(html).toContain('src="https://files.test/product.png?signed=1"');
+    expect(ui.printRecords).not.toHaveBeenCalled();
+  });
+
+  it("prints purchase shortage amounts, actual preparer/time and signature without claiming approval", async () => {
+    const ui = productionUi(),
+      { current, snapshot } = printableRequest("purchase_request");
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: current, snapshot }),
+    );
+    ui.walk(tree, (n) => n.type === "Button")
+      .find((n) => n.props.title === "طباعة التفاصيل")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledOnce());
+    const html = ui.printHtml.mock.calls[0][0];
+    expect(html).toContain("نموذج نواقص قيد المتابعة — ليس اعتماد مشتريات");
+    expect(html).toContain("المُعد الحقيقي");
+    expect(html).toContain("2026-12-21T08:00:00.000Z");
+    expect(html).toContain("المطلوب بوحدة البند: 60");
+    expect(html).toContain("المطلوب بوحدة البند: 5");
+    expect(html).toContain(`src="${current.data.signature}"`);
+    expect(html).not.toContain("معتمد ماليًا");
+    expect(html).not.toContain("عميل محجوب");
+  });
+
+  it("preserves old no-event safe line quantities, color number and signature without fabricated actions", async () => {
+    const ui = productionUi(),
+      { current, snapshot } = printableRequest();
+    snapshot.events = [];
+    delete current.data.materialsWorkflowVersion;
+    current.data.lines.push({
+      name: "قديم إضافي",
+      number: "09",
+      color: "أخضر",
+      colorNumber: "0009",
+      grams: 300,
+      issuedGrams: 10,
+    });
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: current, snapshot }),
+    );
+    ui.walk(tree, (n) => n.type === "Button")
+      .find((n) => n.props.title === "طباعة التفاصيل")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledOnce());
+    const html = ui.printHtml.mock.calls[0][0];
+    expect(html).toContain("قديم إضافي");
+    expect(html).toContain("0009");
+    expect(html).toContain("المطلوب بوحدة البند: 300");
+    expect(html).toContain(`src="${current.data.signature}"`);
+    expect(html).not.toContain("مواد-حدث-مصطنع");
+    expect(html).not.toContain("حقل حر محجوب");
   });
 });

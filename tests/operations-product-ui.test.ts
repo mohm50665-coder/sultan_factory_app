@@ -12,6 +12,7 @@ import * as tracking from "../shared/operations-order-tracking";
 import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
+import * as materials from "../shared/operations-materials";
 import { operationDepartment } from "../shared/operations-engine";
 import type {
   OpActor,
@@ -146,6 +147,7 @@ function harness(actor: OpActor = admin) {
       Text: "Text",
       View: "View",
       Image: "Image",
+      Linking: { openURL: vi.fn() },
       StyleSheet: { create: (value: any) => value },
     },
     "expo-router": { useRouter: () => ({ push }) },
@@ -158,6 +160,7 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-order-quantity": quantity,
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-timeline": timeline,
+    "../../shared/operations-materials": materials,
     "../../shared/operations-engine": { operationDepartment },
     "../operations-ui": { ...ui, printRecords: vi.fn(), printHtml: vi.fn() },
     "./order-details": {
@@ -205,6 +208,7 @@ function harness(actor: OpActor = admin) {
             "./common",
             "./product-catalog",
             "./yarn",
+            "./materials-request",
             "./order-composition",
             "./order-quantity",
           ].includes(dependency)
@@ -729,14 +733,13 @@ describe("production inbox receipt UI", () => {
     };
     const render = () => ui.render(ui.load("yarn").YarnForm, props);
     for (const [label, value] of [
-      ["الصنف", "قطن"],
-      ["رقم الخيط", "40"],
-      ["اللون", "أبيض"],
-      ["الكمية المطلوبة بالجرام", "100"],
+      ["اسم صنف الخيط 1", "قطن"],
+      ["رقم صنف الخيط 1", "40"],
+      ["لون الخيط 1", "أبيض"],
+      ["كمية الخيط بالجرام 1", "100"],
     ])
       control(render(), "Field", label).props.onChange(value);
-    control(render(), "Signature").props.onChange("signed");
-    button(render(), "حفظ طلب الخيوط").props.onPress();
+    button(render(), "مراجعة طلب المواد").props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(run).not.toHaveBeenCalled();
     expect(texts(render())).toContain("استلم الإرسال الحالي");

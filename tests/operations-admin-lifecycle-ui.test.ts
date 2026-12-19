@@ -881,6 +881,32 @@ describe("module root raw/operational snapshot boundaries", () => {
       "تم حفظ الإجراء وتحديث صندوق المسؤول بنجاح",
     );
   });
+  it.each([
+    "yarn.submit",
+    "yarn.warehouseReceive",
+    "yarn.issue",
+    "yarn.receive",
+    "batch.startGroup",
+    "batch.finishAndSend",
+    "machine.syncApproved",
+  ])(
+    "leaves success confirmation to the responsible panel for %s",
+    async (action) => {
+      const ui = harness();
+      const elements = await ui.boot(true);
+      const panel = control(elements, "OrdersPanel");
+      ui.respond(async () => ({
+        record: makeRecord(),
+        state: makeSnapshot(),
+        snapshot: makeSnapshot(),
+        idempotent: false,
+      }));
+      await panel.props.run({ key: "panel-confirmed", action, data: {} });
+      expect(text(ui.render(true))).not.toContain(
+        "تم حفظ الإجراء وتحديث صندوق المسؤول بنجاح",
+      );
+    },
+  );
   it.each(model.OP_MODULES)(
     "passes the correct snapshot to %s without filtering reporting/admin/correction history",
     async (module) => {

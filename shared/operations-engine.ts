@@ -1,4 +1,16 @@
 import {
+  MAX_MATERIAL_REQUEST_LINES,
+  MATERIAL_UNITS,
+  materialsDeadline,
+} from "./operations-materials";
+import {
+  applyProductionCompoundCommand,
+  PRODUCTION_COMPOUND_ACTIONS,
+  type ProductionCommandResult,
+  type ProductionCommandOptions,
+} from "./operations-production-commands";
+import { calculateProductionYarnUsage } from "./operations-production-calculations";
+import {
   productionOrderIdentity,
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
@@ -217,7 +229,7 @@ function canSee(r: OpRecord, a: OpActor): boolean {
       canSee(r.data.originalSnapshot, a)
     );
   if (r.kind === "product")
-    return permissionsFor(a).some(p => p === "orders" || p === "production");
+    return permissionsFor(a).some((p) => p === "orders" || p === "production");
   if (!permissionsFor(a).includes(modules[r.kind])) return false;
   if (r.kind === "machine" || r.kind === "shift") return true;
   if (r.ownerId === a.id || r.assigneeId === a.id) return true;
@@ -318,8 +330,10 @@ function text(value: unknown, field: string, max = 255): string {
 }
 function orderNotes(value: unknown, field: string): string {
   if (value === undefined) return "";
-  check(typeof value === "string" && value.length <= 4000,
-    `${field} يجب أن تكون نصًا لا يتجاوز 4000 حرف`);
+  check(
+    typeof value === "string" && value.length <= 4000,
+    `${field} يجب أن تكون نصًا لا يتجاوز 4000 حرف`,
+  );
   return value.trim();
 }
 function number(value: unknown, field: string, integer = false): number {
@@ -468,6 +482,157 @@ function stable(value: any): string {
       .join(",")}}`;
   return JSON.stringify(value);
 }
+// Fixed-point thousandths prevent cumulative floating-point drift across partial rounds.
+const materialInteger = (value: number) => Math.round(value * 1000);
+const materialDifference = (left: number, right: number) =>
+  (materialInteger(left) - materialInteger(right)) / 1000;
+function materialQuantity(
+  value: unknown,
+  field: string,
+  positive = false,
+): number {
+  const amount = number(value, field);
+  check(
+    Math.abs(amount * 1000 - Math.round(amount * 1000)) < 0.0001,
+    `كمية ${field} تقبل ثلاث خانات عشرية كحد أقصى`,
+  );
+  const result = materialInteger(amount) / 1000;
+  check(!positive || result > 0, `كمية ${field} يجب أن تكون موجبة`);
+  return result;
+}
+function normalizeMaterialRequest(data: OpData): OpData {
+  const lines = data.lines ?? [],
+    materials = data.materials ?? [];
+  check(
+    Array.isArray(lines) &&
+      Array.isArray(materials) &&
+      lines.length + materials.length > 0 &&
+      lines.length + materials.length <= MAX_MATERIAL_REQUEST_LINES,
+    "يلزم من 1 إلى 15 صنفًا بإجمالي الخيوط والمواد الخام",
+  );
+  const row = (line: unknown): OpData => {
+    check(
+      line && typeof line === "object" && !Array.isArray(line),
+      "بند الطلب غير صالح",
+    );
+    return line as OpData;
+  };
+  return {
+    lines: lines.map((input: unknown) => {
+      const line = row(input);
+      const colorNumber = line.colorNumber;
+      check(
+        colorNumber === undefined ||
+          (typeof colorNumber === "string" && colorNumber.length <= 100),
+        "رقم اللون غير صالح",
+      );
+      return {
+        name: text(line.name, "الخيط"),
+        number: text(line.number, "رقم الخيط", 100),
+        color: text(line.color, "اللون", 100),
+        ...(colorNumber === undefined
+          ? {}
+          : { colorNumber: colorNumber.trim() }),
+        grams: materialQuantity(line.grams, "الخيوط المطلوبة", true),
+        issuedGrams: 0,
+        receivedGrams: 0,
+      };
+    }),
+    materials: materials.map((input: unknown) => {
+      const line = row(input);
+      check(
+        (MATERIAL_UNITS as readonly unknown[]).includes(line.unit),
+        "وحدة المواد الخام غير معتمدة",
+      );
+      return {
+        name: text(line.name, "المادة الخام"),
+        number: text(line.number, "رقم المادة الخام", 100),
+        quantity: materialQuantity(line.quantity, "المواد المطلوبة", true),
+        unit: line.unit,
+        ...(line.unit === "أخرى"
+          ? { otherUnit: text(line.otherUnit, "اسم الوحدة الأخرى", 100) }
+          : {}),
+        issuedQuantity: 0,
+        receivedQuantity: 0,
+      };
+    }),
+  };
+}
+function materialShortageDate(value: unknown, now: Date): string {
+  check(
+    typeof value === "string" &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(
+        value,
+      ),
+    "موعد توفير النواقص يتطلب تاريخًا ووقتًا صريحين ومنطقة زمنية",
+  );
+  // Reuse calendar validation (rejects Feb 30, date-only, missing time and invalid zones).
+  const valid = requestedReceiptAt(value);
+  check(
+    new Date(valid).getTime() > now.getTime(),
+    "موعد توفير النواقص يجب أن يكون في المستقبل",
+  );
+  return new Date(valid).toISOString();
+}
+function applyMaterialIssue(
+  rows: OpData[],
+  inputs: unknown,
+  requested: string,
+  issued: string,
+  mode: string,
+): OpData[] {
+  if (inputs === undefined && (mode === "full" || rows.length === 0))
+    inputs = rows.map((line, index) => ({
+      index,
+      [issued]: materialDifference(line[requested], line[issued]),
+    }));
+  check(
+    Array.isArray(inputs) && inputs.length === rows.length,
+    "بنود الصرف لا تطابق الطلب",
+  );
+  return rows.map((line, index) => {
+    const input = inputs[index];
+    check(
+      input &&
+        typeof input === "object" &&
+        !Array.isArray(input) &&
+        input.index === index,
+      "ترتيب بنود الصرف غير صالح",
+    );
+    for (const field of [
+      "name",
+      "number",
+      "color",
+      "colorNumber",
+      "unit",
+      "otherUnit",
+    ])
+      if (input[field] !== undefined)
+        check(input[field] === line[field], "هوية بنود الطلب ثابتة");
+    const amount = materialQuantity(input[issued], "المصروف");
+    const remaining = materialDifference(line[requested], line[issued]);
+    check(
+      materialInteger(amount) <= materialInteger(remaining),
+      "الصرف يتجاوز المطلوب",
+    );
+    if (mode === "full")
+      check(
+        materialInteger(amount) === materialInteger(remaining),
+        "الصرف الكامل يجب أن يغطي جميع المتبقي",
+      );
+    line[issued] =
+      (materialInteger(line[issued]) + materialInteger(amount)) / 1000;
+    return {
+      ...clone(line),
+      index,
+      [issued]: amount,
+      [issued === "issuedGrams"
+        ? "cumulativeIssuedGrams"
+        : "cumulativeIssuedQuantity"]: line[issued],
+    };
+  });
+}
+
 export function stockBalance(state: OpState, identity: OpData): number {
   return state.movements
     .filter(
@@ -504,14 +669,19 @@ const actionKinds: Record<string, RecordKind> = {
   "order.receive": "production_order",
   "order.return": "production_order",
   "order.file": "production_order",
+  "yarn.submit": "yarn_request",
+  "yarn.warehouseReceive": "yarn_request",
   "yarn.save": "yarn_request",
   "yarn.send": "yarn_request",
   "yarn.issue": "yarn_request",
   "yarn.receive": "yarn_request",
   "machine.save": "machine",
+  "machine.syncApproved": "machine",
   "shift.save": "shift",
   "batch.start": "batch",
+  "batch.startGroup": "batch",
   "batch.finish": "batch",
+  "batch.finishAndSend": "batch",
   "batch.send": "batch",
   "stage.receive": "stage",
   "stage.deliver": "stage",
@@ -543,25 +713,94 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "FORBIDDEN",
   );
   if (isRecordLifecycleAction(action)) {
-    check(admin(a) && a.isActive === 1, "إدارة الحذف والتعطيل وإعادة التفعيل للأدمن النشط فقط", "FORBIDDEN");
+    check(
+      admin(a) && a.isActive === 1,
+      "إدارة الحذف والتعطيل وإعادة التفعيل للأدمن النشط فقط",
+      "FORBIDDEN",
+    );
     return;
   }
   if (action === "order.receive" || action === "order.return") {
-    check(!!r && r.assigneeId === a.id && (admin(a) || productionManager(a)),
-      "قرار استلام أو إعادة أمر الإنتاج للمدير المعيّن فقط", "FORBIDDEN");
-    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+    check(
+      !!r && r.assigneeId === a.id && (admin(a) || productionManager(a)),
+      "قرار استلام أو إعادة أمر الإنتاج للمدير المعيّن فقط",
+      "FORBIDDEN",
+    );
+    if (!admin(a))
+      check(
+        permissionsFor(a).includes("orders"),
+        "الوحدة غير مخوّلة لهذا الحساب",
+        "FORBIDDEN",
+      );
     return;
   }
-  if (action === "order.file" || (r && (r.status === "returned" || r.data.returnPending === true)
-    && ["order.save", "order.submit", "order.send"].includes(action))) {
-    check(!!r && (admin(a) || r.ownerId === a.id),
-      "معالجة الأمر المعاد أو حفظه دون تنفيذ للمنشئ أو الأدمن فقط", "FORBIDDEN");
-    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+  if (
+    action === "order.file" ||
+    (r &&
+      (r.status === "returned" || r.data.returnPending === true) &&
+      ["order.save", "order.submit", "order.send"].includes(action))
+  ) {
+    check(
+      !!r && (admin(a) || r.ownerId === a.id),
+      "معالجة الأمر المعاد أو حفظه دون تنفيذ للمنشئ أو الأدمن فقط",
+      "FORBIDDEN",
+    );
+    if (!admin(a))
+      check(
+        permissionsFor(a).includes("orders"),
+        "الوحدة غير مخوّلة لهذا الحساب",
+        "FORBIDDEN",
+      );
     return;
   }
   if (action.startsWith("product.")) {
-    check(canManageProducts(a), "إدارة المنتجات للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
-    if (!admin(a)) check(permissionsFor(a).includes("orders"), "الوحدة غير مخوّلة لهذا الحساب", "FORBIDDEN");
+    check(
+      canManageProducts(a),
+      "إدارة المنتجات للأدمن أو مدير الإنتاج فقط",
+      "FORBIDDEN",
+    );
+    if (!admin(a))
+      check(
+        permissionsFor(a).includes("orders"),
+        "الوحدة غير مخوّلة لهذا الحساب",
+        "FORBIDDEN",
+      );
+    return;
+  }
+  if (
+    action.startsWith("yarn.") &&
+    ([
+      "yarn.save",
+      "yarn.submit",
+      "yarn.send",
+      "yarn.warehouseReceive",
+    ].includes(action) ||
+      r?.data.materialsWorkflowVersion === 2)
+  ) {
+    const storeAction =
+      action === "yarn.issue" || action === "yarn.warehouseReceive";
+    const permitted =
+      admin(a) ||
+      (manager(a) && (storeAction ? warehouse(a) : productionManager(a)));
+    check(
+      a.isActive === 1 && permitted && permissionsFor(a).includes("orders"),
+      "الإجراء للمدير أو المشرف النشط المخوّل والمعيّن فقط",
+      "FORBIDDEN",
+    );
+    if (
+      r &&
+      (storeAction ||
+        action === "yarn.receive" ||
+        r.data.materialsWorkflowVersion === 2)
+    )
+      check(
+        a.id ===
+          (storeAction
+            ? r.data.warehouseManagerId
+            : r.data.productionManagerId),
+        "الإجراء للمستلم المعيّن فقط؛ لا توقيع نيابة عن آخر",
+        "FORBIDDEN",
+      );
     return;
   }
   if (admin(a)) return;
@@ -634,12 +873,17 @@ export function applyCommand(
   command: OpCommand,
   actor: OpActor,
   now: Date = new Date(),
-  options: { productionReceiverId?: number; productCatalog?: OpRecord[] } = {},
-): { state: OpState; record?: OpRecord; idempotent: boolean } {
+  options: ProductionCommandOptions = {},
+): ProductionCommandResult {
   check(command && typeof command === "object", "الأمر غير صالح");
+  const internalKey =
+    typeof options.productionCompoundRoot === "string" &&
+    command.key?.startsWith(`${options.productionCompoundRoot}#production-`) &&
+    command.key.length <= 200 &&
+    /^[A-Za-z0-9._:#-]+$/.test(command.key);
   check(
     typeof command.key === "string" &&
-      /^[A-Za-z0-9._:-]{1,128}$/.test(command.key),
+      (/^[A-Za-z0-9._:-]{1,128}$/.test(command.key) || internalKey),
     "مفتاح الإجراء غير صالح",
   );
   const kind = actionKinds[command.action];
@@ -652,7 +896,8 @@ export function applyCommand(
   );
   const previous = input.events.find((e) => e.key === command.key);
   if (previous) {
-    if (isRecordLifecycleAction(command.action)) authorize(command.action, undefined, actor);
+    if (isRecordLifecycleAction(command.action))
+      authorize(command.action, undefined, actor);
     if (command.action === "record.correct")
       check(
         admin(actor) && actor.isActive !== 0,
@@ -669,10 +914,39 @@ export function applyCommand(
     const record = input.records.find((r) => r.id === previous.recordId);
     check(record, "السجل غير موجود", "NOT_FOUND");
     // A successful command remains retryable after a tombstone without leaking it.
-    const deletedRetry = adminLifecycleState(record) === "deleted" && !admin(actor);
-    check(deletedRetry || canSee(record, actor), "السجل غير مخوّل", "FORBIDDEN");
-    return { state: clone(input), record: deletedRetry ? undefined : clone(record), idempotent: true };
+    const deletedRetry =
+      adminLifecycleState(record) === "deleted" && !admin(actor);
+    check(
+      deletedRetry || canSee(record, actor),
+      "السجل غير مخوّل",
+      "FORBIDDEN",
+    );
+    const ids = previous.snapshot._compoundRecordIds;
+    const records = Array.isArray(ids)
+      ? ids.flatMap((id) => {
+          const row = input.records.find((item) => item.id === id);
+          return row &&
+            canSee(row, actor) &&
+            (admin(actor) || adminLifecycleState(row) !== "deleted")
+            ? [clone(row)]
+            : [];
+        })
+      : undefined;
+    return {
+      state: clone(input),
+      record: deletedRetry ? undefined : clone(record),
+      ...(records ? { records } : {}),
+      idempotent: true,
+    };
   }
+  if (
+    (PRODUCTION_COMPOUND_ACTIONS as readonly string[]).includes(command.action)
+  )
+    return applyProductionCompoundCommand(input, command, actor, now, options, {
+      apply: applyCommand,
+      error: (code, message) => new OperationsError(code, message),
+      authorizeMachines: () => authorize("machine.save", undefined, actor),
+    });
   const state = clone(input),
     at = now.toISOString(),
     d = clone(command.data);
@@ -680,12 +954,18 @@ export function applyCommand(
     ? state.records.find((r) => r.id === command.id)
     : undefined;
   if (!record && command.id && command.action.startsWith("product."))
-    record = buildProductCatalog(state.records, (options.productCatalog ?? []).filter(r => /^legacy-product-\d+$/.test(r.id)))
-      .find(r => r.id === command.id);
+    record = buildProductCatalog(
+      state.records,
+      (options.productCatalog ?? []).filter((r) =>
+        /^legacy-product-\d+$/.test(r.id),
+      ),
+    ).find((r) => r.id === command.id);
   if (command.id) {
     check(record, "السجل غير موجود", "NOT_FOUND");
     check(
-      command.action === "record.correct" || isRecordLifecycleAction(command.action) || record.kind === kind,
+      command.action === "record.correct" ||
+        isRecordLifecycleAction(command.action) ||
+        record.kind === kind,
       "نوع السجل لا يطابق الإجراء",
     );
     check(
@@ -702,6 +982,7 @@ export function applyCommand(
         "order.save",
         "order.submit",
         "yarn.save",
+        "yarn.submit",
         "machine.save",
         "shift.save",
         "batch.start",
@@ -713,7 +994,9 @@ export function applyCommand(
       "معرّف السجل مطلوب",
     );
   authorize(command.action, record, actor);
-  const guardedOperation = command.action !== "record.correct" && !isRecordLifecycleAction(command.action);
+  const guardedOperation =
+    command.action !== "record.correct" &&
+    !isRecordLifecycleAction(command.action);
   const requireOperational = (row: OpRecord) => {
     if (!guardedOperation) return;
     const blocked = operationalBlockers(state.records, row);
@@ -759,9 +1042,16 @@ export function applyCommand(
       updatedAt: at,
       data: clone(data),
     };
-    if (guardedOperation || (command.action === "record.correct" && k !== "correction")) {
+    if (
+      guardedOperation ||
+      (command.action === "record.correct" && k !== "correction")
+    ) {
       const blocked = commandOperationalBlockers(state.records, v.data);
-      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+      check(
+        blocked.length === 0,
+        operationalBlockerMessage(blocked),
+        "CONFLICT",
+      );
     }
     state.records.push(v);
     touched.add(id);
@@ -783,6 +1073,40 @@ export function applyCommand(
     );
   const signed = () => validateOperationsSignature(d.signature);
   const assign = () => positiveId(d.receiverId);
+  const materialStaff = (
+    id: unknown,
+    department: "production" | "warehouse",
+  ): OpActor => {
+    const person = options.staff?.find(
+      (row) => row.id === id && row.isActive === 1,
+    );
+    check(
+      person &&
+        permissionsFor(person).includes("orders") &&
+        (admin(person) ||
+          (manager(person) &&
+            (department === "warehouse"
+              ? warehouse(person)
+              : productionManager(person)))),
+      department === "warehouse"
+        ? "اختر مدير أو مشرف مستودعات مفعّلًا ومخوّلًا"
+        : "مدير الإنتاج المعيّن غير مفعّل أو غير مخوّل",
+      "FORBIDDEN",
+    );
+    return person;
+  };
+  const validateMaterialsParticipants = (data: OpData) => {
+    const order = get(data.productionOrderId, "production_order");
+    check(
+      order.status === "sent" &&
+        orderReceiptIsCurrent(order) &&
+        order.assigneeId === data.productionManagerId,
+      "أمر الإنتاج غير مستلم حاليًا من المدير المعيّن",
+      "CONFLICT",
+    );
+    materialStaff(data.productionManagerId, "production");
+    materialStaff(data.warehouseManagerId, "warehouse");
+  };
   const linkPlan = (data: OpData) => {
     if (data.planId) {
       const plan = get(data.planId, "goal");
@@ -799,63 +1123,137 @@ export function applyCommand(
     if (!record) return create(k, data);
     touch(record);
     const lifecycle = record.data.adminLifecycle;
-    record.data = { ...clone(data), ...(lifecycle ? { adminLifecycle: clone(lifecycle) } : {}) };
+    record.data = {
+      ...clone(data),
+      ...(lifecycle ? { adminLifecycle: clone(lifecycle) } : {}),
+    };
     return record;
   };
-  const productCatalog = () => buildProductCatalog(state.records,
-    (options.productCatalog ?? []).filter(r => /^legacy-product-\d+$/.test(r.id)));
+  const productCatalog = () =>
+    buildProductCatalog(
+      state.records,
+      (options.productCatalog ?? []).filter((r) =>
+        /^legacy-product-\d+$/.test(r.id),
+      ),
+    );
   const selectedProduct = (id: unknown, version: unknown) => {
     check(typeof id === "string" && !!id, "اختر منتجًا صحيحًا");
-    const selected = productCatalog().find(r => r.id === id);
+    const selected = productCatalog().find((r) => r.id === id);
     check(selected, "المنتج غير موجود أو محذوف", "NOT_FOUND");
-    check(Number.isSafeInteger(version) && selected.version === version,
-      "تم تعديل المنتج؛ حدّث الصفحة وحاول مجددًا", "CONFLICT");
+    check(
+      Number.isSafeInteger(version) && selected.version === version,
+      "تم تعديل المنتج؛ حدّث الصفحة وحاول مجددًا",
+      "CONFLICT",
+    );
     return selected;
   };
-  const snapshotProduct = (r: OpRecord) => ({ id: r.id, version: r.version, ...clone(r.data) });
+  const snapshotProduct = (r: OpRecord) => ({
+    id: r.id,
+    version: r.version,
+    ...clone(r.data),
+  });
   const saveProductBasics = (basics: OpData, selected?: OpRecord) => {
     const virtual = !!selected && /^legacy-product-\d+$/.test(selected.id);
-    const matches = !selected || sameProductIdentity(selected.data, basics, virtual);
+    const matches =
+      !selected || sameProductIdentity(selected.data, basics, virtual);
     if (!matches) {
-      check(canManageProducts(actor), "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات", "FORBIDDEN");
+      check(
+        canManageProducts(actor),
+        "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات",
+        "FORBIDDEN",
+      );
       selected = undefined;
     }
     if (!selected) {
-      selected = productCatalog().find(r => sameProductIdentity(r.data, basics));
+      selected = productCatalog().find((r) =>
+        sameProductIdentity(r.data, basics),
+      );
     }
-    if (!selected) return create("product", {
-      ...basics, signature: d.signature, signedAt: at, signedBy: actor.id,
-    }, "active");
+    if (!selected)
+      return create(
+        "product",
+        {
+          ...basics,
+          signature: d.signature,
+          signedAt: at,
+          signedBy: actor.id,
+        },
+        "active",
+      );
     if (!canManageProducts(actor) && selected.data.yarnComposition != null)
-      check(sameYarnComposition(selected.data.yarnComposition, basics.yarnComposition),
-        "تغيير تركيبة منتج محفوظ للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
-    const profile = compatibleProductProfile(selected.data, basics.yarnComposition);
-    const data: OpData = { ...selected.data, ...basics, signature: d.signature, signedAt: at, signedBy: actor.id };
+      check(
+        sameYarnComposition(
+          selected.data.yarnComposition,
+          basics.yarnComposition,
+        ),
+        "تغيير تركيبة منتج محفوظ للأدمن أو مدير الإنتاج فقط",
+        "FORBIDDEN",
+      );
+    const profile = compatibleProductProfile(
+      selected.data,
+      basics.yarnComposition,
+    );
+    const data: OpData = {
+      ...selected.data,
+      ...basics,
+      signature: d.signature,
+      signedAt: at,
+      signedBy: actor.id,
+    };
     delete data.technicalProfile;
     if (profile) data.technicalProfile = profile;
-    if (/^legacy-product-\d+$/.test(selected.id)) return create("product", data, "active");
+    if (/^legacy-product-\d+$/.test(selected.id))
+      return create("product", data, "active");
     const real = get(selected.id, "product");
     touch(real);
     real.data = clone(data);
     return real;
   };
   const invalidateOrderReceipt = (data: OpData) => {
-    for (const field of ["receivedAt", "receivedBy", "receivedByName", "receivedVersion", "receiveSignature", "receivedSendCount", "receiptNotes"])
+    for (const field of [
+      "receivedAt",
+      "receivedBy",
+      "receivedByName",
+      "receivedVersion",
+      "receiveSignature",
+      "receivedSendCount",
+      "receiptNotes",
+    ])
       delete data[field];
   };
-  const orderHasEffects = (orderId: string) => state.records.some(x =>
-    (x.kind === "batch" && x.data.orderId === orderId) ||
-    (x.kind === "yarn_request" && x.data.productionOrderId === orderId &&
-      (x.status !== "draft" || x.data.receivedGrams > 0 ||
-        (Array.isArray(x.data.lines) && x.data.lines.some((line: OpData) => line.issuedGrams > 0))))) ||
-    state.movements.some(x => x.orderId === orderId || x.recordId === orderId);
-  const orderNeedsResolution = (r: OpRecord) => r.status === "returned" || r.data.returnPending === true;
+  const orderHasEffects = (orderId: string) =>
+    state.records.some(
+      (x) =>
+        (x.kind === "batch" && x.data.orderId === orderId) ||
+        (x.kind === "yarn_request" &&
+          x.data.productionOrderId === orderId &&
+          (x.status !== "draft" ||
+            x.data.receivedGrams > 0 ||
+            (Array.isArray(x.data.lines) &&
+              x.data.lines.some((line: OpData) => line.issuedGrams > 0)))),
+    ) ||
+    state.movements.some(
+      (x) => x.orderId === orderId || x.recordId === orderId,
+    );
+  const orderNeedsResolution = (r: OpRecord) =>
+    r.status === "returned" || r.data.returnPending === true;
   const resolveOrderReturn = (data: OpData, notes: string) => {
-    Object.assign(data, { resolutionNotes: notes, resolvedAt: at, resolvedBy: actor.id, returnPending: false });
+    Object.assign(data, {
+      resolutionNotes: notes,
+      resolvedAt: at,
+      resolvedBy: actor.id,
+      returnPending: false,
+    });
   };
   const authorizeOrderRecipientChange = (r: OpRecord, receiverId: number) => {
-    check(r.assigneeId === null || r.assigneeId === receiverId || admin(actor) || r.ownerId === actor.id,
-      "تغيير مستلم أمر الإنتاج للمنشئ أو الأدمن فقط", "FORBIDDEN");
+    check(
+      r.assigneeId === null ||
+        r.assigneeId === receiverId ||
+        admin(actor) ||
+        r.ownerId === actor.id,
+      "تغيير مستلم أمر الإنتاج للمنشئ أو الأدمن فقط",
+      "FORBIDDEN",
+    );
   };
   const movement = (
     r: OpRecord,
@@ -866,8 +1264,15 @@ export function applyCommand(
   ) => {
     check(count > 0, "الحركة تتطلب كمية موجبة");
     if (guardedOperation) {
-      const blocked = commandOperationalBlockers(state.records, { ...data, ...(batchId ? { batchId } : {}) });
-      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+      const blocked = commandOperationalBlockers(state.records, {
+        ...data,
+        ...(batchId ? { batchId } : {}),
+      });
+      check(
+        blocked.length === 0,
+        operationalBlockerMessage(blocked),
+        "CONFLICT",
+      );
     }
     if (type === "sale" || type === "correction_out")
       check(
@@ -1210,28 +1615,69 @@ export function applyCommand(
     const signature = signed();
     const policy = recordAdminPolicy(state, record!);
     const previousState = adminLifecycleState(record!);
-    if (a === "record.delete") check(policy.canDelete, policy.blockers.join("؛ ") || "لا يمكن حذف السجل؛ اختر التعطيل", "CONFLICT");
-    if (a === "record.disable") check(policy.canDisable, "السجل محذوف أو معطل بالفعل", "CONFLICT");
-    if (a === "record.restore") check(policy.canRestore, policy.blockers.join("؛ ") || "إعادة التفعيل للمعطل فقط؛ المحذوف لا يستعاد", "CONFLICT");
+    if (a === "record.delete")
+      check(
+        policy.canDelete,
+        policy.blockers.join("؛ ") || "لا يمكن حذف السجل؛ اختر التعطيل",
+        "CONFLICT",
+      );
+    if (a === "record.disable")
+      check(policy.canDisable, "السجل محذوف أو معطل بالفعل", "CONFLICT");
+    if (a === "record.restore")
+      check(
+        policy.canRestore,
+        policy.blockers.join("؛ ") ||
+          "إعادة التفعيل للمعطل فقط؛ المحذوف لا يستعاد",
+        "CONFLICT",
+      );
     const before = clone(record!);
     touch(record!);
     record!.data.adminLifecycle = {
-      state: a === "record.delete" ? "deleted" : a === "record.disable" ? "disabled" : "active",
-      reason, at, by: actor.id, byName: actor.name, signature, previousState,
+      state:
+        a === "record.delete"
+          ? "deleted"
+          : a === "record.disable"
+            ? "disabled"
+            : "active",
+      reason,
+      at,
+      by: actor.id,
+      byName: actor.name,
+      signature,
+      previousState,
     };
     d._adminLifecycleBefore = before;
   } else if (a === "product.save") {
     signed();
     if (record) status(record, ["active"]);
-    const selected = record ?? (d.productId ? selectedProduct(d.productId, d.productVersion) : undefined);
+    const selected =
+      record ??
+      (d.productId
+        ? selectedProduct(d.productId, d.productVersion)
+        : undefined);
     let basics: OpData;
-    try { basics = normalizeProductBasics({ ...(selected?.data ?? {}), ...fields(d, [...PRODUCT_BASIC_FIELDS]) }); }
-    catch (error) { return fail(error instanceof Error ? error.message : "بيانات المنتج غير صالحة"); }
-    if (!selected) check(!productCatalog().some(r => sameProductIdentity(r.data, basics)),
-      "المنتج موجود بالفعل؛ اختره وعدّل بالإصدار الحالي", "CONFLICT");
+    try {
+      basics = normalizeProductBasics({
+        ...(selected?.data ?? {}),
+        ...fields(d, [...PRODUCT_BASIC_FIELDS]),
+      });
+    } catch (error) {
+      return fail(
+        error instanceof Error ? error.message : "بيانات المنتج غير صالحة",
+      );
+    }
+    if (!selected)
+      check(
+        !productCatalog().some((r) => sameProductIdentity(r.data, basics)),
+        "المنتج موجود بالفعل؛ اختره وعدّل بالإصدار الحالي",
+        "CONFLICT",
+      );
     record = saveProductBasics(basics, selected);
   } else if (a === "product.delete") {
-    fail("حذف المنتج انتقل إلى الإدارة الموحدة للأدمن: اختر الحذف لغير المنفذ أو التعطيل مع حفظ الآثار", "CONFLICT");
+    fail(
+      "حذف المنتج انتقل إلى الإدارة الموحدة للأدمن: اختر الحذف لغير المنفذ أو التعطيل مع حفظ الآثار",
+      "CONFLICT",
+    );
   } else if (a === "order.save" || a === "order.submit") {
     const needsResolution = !!record && orderNeedsResolution(record);
     if (record) {
@@ -1243,17 +1689,33 @@ export function applyCommand(
       );
     }
     signed();
-    const resolutionNotes = needsResolution && a === "order.submit"
-      ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000) : undefined;
+    const resolutionNotes =
+      needsResolution && a === "order.submit"
+        ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000)
+        : undefined;
     check(
       d.amount === undefined && d.price === undefined,
       "لا مبالغ في أمر الإنتاج الابتدائي",
     );
-    const productId = d.productId === undefined ? record?.data.productId : (d.productId || undefined);
-    const selected = productId !== undefined
-      ? selectedProduct(productId, d.productVersion ?? (d.productId === undefined ? record?.data.productVersion : undefined))
-      : undefined;
-    check(selected || canManageProducts(actor), "إضافة منتج جديد للأدمن أو مدير الإنتاج فقط", "FORBIDDEN");
+    const productId =
+      d.productId === undefined
+        ? record?.data.productId
+        : d.productId || undefined;
+    const selected =
+      productId !== undefined
+        ? selectedProduct(
+            productId,
+            d.productVersion ??
+              (d.productId === undefined
+                ? record?.data.productVersion
+                : undefined),
+          )
+        : undefined;
+    check(
+      selected || canManageProducts(actor),
+      "إضافة منتج جديد للأدمن أو مدير الإنتاج فقط",
+      "FORBIDDEN",
+    );
     const data = {
       ...(record?.data ?? {}),
       ...(selected ? fields(selected.data, [...PRODUCT_BASIC_FIELDS]) : {}),
@@ -1323,12 +1785,25 @@ export function applyCommand(
     linkPlan(data);
     productionOrderCustomer(data);
     if (record && !canManageProducts(actor))
-      check(sameProductIdentity(record.data, data), "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات", "FORBIDDEN");
+      check(
+        sameProductIdentity(record.data, data),
+        "تغيير هوية المنتج يتطلب صلاحية إدارة المنتجات",
+        "FORBIDDEN",
+      );
     let basics: OpData;
-    try { basics = normalizeProductBasics(data); }
-    catch (error) { return fail(error instanceof Error ? error.message : "بيانات المنتج غير صالحة"); }
+    try {
+      basics = normalizeProductBasics(data);
+    } catch (error) {
+      return fail(
+        error instanceof Error ? error.message : "بيانات المنتج غير صالحة",
+      );
+    }
     const master = saveProductBasics(basics, selected);
-    Object.assign(data, basics, { productId: master.id, productVersion: master.version, productSnapshot: snapshotProduct(master) });
+    Object.assign(data, basics, {
+      productId: master.id,
+      productVersion: master.version,
+      productSnapshot: snapshotProduct(master),
+    });
     invalidateOrderReceipt(data);
     record = save("production_order", data);
     record.data.orderNumber = record.reference;
@@ -1339,22 +1814,34 @@ export function applyCommand(
       );
       authorizeOrderRecipientChange(record, receiverId);
       record.assigneeId = receiverId;
-      if (resolutionNotes !== undefined) resolveOrderReturn(record.data, resolutionNotes);
+      if (resolutionNotes !== undefined)
+        resolveOrderReturn(record.data, resolutionNotes);
       record.status = "sent";
       record.data.sentAt = at;
       record.data.sendCount = (record.data.sendCount ?? 0) + 1;
     } else if (needsResolution) record.data.returnPending = true;
   } else if (a === "order.send") {
     status(record!, ["draft", "sent", "returned"]);
-    check(!orderHasEffects(record!.id), "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف", "CONFLICT");
+    check(
+      !orderHasEffects(record!.id),
+      "لا يمكن إعادة إرسال أمر له آثار إنتاج أو صرف",
+      "CONFLICT",
+    );
     signed();
     const resolutionNotes = orderNeedsResolution(record!)
-      ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000) : undefined;
-    const receiverId = positiveId(d.assigneeId ?? d.receiverId ?? options.productionReceiverId ?? record!.assigneeId);
+      ? text(d.resolutionNotes, "بيان معالجة الأمر المعاد", 4000)
+      : undefined;
+    const receiverId = positiveId(
+      d.assigneeId ??
+        d.receiverId ??
+        options.productionReceiverId ??
+        record!.assigneeId,
+    );
     authorizeOrderRecipientChange(record!, receiverId);
     touch(record!);
     invalidateOrderReceipt(record!.data);
-    if (resolutionNotes !== undefined) resolveOrderReturn(record!.data, resolutionNotes);
+    if (resolutionNotes !== undefined)
+      resolveOrderReturn(record!.data, resolutionNotes);
     record!.data.signature = d.signature;
     record!.data.sentAt = at;
     record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
@@ -1362,99 +1849,469 @@ export function applyCommand(
     record!.assigneeId = receiverId;
   } else if (a === "order.receive") {
     status(record!, ["sent"]);
-    check(!orderNeedsResolution(record!), "يجب معالجة الأمر المعاد وإعادة إرساله قبل الاستلام", "CONFLICT");
-    check(!orderHasEffects(record!.id), "لا يمكن اتخاذ قرار استلام بعد آثار إنتاج أو صرف", "CONFLICT");
+    check(
+      !orderNeedsResolution(record!),
+      "يجب معالجة الأمر المعاد وإعادة إرساله قبل الاستلام",
+      "CONFLICT",
+    );
+    check(
+      !orderHasEffects(record!.id),
+      "لا يمكن اتخاذ قرار استلام بعد آثار إنتاج أو صرف",
+      "CONFLICT",
+    );
     signed();
     const receiptNotes = orderNotes(d.notes, "ملاحظات الاستلام");
-    check(!orderReceiptIsCurrent(record!), "تم استلام نسخة الإرسال بالفعل", "CONFLICT");
-    check(!state.events.some(event => event.recordId === record!.id && event.action === "order.receive"
-      && event.snapshot.receivedSendCount === record!.data.sendCount),
-      "تم استلام نسخة الإرسال بالفعل؛ أعد إرسال المواصفات المعدلة", "CONFLICT");
-    check(Number.isSafeInteger(record!.data.sendCount) && record!.data.sendCount > 0, "أمر الإنتاج غير مرسل", "CONFLICT");
-    if (!record!.data.productId || /^legacy-product-\d+$/.test(record!.data.productId)) {
+    check(
+      !orderReceiptIsCurrent(record!),
+      "تم استلام نسخة الإرسال بالفعل",
+      "CONFLICT",
+    );
+    check(
+      !state.events.some(
+        (event) =>
+          event.recordId === record!.id &&
+          event.action === "order.receive" &&
+          event.snapshot.receivedSendCount === record!.data.sendCount,
+      ),
+      "تم استلام نسخة الإرسال بالفعل؛ أعد إرسال المواصفات المعدلة",
+      "CONFLICT",
+    );
+    check(
+      Number.isSafeInteger(record!.data.sendCount) &&
+        record!.data.sendCount > 0,
+      "أمر الإنتاج غير مرسل",
+      "CONFLICT",
+    );
+    if (
+      !record!.data.productId ||
+      /^legacy-product-\d+$/.test(record!.data.productId)
+    ) {
       for (const field of PRODUCT_IDENTITY_FIELDS)
         if (d[field] !== undefined && record!.data[field] !== undefined)
-          check(d[field] === record!.data[field], "هوية أمر الإنتاج ثابتة عند الاستلام");
-      const existing = productCatalog().find(r => record!.data.productId
-        ? r.id === record!.data.productId : sameProductIdentity(r.data, record!.data));
-      if (existing || d.yarnComposition !== undefined || record!.data.yarnComposition !== undefined) {
+          check(
+            d[field] === record!.data[field],
+            "هوية أمر الإنتاج ثابتة عند الاستلام",
+          );
+      const existing = productCatalog().find((r) =>
+        record!.data.productId
+          ? r.id === record!.data.productId
+          : sameProductIdentity(r.data, record!.data),
+      );
+      if (
+        existing ||
+        d.yarnComposition !== undefined ||
+        record!.data.yarnComposition !== undefined
+      ) {
         let basics: OpData;
-        try { basics = normalizeProductBasics({ ...(existing?.data ?? {}), ...record!.data,
-          ...fields(d, ["yarnComposition", "colorNumber", "type"]) }); }
-        catch (error) { return fail(error instanceof Error ? error.message : "استكمل مواصفات المنتج"); }
+        try {
+          basics = normalizeProductBasics({
+            ...(existing?.data ?? {}),
+            ...record!.data,
+            ...fields(d, ["yarnComposition", "colorNumber", "type"]),
+          });
+        } catch (error) {
+          return fail(
+            error instanceof Error ? error.message : "استكمل مواصفات المنتج",
+          );
+        }
         const master = saveProductBasics(basics, existing);
-        Object.assign(record!.data, basics, { productId: master.id, productVersion: master.version, productSnapshot: snapshotProduct(master) });
+        Object.assign(record!.data, basics, {
+          productId: master.id,
+          productVersion: master.version,
+          productSnapshot: snapshotProduct(master),
+        });
       }
     }
     touch(record!);
-    Object.assign(record!.data, { receivedAt: at, receivedBy: actor.id, receivedByName: actor.name,
-      receivedVersion: record!.version, receiveSignature: d.signature, receivedSendCount: record!.data.sendCount, receiptNotes });
+    Object.assign(record!.data, {
+      receivedAt: at,
+      receivedBy: actor.id,
+      receivedByName: actor.name,
+      receivedVersion: record!.version,
+      receiveSignature: d.signature,
+      receivedSendCount: record!.data.sendCount,
+      receiptNotes,
+    });
   } else if (a === "order.return") {
     status(record!, ["sent"]);
-    check(!orderNeedsResolution(record!), "تمت إعادة الإرسال الحالي بالفعل", "CONFLICT");
-    check(!orderHasEffects(record!.id), "لا يمكن إعادة أمر له آثار إنتاج أو صرف", "CONFLICT");
-    check(Number.isSafeInteger(record!.data.sendCount) && record!.data.sendCount > 0, "أمر الإنتاج غير مرسل", "CONFLICT");
+    check(
+      !orderNeedsResolution(record!),
+      "تمت إعادة الإرسال الحالي بالفعل",
+      "CONFLICT",
+    );
+    check(
+      !orderHasEffects(record!.id),
+      "لا يمكن إعادة أمر له آثار إنتاج أو صرف",
+      "CONFLICT",
+    );
+    check(
+      Number.isSafeInteger(record!.data.sendCount) &&
+        record!.data.sendCount > 0,
+      "أمر الإنتاج غير مرسل",
+      "CONFLICT",
+    );
     const returnReason = text(d.reason, "سبب إعادة الأمر", 4000);
     const returnNotes = orderNotes(d.notes, "ملاحظات الإعادة");
     signed();
     touch(record!);
     invalidateOrderReceipt(record!.data);
     record!.status = "returned";
-    Object.assign(record!.data, { returnReason, returnNotes, returnedAt: at, returnedBy: actor.id,
-      returnedByName: actor.name, returnedTo: record!.ownerId, returnedSendCount: record!.data.sendCount,
-      returnSignature: d.signature, returnCount: (record!.data.returnCount ?? 0) + 1, returnPending: true });
+    Object.assign(record!.data, {
+      returnReason,
+      returnNotes,
+      returnedAt: at,
+      returnedBy: actor.id,
+      returnedByName: actor.name,
+      returnedTo: record!.ownerId,
+      returnedSendCount: record!.data.sendCount,
+      returnSignature: d.signature,
+      returnCount: (record!.data.returnCount ?? 0) + 1,
+      returnPending: true,
+    });
   } else if (a === "order.file") {
     status(record!, ["returned"]);
-    check(!orderHasEffects(record!.id), "لا يمكن حفظ أمر له آثار إنتاج أو صرف دون تنفيذ", "CONFLICT");
+    check(
+      !orderHasEffects(record!.id),
+      "لا يمكن حفظ أمر له آثار إنتاج أو صرف دون تنفيذ",
+      "CONFLICT",
+    );
     const filingReason = text(d.reason, "سبب حفظ الأمر دون تنفيذ", 4000);
     signed();
     touch(record!);
     invalidateOrderReceipt(record!.data);
     record!.status = "filed";
-    Object.assign(record!.data, { filingReason, filedAt: at, filedBy: actor.id,
-      filedByName: actor.name, fileSignature: d.signature });
-  } else if (a === "yarn.save") {
-    if (record) status(record, ["draft"]);
+    Object.assign(record!.data, {
+      filingReason,
+      filedAt: at,
+      filedBy: actor.id,
+      filedByName: actor.name,
+      fileSignature: d.signature,
+    });
+  } else if (["yarn.save", "yarn.submit", "yarn.send"].includes(a)) {
+    const sending = a !== "yarn.save";
+    if (record)
+      status(record, a === "yarn.send" ? ["draft", "sent"] : ["draft"]);
     signed();
-    const data = fields({ ...(record?.data ?? {}), ...d }, [
-      "lines",
-      "signature",
-      "attachments",
-      "productionOrderId",
-    ]);
-    check(
-      Array.isArray(data.lines) &&
-        data.lines.length > 0 &&
-        data.lines.length <= 100,
-      "بنود الخيوط مطلوبة",
+    const requestNotes = text(
+      d.notes ?? d.requestNotes,
+      "الملاحظات والإجراءات",
+      4000,
     );
-    data.lines = data.lines.map((l: OpData) => ({
-      name: text(l.name, "الخيط"),
-      number: text(l.number, "رقم الخيط", 100),
-      color: text(l.color, "اللون", 100),
-      grams: number(l.grams, "المطلوب"),
-      issuedGrams: 0,
-    }));
-    check(
-      data.lines.some((l: OpData) => l.grams > 0),
-      "كمية الخيوط مطلوبة",
-    );
-    if (data.productionOrderId) {
-      const order = get(data.productionOrderId, "production_order");
-      check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
-      Object.assign(data, productionOrderIdentity(state.records, order));
+    if (record?.status === "sent") {
+      check(
+        record.data.materialsWorkflowVersion === 2 &&
+          !record.data.warehouseReceivedAt,
+        "لا يمكن إعادة إرسال طلب قديم أو مستلم؛ احتفظ بالآثار التاريخية",
+        "CONFLICT",
+      );
+      check(
+        Object.keys(d).every((key) =>
+          ["notes", "requestNotes", "signature"].includes(key),
+        ),
+        "هوية بنود الطلب ثابتة بعد الإرسال",
+        "CONFLICT",
+      );
+      validateMaterialsParticipants(record.data);
+      touch(record);
+      Object.assign(record.data, {
+        resendNotes: requestNotes,
+        resendAt: at,
+        resendBy: actor.id,
+        resendByName: actor.name,
+        resendSignature: d.signature,
+        resendCount: (record.data.resendCount ?? 0) + 1,
+      });
+    } else {
+      check(
+        !record ||
+          (!(record.data.lines ?? []).some(
+            (line: OpData) => Number(line.issuedGrams) > 0,
+          ) &&
+            !(record.data.materials ?? []).some(
+              (line: OpData) => Number(line.issuedQuantity) > 0,
+            ) &&
+            !record.data.receivedAt &&
+            !record.data.warehouseReceivedAt),
+        "لا يجوز استبدال بنود لها آثار صرف أو استلام",
+        "CONFLICT",
+      );
+      const input = { ...(record?.data ?? {}), ...d };
+      const order = get(input.productionOrderId, "production_order");
+      check(
+        order.status === "sent" && orderReceiptIsCurrent(order),
+        "يلزم أمر إنتاج مرسل ومستلم حاليًا قبل طلب المواد",
+        "CONFLICT",
+      );
+      check(
+        actor.id === order.assigneeId,
+        "إنشاء طلب المواد لمدير الإنتاج المعيّن على الأمر فقط",
+        "FORBIDDEN",
+      );
+      const productionPerson = materialStaff(order.assigneeId, "production");
+      const warehousePerson = materialStaff(
+        positiveId(input.warehouseManagerId),
+        "warehouse",
+      );
+      const data: OpData = {
+        materialsWorkflowVersion: 2,
+        productionOrderId: order.id,
+        ...productionOrderIdentity(state.records, order),
+        ...fields(order.data, [
+          "name",
+          "size",
+          "color",
+          "colorNumber",
+          "pairs",
+          "type",
+          "orderKind",
+          "productId",
+          "productVersion",
+          "productSnapshot",
+          "yarnComposition",
+          "instructions",
+        ]),
+        productionManagerId: productionPerson.id,
+        productionManagerName: productionPerson.name,
+        warehouseManagerId: warehousePerson.id,
+        warehouseManagerName: warehousePerson.name,
+        requestNotes,
+        signature: d.signature,
+        attachments: input.attachments ?? [],
+        ...normalizeMaterialRequest(input),
+        responseCount: 0,
+        receivedResponseCount: 0,
+        receivedGrams: 0,
+      };
+      attachments(data);
+      record = save("yarn_request", data);
+      if (sending) {
+        record.status = "sent";
+        record.assigneeId = warehousePerson.id;
+        Object.assign(record.data, {
+          sentAt: at,
+          sentBy: actor.id,
+          sentByName: productionPerson.name,
+          sendCount: 1,
+          supplyDeadlineAt: materialsDeadline(at),
+        });
+      }
     }
-    validateOperationsSignature(data.signature);
-    attachments(data);
-    record = save("yarn_request", data);
-  } else if (a === "yarn.send") {
-    status(record!, ["draft", "sent", "partial", "issued", "received"]);
+  } else if (a === "yarn.warehouseReceive") {
+    check(
+      record!.data.materialsWorkflowVersion === 2,
+      "استلام المستودع متاح للدورة الجديدة فقط",
+      "CONFLICT",
+    );
+    status(record!, ["sent"]);
+    validateMaterialsParticipants(record!.data);
+    check(
+      !record!.data.warehouseReceivedAt,
+      "تم استلام الطلب بالمستودع بالفعل",
+      "CONFLICT",
+    );
+    const notes = text(d.notes, "الملاحظات والإجراءات", 4000);
     signed();
     touch(record!);
-    if (record!.status === "draft") record!.status = "sent";
-    record!.data.signature = d.signature;
-    record!.data.sentAt = at;
-    record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
+    record!.status = "warehouse_received";
+    Object.assign(record!.data, {
+      warehouseReceiptNotes: notes,
+      warehouseReceivedAt: at,
+      warehouseReceivedBy: actor.id,
+      warehouseReceivedByName: actor.name,
+      warehouseReceiveSignature: d.signature,
+    });
+  } else if (
+    a === "yarn.issue" &&
+    record!.data.materialsWorkflowVersion === 2
+  ) {
+    status(record!, ["warehouse_received", "partial"]);
+    validateMaterialsParticipants(record!.data);
+    check(
+      record!.data.warehouseReceivedAt,
+      "يجب استلام المستودع للطلب أولًا",
+      "CONFLICT",
+    );
+    check(
+      (record!.data.responseCount ?? 0) ===
+        (record!.data.receivedResponseCount ?? 0),
+      "يجب استلام الإنتاج للرد السابق قبل صرف رد جديد",
+      "CONFLICT",
+    );
+    const notes = text(d.notes, "الملاحظات والإجراءات", 4000);
+    signed();
+    check(d.mode === "full" || d.mode === "partial", "نوع الصرف غير صالح");
+    const responseLines = applyMaterialIssue(
+      record!.data.lines,
+      d.lines,
+      "grams",
+      "issuedGrams",
+      d.mode,
+    );
+    const responseMaterials = applyMaterialIssue(
+      record!.data.materials,
+      d.materials,
+      "quantity",
+      "issuedQuantity",
+      d.mode,
+    );
+    const missingLines = record!.data.lines
+      .filter(
+        (line: OpData) =>
+          materialInteger(line.issuedGrams) < materialInteger(line.grams),
+      )
+      .map((line: OpData) => ({
+        ...line,
+        missingGrams: materialDifference(line.grams, line.issuedGrams),
+      }));
+    const missingMaterials = record!.data.materials
+      .filter(
+        (line: OpData) =>
+          materialInteger(line.issuedQuantity) < materialInteger(line.quantity),
+      )
+      .map((line: OpData) => ({
+        ...line,
+        missingQuantity: materialDifference(line.quantity, line.issuedQuantity),
+      }));
+    const missing = missingLines.length + missingMaterials.length > 0;
+    check(
+      d.mode === "partial" ? missing : !missing,
+      d.mode === "partial"
+        ? "الصرف الجزئي يجب أن يترك نقصًا فعليًا"
+        : "الصرف الكامل يجب أن يغطي جميع المتبقي",
+    );
+    const shortageDueAt = missing
+      ? materialShortageDate(d.shortageDueAt, now)
+      : null;
+    touch(record!);
+    record!.status = missing ? "partial" : "issued";
+    record!.assigneeId = record!.data.productionManagerId;
+    const responseCount = (record!.data.responseCount ?? 0) + 1;
+    Object.assign(record!.data, {
+      warehouseNotes: notes,
+      respondedAt: at,
+      respondedBy: actor.id,
+      respondedByName: actor.name,
+      issuedAt: at,
+      issueSignature: d.signature,
+      shortageDueAt,
+      responseCount,
+      lastResponse: {
+        responseCount,
+        mode: d.mode,
+        notes,
+        at,
+        by: actor.id,
+        byName: actor.name,
+        signature: d.signature,
+        shortageDueAt,
+        lines: responseLines,
+        materials: responseMaterials,
+      },
+    });
+    let purchase = state.records.find(
+      (row) =>
+        row.kind === "purchase_request" &&
+        row.data.yarnRequestId === record!.id,
+    );
+    if (purchase || missing) {
+      const purchaseData = {
+        ...(purchase?.data ?? {}),
+        yarnRequestId: record!.id,
+        productionOrderId: record!.data.productionOrderId,
+        ...productionOrderIdentity(state.records, record!),
+        lines: missingLines,
+        materials: missingMaterials,
+        ...fields(record!.data, [
+          "name",
+          "size",
+          "color",
+          "colorNumber",
+          "pairs",
+          "productSnapshot",
+          "productionManagerId",
+          "productionManagerName",
+          "warehouseManagerId",
+          "warehouseManagerName",
+        ]),
+        notes,
+        shortageDueAt,
+        preparedAt: at,
+        preparedBy: actor.id,
+        preparedByName: actor.name,
+        signature: d.signature,
+        responseCount,
+      };
+      if (purchase) {
+        touch(purchase);
+        purchase.data = purchaseData;
+        purchase.status = missing ? "pending" : "fulfilled";
+      } else
+        purchase = create(
+          "purchase_request",
+          purchaseData,
+          "pending",
+          record!.data.warehouseManagerId,
+        );
+      record!.data.purchaseRequestId = purchase.id;
+    }
+  } else if (
+    a === "yarn.receive" &&
+    record!.data.materialsWorkflowVersion === 2
+  ) {
+    status(record!, ["partial", "issued"]);
+    validateMaterialsParticipants(record!.data);
+    const responseCount = record!.data.responseCount ?? 0;
+    check(
+      responseCount > (record!.data.receivedResponseCount ?? 0),
+      "تم استلام الرد بالفعل أو لا يوجد رد",
+      "CONFLICT",
+    );
+    const notes = text(d.notes, "الملاحظات والإجراءات", 4000);
+    signed();
+    touch(record!);
+    for (const line of record!.data.lines)
+      line.receivedGrams = line.issuedGrams;
+    for (const line of record!.data.materials)
+      line.receivedQuantity = line.issuedQuantity;
+    const total =
+      record!.data.lines.reduce(
+        (sum: number, line: OpData) =>
+          sum + materialInteger(line.receivedGrams),
+        0,
+      ) / 1000;
+    Object.assign(record!.data, {
+      receivedGrams: total,
+      receiptNotes: notes,
+      receivedAt: at,
+      receivedBy: actor.id,
+      receivedByName: actor.name,
+      receiveSignature: d.signature,
+      receivedResponseCount: responseCount,
+      lastReceipt: {
+        responseCount,
+        notes,
+        at,
+        by: actor.id,
+        byName: actor.name,
+        signature: d.signature,
+        lines: clone(record!.data.lines),
+        materials: clone(record!.data.materials),
+      },
+    });
+    const complete =
+      record!.data.lines.every(
+        (line: OpData) =>
+          materialInteger(line.receivedGrams) === materialInteger(line.grams),
+      ) &&
+      record!.data.materials.every(
+        (line: OpData) =>
+          materialInteger(line.receivedQuantity) ===
+          materialInteger(line.quantity),
+      );
+    record!.status = complete ? "received" : "partial";
+    record!.assigneeId = complete
+      ? record!.data.productionManagerId
+      : record!.data.warehouseManagerId;
   } else if (a === "yarn.issue") {
     status(record!, ["sent", "partial"]);
     signed();
@@ -1542,18 +2399,41 @@ export function applyCommand(
     check(!record, "لا يمكن إعادة بدء الدفعة", "CONFLICT");
     const order = get(d.orderId, "production_order");
     status(order, ["sent"]);
-    check(!orderNeedsResolution(order), "يجب معالجة الأمر المعاد وإعادة إرساله قبل بدء الدفعة", "CONFLICT");
-    check(orderReceiptIsCurrent(order), "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة", "CONFLICT");
+    check(
+      !orderNeedsResolution(order),
+      "يجب معالجة الأمر المعاد وإعادة إرساله قبل بدء الدفعة",
+      "CONFLICT",
+    );
+    check(
+      orderReceiptIsCurrent(order),
+      "يجب استلام أمر الإنتاج بتوقيع المدير المعيّن قبل بدء الدفعة",
+      "CONFLICT",
+    );
     get(d.machineId, "machine");
     get(d.shiftId, "shift");
     check(canSee(order, actor), "أمر الإنتاج غير مخوّل", "FORBIDDEN");
     for (const field of [...PRODUCT_IDENTITY_FIELDS, "productId"])
-      if (d[field] !== undefined) check(d[field] === order.data[field], "بيانات المنتج لا تطابق أمر الإنتاج");
-    const currentProduct = state.records.find(r => r.kind === "product" && r.id === order.data.productId);
-    const compatible = currentProduct?.status === "active" && sameProductIdentity(currentProduct.data, order.data)
-      && sameYarnComposition(currentProduct.data.yarnComposition, order.data.yarnComposition);
-    const productSnapshot = compatible ? snapshotProduct(currentProduct!) : clone(order.data.productSnapshot);
-    const technicalProfile = productSnapshot ? compatibleProductProfile(productSnapshot, order.data.yarnComposition) : undefined;
+      if (d[field] !== undefined)
+        check(
+          d[field] === order.data[field],
+          "بيانات المنتج لا تطابق أمر الإنتاج",
+        );
+    const currentProduct = state.records.find(
+      (r) => r.kind === "product" && r.id === order.data.productId,
+    );
+    const compatible =
+      currentProduct?.status === "active" &&
+      sameProductIdentity(currentProduct.data, order.data) &&
+      sameYarnComposition(
+        currentProduct.data.yarnComposition,
+        order.data.yarnComposition,
+      );
+    const productSnapshot = compatible
+      ? snapshotProduct(currentProduct!)
+      : clone(order.data.productSnapshot);
+    const technicalProfile = productSnapshot
+      ? compatibleProductProfile(productSnapshot, order.data.yarnComposition)
+      : undefined;
     const running = state.records.filter(
       (x) =>
         x.kind === "batch" &&
@@ -1584,7 +2464,9 @@ export function applyCommand(
     if (d.yarnRequestId) {
       const yarn = get(d.yarnRequestId, "yarn_request");
       check(
-        yarn.data.receivedGrams > 0 &&
+        (yarn.data.materialsWorkflowVersion === 2
+          ? yarn.data.receivedResponseCount > 0 && !!yarn.data.receiveSignature
+          : yarn.data.receivedGrams > 0) &&
           (!yarn.data.productionOrderId ||
             yarn.data.productionOrderId === order.id),
         "عهدة الخيوط غير مستلمة أو غير مرتبطة بالأمر",
@@ -1645,9 +2527,28 @@ export function applyCommand(
     for (const f of ["yarnUsedGrams", "wasteGrams"]) number(d[f], f);
     check(d.firstPairs + d.secondPairs > 0, "كمية الإنتاج مطلوبة");
     let profile: ReturnType<typeof normalizeTechnicalProfile>;
-    try { profile = normalizeTechnicalProfile(d.components, d.manufacturingCostPerPair); }
-    catch (error) { return fail(error instanceof Error ? error.message : "مكونات الزوج غير صالحة"); }
-    const components = profile.components, weight = profile.pairWeightGrams;
+    try {
+      profile = normalizeTechnicalProfile(
+        d.components,
+        d.manufacturingCostPerPair,
+      );
+    } catch (error) {
+      return fail(
+        error instanceof Error ? error.message : "مكونات الزوج غير صالحة",
+      );
+    }
+    const components = profile.components,
+      weight = profile.pairWeightGrams;
+    const automaticUsage =
+      d.yarnUsageCalculation === "production_components"
+        ? calculateProductionYarnUsage(
+            d.firstPairs,
+            d.secondPairs,
+            components,
+            d.wasteGrams,
+          )
+        : undefined;
+    if (automaticUsage) d.yarnUsedGrams = automaticUsage.yarnUsedGrams ?? 0;
     const order = get(record!.data.orderId, "production_order");
     const completed = state.records
       .filter(
@@ -1667,21 +2568,47 @@ export function applyCommand(
       "باركود التتبع ثابت",
     );
     const endedAt = record!.data.endedAt ?? at;
-    check(weight === 0 || !!record!.data.productId, "استكمل مواصفات المنتج في أمر الإنتاج قبل حفظ أوزان الزوج", "CONFLICT");
+    check(
+      weight === 0 || !!record!.data.productId,
+      "استكمل مواصفات المنتج في أمر الإنتاج قبل حفظ أوزان الزوج",
+      "CONFLICT",
+    );
     if (weight > 0 && record!.data.productId) {
-      const master = state.records.find(r => r.kind === "product" && r.id === record!.data.productId);
-      if (master?.status === "active" && sameProductIdentity(master.data, record!.data)
-        && sameYarnComposition(master.data.yarnComposition, record!.data.yarnComposition)) {
+      const master = state.records.find(
+        (r) => r.kind === "product" && r.id === record!.data.productId,
+      );
+      if (
+        master?.status === "active" &&
+        sameProductIdentity(master.data, record!.data) &&
+        sameYarnComposition(
+          master.data.yarnComposition,
+          record!.data.yarnComposition,
+        )
+      ) {
         const reviewed = d.reviewedTechnicalProductVersion;
-        const expected = reviewed === undefined ? record!.data.technicalProductVersion : reviewed;
-        check(Number.isSafeInteger(expected) && master.version === expected,
-          "تم تعديل المواصفات الفنية للمنتج؛ راجع أحدث إصدار ووقّع قبل حفظ نتائج الدفعة", "CONFLICT");
-        if (reviewed !== undefined) Object.assign(record!.data, {
-          reviewedTechnicalProductVersion: reviewed, technicalReviewedAt: at, technicalReviewedBy: actor.id,
-        });
+        const expected =
+          reviewed === undefined
+            ? record!.data.technicalProductVersion
+            : reviewed;
+        check(
+          Number.isSafeInteger(expected) && master.version === expected,
+          "تم تعديل المواصفات الفنية للمنتج؛ راجع أحدث إصدار ووقّع قبل حفظ نتائج الدفعة",
+          "CONFLICT",
+        );
+        if (reviewed !== undefined)
+          Object.assign(record!.data, {
+            reviewedTechnicalProductVersion: reviewed,
+            technicalReviewedAt: at,
+            technicalReviewedBy: actor.id,
+          });
         touch(master);
-        Object.assign(master.data, { technicalProfile: clone(profile), technicalRevision: (master.data.technicalRevision ?? 0) + 1,
-          technicalSavedAt: at, technicalSavedBy: actor.id, technicalSignature: d.signature });
+        Object.assign(master.data, {
+          technicalProfile: clone(profile),
+          technicalRevision: (master.data.technicalRevision ?? 0) + 1,
+          technicalSavedAt: at,
+          technicalSavedBy: actor.id,
+          technicalSignature: d.signature,
+        });
         // Only this batch advances its optimistic base. Other running batches must not overwrite it.
         record!.data.technicalProductVersion = master.version;
       }
@@ -1689,7 +2616,12 @@ export function applyCommand(
     touch(record!);
     Object.assign(record!.data, {
       technicalProfile: weight > 0 ? clone(profile) : undefined,
-      costing: fields(profile, ["manufacturingCostPerPair", "yarnCostPerPair", "totalCostPerPair", "currency"]),
+      costing: fields(profile, [
+        "manufacturingCostPerPair",
+        "yarnCostPerPair",
+        "totalCostPerPair",
+        "currency",
+      ]),
       components: components.map((c: OpData) => ({
         ...c,
         percentage: weight ? (c.grams / weight) * 100 : null,
@@ -1698,7 +2630,12 @@ export function applyCommand(
       firstPairs: d.firstPairs,
       secondPairs: d.secondPairs,
       needles: d.needles,
-      yarnUsedGrams: d.yarnUsedGrams,
+      yarnUsedGrams: automaticUsage
+        ? automaticUsage.yarnUsedGrams
+        : d.yarnUsedGrams,
+      ...(d.yarnUsageCalculation === "production_components"
+        ? { yarnUsageCalculation: "production_components" }
+        : {}),
       wasteGrams: d.wasteGrams,
       wastePercentage:
         d.yarnUsedGrams > 0 ? (d.wasteGrams / d.yarnUsedGrams) * 100 : null,
@@ -1791,7 +2728,14 @@ export function applyCommand(
         ? "delivered"
         : "partial";
     if (first + second > 0)
-      stage(get(data.batchId, "batch"), next, first, second, receiver, record!.id);
+      stage(
+        get(data.batchId, "batch"),
+        next,
+        first,
+        second,
+        receiver,
+        record!.id,
+      );
   } else if (a === "label.create") {
     status(record!, ["received", "partial"]);
     check(record!.data.stage === "storage", "الملصقات في التخزين فقط");
@@ -2090,13 +3034,27 @@ export function applyCommand(
     attachments(design, true);
     customer(record!.data);
     touch(record!);
-    const shortageIdentity = { name: line.name, size: line.size, color: line.color, colorNumber: line.colorNumber ?? "", type: d.type };
-    const shortageProduct = productCatalog().find(r => sameProductIdentity(r.data, shortageIdentity));
+    const shortageIdentity = {
+      name: line.name,
+      size: line.size,
+      color: line.color,
+      colorNumber: line.colorNumber ?? "",
+      type: d.type,
+    };
+    const shortageProduct = productCatalog().find((r) =>
+      sameProductIdentity(r.data, shortageIdentity),
+    );
     create(
       "production_order",
       {
-        ...(shortageProduct ? { ...fields(shortageProduct.data, [...PRODUCT_BASIC_FIELDS]),
-          productId: shortageProduct.id, productVersion: shortageProduct.version, productSnapshot: snapshotProduct(shortageProduct) } : {}),
+        ...(shortageProduct
+          ? {
+              ...fields(shortageProduct.data, [...PRODUCT_BASIC_FIELDS]),
+              productId: shortageProduct.id,
+              productVersion: shortageProduct.version,
+              productSnapshot: snapshotProduct(shortageProduct),
+            }
+          : {}),
         name: line.name,
         size: line.size,
         color: line.color,
@@ -2249,9 +3207,15 @@ export function applyCommand(
       original.kind,
     );
     if (financial && mode === "replace") {
-      const blocked = [...operationalBlockers(state.records, original),
-        ...commandOperationalBlockers(state.records, d.replacement)];
-      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+      const blocked = [
+        ...operationalBlockers(state.records, original),
+        ...commandOperationalBlockers(state.records, d.replacement),
+      ];
+      check(
+        blocked.length === 0,
+        operationalBlockerMessage(blocked),
+        "CONFLICT",
+      );
     }
     check(
       financial || ["production_order", "yarn_request"].includes(original.kind),
@@ -2469,6 +3433,18 @@ export function applyCommand(
       correction.data.resultVersion = original.version;
       correction.data.updatedFields = clone(patch);
     } else if (original.kind === "yarn_request") {
+      check(
+        original.data.materialsWorkflowVersion !== 2,
+        "تصحيح أو استبدال طلب المواد الجديد بعد الإرسال أو الآثار غير مدعوم؛ تبقى البنود والملاحظات محفوظة",
+        "CONFLICT",
+      );
+      check(
+        (original.data.lines?.length ?? 0) +
+          (original.data.materials?.length ?? 0) <=
+          MAX_MATERIAL_REQUEST_LINES,
+        "لا يمكن تصحيح طلب قديم يتجاوز 15 صنفًا أو اقتطاع بنوده المصروفة",
+        "CONFLICT",
+      );
       status(original, ["partial", "issued", "received"]);
       const issuedTotal = original.data.lines.reduce(
         (sum: number, line: OpData) => sum + line.issuedGrams,
@@ -2691,7 +3667,9 @@ export function applyCommand(
         ...clone(r.data),
         _status: r.status,
         _assigneeId: r.assigneeId,
-        ...(isRecordLifecycleAction(a) ? { _adminLifecycleBefore: clone(d._adminLifecycleBefore) } : {}),
+        ...(isRecordLifecycleAction(a)
+          ? { _adminLifecycleBefore: clone(d._adminLifecycleBefore) }
+          : {}),
         ...(index === 0 ? { _command: clone(command) } : {}),
       },
     };
