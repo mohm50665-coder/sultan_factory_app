@@ -11,6 +11,7 @@ import { MaterialIcons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import { useAuth } from "@/lib/auth-context";
 import { useOperations } from "@/lib/operations-client";
+import { DailyActivityCard } from "@/components/operations-home-activity";
 import {
   Page,
   Card,
@@ -93,8 +94,6 @@ export default function HomeScreen() {
         ].includes(r.status),
     ) || [];
   const today = riyadhDate();
-  const events =
-    snapshot?.events.filter((e) => riyadhDate(e.at) === today) || [];
   const navigate = (module: OpModule) =>
     router.push(`/operations/${module}` as any);
   return (
@@ -141,16 +140,15 @@ export default function HomeScreen() {
       {snapshot && (
         <>
           <Row>
-            {[
-              { label: "في صندوقي", value: assigned.length },
-              { label: "إجراءات اليوم", value: events.length },
-              { label: "الوحدات المتاحة", value: snapshot.permissions.length },
-            ].map((item) => (
-              <View key={item.label} style={s.stat}>
-                <Text style={s.statValue}>{item.value}</Text>
-                <Text style={s.subtitle}>{item.label}</Text>
-              </View>
-            ))}
+            <View style={s.stat}>
+              <Text style={s.statValue}>{assigned.length}</Text>
+              <Text style={s.subtitle}>في صندوقي</Text>
+            </View>
+            <DailyActivityCard key={user?.id} snapshot={snapshot} day={today} style={s.stat} />
+            <View style={s.stat}>
+              <Text style={s.statValue}>{snapshot.permissions.length}</Text>
+              <Text style={s.subtitle}>الوحدات المتاحة</Text>
+            </View>
           </Row>
           <View style={s.modules}>
             {snapshot.permissions.map((module) => (

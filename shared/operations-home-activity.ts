@@ -1,0 +1,119 @@
+import type { OpEvent, OpRecord, OpSnapshot } from "./operations-model";
+import { pairsText, riyadhDate, STAGE_NAMES } from "./operations-model";
+import {
+  isOrderSignatureImage,
+  MATERIALS_ACTION_NAMES,
+  ORDER_TIMELINE_ACTION_NAMES,
+} from "./operations-order-timeline";
+
+export interface HomeActivityEntry {
+  event: OpEvent;
+  record: OpRecord;
+  title: string;
+  reference: string;
+  fields: Array<{ label: string; value: string }>;
+  files: Array<{ key: string; name: string }>;
+  signature?: string;
+}
+
+const ACTION_NAMES: Record<string, string> = {
+  ...ORDER_TIMELINE_ACTION_NAMES,
+  ...MATERIALS_ACTION_NAMES,
+  "order.save": "حفظ أمر الإنتاج",
+  "product.save": "حفظ بيانات المنتج",
+  "product.delete": "حذف المنتج",
+  "machine.save": "حفظ بيانات الماكينة",
+  "machine.syncApproved": "استكمال قائمة المكائن المعتمدة",
+  "shift.save": "حفظ بيانات الوردية",
+  "batch.startGroup": "بدء الإنتاج على المكائن المختارة",
+  "batch.finishAndSend": "إنهاء التشغيل والتحويل إلى الروسو",
+  "label.create": "إنشاء ملصقات المنتج",
+  "label.print": "طباعة الملصقات",
+  "sales.save": "حفظ طلب العميل",
+  "sales.send": "إرسال طلب العميل للاعتماد",
+  "sales.approve": "اعتماد طلب العميل",
+  "sales.reject": "رفض طلب العميل",
+  "sales.deliver": "صرف طلب العميل وإصدار الفاتورة",
+  "sales.toProduction": "تحويل نواقص طلب العميل إلى الإنتاج",
+  "collection.save": "تسجيل التحصيل",
+  "return.save": "حفظ طلب المرتجع",
+  "return.send": "إرسال طلب المرتجع",
+  "return.receive": "استلام المرتجع",
+  "return.reject": "رفض المرتجع",
+  "goal.save": "حفظ الهدف",
+  "goal.signManager": "اعتماد المدير للهدف",
+  "record.correct": "تصحيح موثق للسجل",
+};
+const readable = (value: unknown): value is string =>
+  typeof value === "string" && value.trim().length > 0;
+const finite = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+const privateFile = (value: unknown): value is string =>
+  typeof value === "string" && /^private\/operations\/[^\s?#]+$/.test(value) &&
+  !value.split("/").includes("..");
+
+/** Count and details share this authorized, Riyadh-calendar-day collection.
+ * Never fetch a wider ledger or blend a newer record into an old event snapshot. */
+export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeActivityEntry[] {
+  const records = new Map(snapshot.records.map(record => [record.id, record]));
+  return snapshot.events
+    .filter(event => records.get(event.recordId)?.kind === event.recordKind &&
+      Number.isFinite(Date.parse(event.at)) && riyadhDate(event.at) === day)
+    .slice()
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.id.localeCompare(b.id))
+    .map(event => {
+      const record = records.get(event.recordId)!;
+      const data = event.snapshot ?? {};
+      const fields: HomeActivityEntry["fields"] = [];
+      const text = (label: string, value: unknown) => {
+        if (readable(value)) fields.push({ label, value: value.trim() });
+      };
+      const number = (label: string, value: unknown, unit: string) => {
+        if (finite(value)) fields.push({ label, value: `${value} ${unit}`.trim() });
+      };
+      text("الاسم", data.name);
+      text("المقاس", data.size);
+      text("اسم اللون", data.color);
+      text("رقم اللون", data.colorNumber);
+      text("رقم أمر الإنتاج", data.orderNumber);
+      text("الباركود", data.barcode);
+      text("العميل", data.customer?.name);
+      text("المرحلة", STAGE_NAMES[data.stage]);
+      for (const [field, label] of [
+        ["pairs", "الكمية"], ["firstPairs", "النخب الأول"], ["secondPairs", "النخب الثاني"],
+        ["deliveredFirstPairs", "المسلّم من النخب الأول"], ["deliveredSecondPairs", "المسلّم من النخب الثاني"],
+        ["remainingFirstPairs", "المتبقي من النخب الأول"], ["remainingSecondPairs", "المتبقي من النخب الثاني"],
+      ]) {
+        const value = data[field];
+        if (finite(value) && Number.isInteger(value) && value >= 0)
+          fields.push({ label, value: `${value} زوج · ${pairsText(value)}` });
+      }
+      number("المبلغ", data.amount, "ريال");
+      number("الخيوط المستخدمة", data.yarnUsedGrams, "جرام");
+      number("الهدر", data.wasteGrams, "جرام");
+      number("الإبر المستخدمة", data.needlesUsed, "إبرة");
+      number("الإبر التالفة أثناء الإنتاج", data.needles, "إبرة");
+      for (const [field, label] of [
+        ["notes", "الملاحظات"], ["actions", "الإجراءات المتخذة"], ["reason", "السبب"],
+        ["receiptNotes", "ملاحظات الاستلام"], ["returnReason", "سبب الإعادة"],
+        ["returnNotes", "ملاحظات الإعادة"], ["resolutionNotes", "بيان المعالجة"],
+        ["filingReason", "سبب الحفظ دون تنفيذ"], ["instructions", "تعليمات التنفيذ"],
+      ]) text(label, data[field]);
+      text("سبب الإجراء الإداري", data.orderCascadeDeletion?.reason ?? data.adminLifecycle?.reason);
+      const signed = event.signature || data.signature;
+      fields.push({ label: "إصدار السجل عند الإجراء", value: String(event.version) });
+      fields.push({ label: "التوقيع", value: signed ? "موثق مع الإجراء" : "غير مسجل" });
+      const files: HomeActivityEntry["files"] = [];
+      for (const file of Array.isArray(data.attachments) ? data.attachments : []) {
+        if (file && privateFile(file.key) && !files.some(existing => existing.key === file.key))
+          files.push({ key: file.key, name: readable(file.name) ? file.name : "مرفق" });
+      }
+      if (privateFile(data.image) && !files.some(file => file.key === data.image))
+        files.push({ key: data.image, name: "صورة المنتج" });
+      return {
+        event, record, title: ACTION_NAMES[event.action] ?? "إجراء موثق على السجل",
+        reference: record.reference, fields, files,
+        ...(isOrderSignatureImage(signed) ? { signature: signed } : {}),
+      };
+    });
+}
