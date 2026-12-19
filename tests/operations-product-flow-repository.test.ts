@@ -180,7 +180,7 @@ describe.skipIf(!isolated)("product flow through real repository and protected R
     await unchangedLegacy();
   });
 
-  it("deletes idless legacy RPC selections with reason, signature and real version guards, retries once, and never writes the old table", async () => {
+  it("rejects old idless product deletion and uses admin lifecycle on a materialized reference without touching legacy", async () => {
     const choice = await selected("legacy-product-1");
     expect(operationsCommandSchema.safeParse({ key: "virtual-id-rejected", action: "product.delete", id: choice.productId, version: choice.productVersion, data: { signature, reason: "مكرر" } }).success).toBe(false);
     const before = await persistedState();
@@ -189,10 +189,12 @@ describe.skipIf(!isolated)("product flow through real repository and protected R
     await expect(run("product.delete", { ...choice, productVersion: choice.productVersion + 1, reason: "مكرر", signature })).rejects.toThrow();
     await expect(run("product.delete", { ...choice, reason: "مكرر", signature }, undefined, sales)).rejects.toThrow();
     expect(await persistedState()).toEqual(before);
-    const command = await payload("product.delete", { ...choice, reason: "مكرر", signature });
-    expect(command).not.toHaveProperty("id");
+    await expect(run("product.delete", { ...choice, reason: "مكرر", signature })).rejects.toThrow("الإدارة الموحدة");
+    const materialized = (await run("product.save", { ...basics(), ...choice, signature })).record!;
+    const command = await payload("record.delete", { reason: "مكرر", signature }, materialized.id);
+    expect(command.id).toBe(materialized.id);
     const result = await runOperationsCommand(command, admin, db);
-    expect(result.record).toMatchObject({ kind: "product", status: "deleted", data: { legacyProductId: 1, deletionReason: "مكرر", deleteSignature: signature } });
+    expect(result.record).toMatchObject({ kind: "product", status: "active", data: { legacyProductId: 1, adminLifecycle: { state: "deleted", reason: "مكرر", signature } } });
     expect(result.record!.id).toMatch(/^op-\d+-\d+$/);
     const after = await persistedState();
     const retry = await runOperationsCommand(command, admin, db);
@@ -202,7 +204,7 @@ describe.skipIf(!isolated)("product flow through real repository and protected R
     const state = await snapshot();
     expect(state.productCatalog?.some(row => row.id === "legacy-product-1" || row.id === result.record!.id)).toBe(false);
     expect(state.records.filter(row => row.kind === "product")).toHaveLength(1);
-    expect(state.events.filter(event => event.action === "product.delete")).toHaveLength(1);
+    expect(state.events.filter(event => event.action === "record.delete")).toHaveLength(1);
     expect(state.movements).toEqual([]);
     await unchangedLegacy();
   });

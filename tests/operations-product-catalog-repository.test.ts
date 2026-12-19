@@ -314,7 +314,7 @@ describe("authoritative order receipt validation", () => {
   });
 
   it.each([production, admin])("allows assigned active production director or admin to reach reducer: $name", async actor => {
-    const { db, queries } = fakeDatabase({ state: { ...EMPTY_OP_STATE(), records: [order(production.id)] } });
+    const { db, queries } = fakeDatabase({ state: { ...EMPTY_OP_STATE(), records: [order(actor.id)] } });
     const reducer = vi.spyOn(engine, "applyCommand").mockImplementation(state => ({ state, idempotent: false }));
     await runOperationsCommand(receipt, actor, db);
     expect(reducer).toHaveBeenCalledOnce();

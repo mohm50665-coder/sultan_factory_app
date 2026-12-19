@@ -1214,3 +1214,168 @@ describe("owned order details and print", () => {
     ).toEqual([1, 2, 3]);
   });
 });
+
+describe("administrative order history and print", () => {
+  function lifecycleFixture() {
+    const { snapshot, order } = uiSnapshot();
+    snapshot.events = [];
+    order.status = "completed";
+    order.data.adminLifecycle = {
+      state: "active",
+      reason: "سبب حالي منفصل",
+      at: "2026-12-19T12:00:00Z",
+      by: 9,
+      byName: "أدمن حالي",
+      signature: "current-only",
+    };
+    for (const [index, action] of [
+      "record.disable",
+      "record.restore",
+      "record.disable",
+      "record.restore",
+    ].entries()) {
+      const reason = `سبب إداري ${index + 1}`;
+      const notes = `ملاحظات إدارية ${index + 1}`;
+      const e = event(
+        order,
+        `admin-${index}`,
+        action,
+        `2026-12-${15 + index}T08:00:00Z`,
+        {
+          name: "منتج محفوظ",
+          pairs: 29,
+          firstPairs: 29,
+          storedPairs: 29,
+          customer: { name: "لا تعرض عميل الصورة الخام" },
+          adminLifecycle: {
+            state: action === "record.disable" ? "disabled" : "active",
+            reason,
+            notes,
+            at: "1999-01-01",
+            by: 1000,
+            byName: "لا تستخدم مسؤول الصورة",
+          },
+          _adminLifecycleBefore: {
+            data: { customer: { name: "عميل أصل محجوب" } },
+          },
+          _command: { id: order.id, action, data: { reason, notes } },
+        },
+        index + 1,
+      );
+      e.actorId = 9 + index;
+      e.actorName = `أدمن الحدث ${index + 1}`;
+      e.signature = `data:image/png;base64,${Buffer.from(e.id).toString("base64")}`;
+      snapshot.events.push(e);
+    }
+    return { snapshot, order };
+  }
+
+  it("keeps each restore reason, notes, actor, time and signature without borrowing current data or production quantities", () => {
+    const { snapshot, order } = lifecycleFixture();
+    const entries = buildProductionOrderTimeline(snapshot, {
+      orderId: order.id,
+    });
+    expect(entries).toHaveLength(4);
+    expect(
+      entries.map((entry) => entry.decisionValues["سبب الإجراء الإداري"]),
+    ).toEqual(["سبب إداري 1", "سبب إداري 2", "سبب إداري 3", "سبب إداري 4"]);
+    expect(
+      entries.map((entry) => entry.decisionValues["ملاحظات الإجراء الإداري"]),
+    ).toEqual([
+      "ملاحظات إدارية 1",
+      "ملاحظات إدارية 2",
+      "ملاحظات إدارية 3",
+      "ملاحظات إدارية 4",
+    ]);
+    for (const [index, entry] of entries.entries()) {
+      expect(entry).toMatchObject({
+        requestedPairs: null,
+        firstPairs: null,
+        secondPairs: null,
+        storedPairs: null,
+        movementIds: [],
+        actorName: `أدمن الحدث ${index + 1}`,
+      });
+      expect(entry.decisionValues["وقت الإجراء الإداري"]).toBe(
+        snapshot.events[index].at,
+      );
+      expect(entry.signature).toBe(snapshot.events[index].signature);
+    }
+    const serialized = JSON.stringify(entries);
+    for (const secret of [
+      "سبب حالي منفصل",
+      "عميل أصل محجوب",
+      "لا تعرض عميل الصورة الخام",
+      "لا تستخدم مسؤول الصورة",
+    ])
+      expect(serialized).not.toContain(secret);
+    const period = buildOperationsReport(snapshot, "2026-12-16", "2026-12-16");
+    expect(period.signedDocuments).toHaveLength(1);
+    expect(period.signedDocuments[0]).toMatchObject({
+      action: "record.restore",
+      reason: "سبب إداري 2",
+      notes: "ملاحظات إدارية 2",
+      actorName: "أدمن الحدث 2",
+    });
+    expect(
+      period.sections.find((section) => section.id === "orders")!.rows,
+    ).toEqual([]);
+    const html = renderOperationsReportHtml(period);
+    expect(html).toContain("إعادة تفعيل السجل");
+    expect(html).toContain("سبب إداري 2");
+    expect(html).not.toContain("سبب إداري 1");
+    expect(html).not.toContain("سبب إداري 3");
+  });
+
+  it("renders current lifecycle separately and prints every immutable administrative signature with escaped event notes", async () => {
+    const ui = productionUi();
+    const { snapshot, order } = lifecycleFixture();
+    snapshot.events[1].snapshot._command.data.notes =
+      "<script>ملاحظة آمنة</script>";
+    const details = ui.expand(
+      ui.load("order-details").OrderDetails({ record: order, snapshot }),
+    );
+    const output = ui.content(details);
+    expect(output).toContain("أعيد تفعيله");
+    for (const value of [
+      "سبب إداري 1",
+      "سبب إداري 2",
+      "سبب إداري 3",
+      "سبب إداري 4",
+      "أدمن الحدث 2",
+      "ملاحظات إدارية 4",
+    ])
+      expect(output).toContain(value);
+    expect(output).not.toContain("عميل أصل محجوب");
+    expect(output).not.toContain("لا تعرض عميل الصورة الخام");
+    expect(
+      ui
+        .walk(details, (n) => n.type === "Image")
+        .map((n) => n.props.source.uri),
+    ).toEqual(snapshot.events.map((e) => e.signature));
+    const tree = ui.expand(
+      ui.load("common").RecordPrint({ record: order, snapshot }),
+    );
+    ui.walk(tree, (n) => n.type === "Button")
+      .find((n) => n.props.title === "طباعة التفاصيل")
+      .props.onPress();
+    await vi.waitFor(() => expect(ui.printHtml).toHaveBeenCalledOnce());
+    const html = ui.printHtml.mock.calls[0][0];
+    expect(html).toContain("أعيد تفعيله");
+    expect(html).toContain("&lt;script&gt;ملاحظة آمنة&lt;/script&gt;");
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("عميل أصل محجوب");
+    expect(html).not.toContain("لا تعرض عميل الصورة الخام");
+    for (const e of snapshot.events)
+      expect(html).toContain(`src="${e.signature}"`);
+  });
+
+  it("does not resurrect an absent record through an administrative original snapshot", () => {
+    const { snapshot } = lifecycleFixture();
+    snapshot.records = [];
+    expect(buildProductionOrderTimeline(snapshot)).toEqual([]);
+    const report = buildOperationsReport(snapshot, "2026-12-15", "2026-12-19");
+    expect(report.signedDocuments).toEqual([]);
+    expect(renderOperationsReportHtml(report)).not.toContain("عميل أصل محجوب");
+  });
+});

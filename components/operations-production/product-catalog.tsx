@@ -303,36 +303,8 @@ function ProductCard(props: PanelProps & { record: OpRecord }) {
   const { user } = useAuth();
   const privileged = canManageProducts(user);
   const [editing, setEditing] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [reason, setReason] = useState("");
-  const [signature, setSignature] = useState("");
-  const action = useAction(async (command) => {
-    const result = await props.run(command);
-    if (!result) throw new Error("تعذر تأكيد الحذف؛ احتُفظ بالسبب والتوقيع");
-    return result;
-  }, props.busy);
-  const remove = () =>
-    action.perform(async () => {
-      if (!privileged) throw new Error("لا تملك صلاحية حذف المنتج");
-      requireText(reason, "سبب حذف المنتج");
-      requireSignature(signature);
-      await action.issue(
-        "product.delete",
-        {
-          productId: record.id,
-          productVersion: record.version,
-          reason: reason.trim(),
-          signature,
-        },
-        legacyProduct(record) ? undefined : record,
-      );
-      setDeleting(false);
-      setReason("");
-      setSignature("");
-    }, "تم حذف المنتج من الاختيار الجديد؛ تبقى بيانات الأوامر السابقة محفوظة.");
   return (
     <Card title={productLabel(record)}>
-      {action.notices}
       {editing ? (
         <ProductForm
           key={`${record.id}:${record.version}`}
@@ -361,41 +333,15 @@ function ProductCard(props: PanelProps & { record: OpRecord }) {
               <Button
                 title="تعديل ملف المنتج"
                 secondary
-                disabled={props.busy || action.disabled}
+                disabled={props.busy}
                 onPress={() => {
-                  setDeleting(false);
                   setEditing(true);
                 }}
               />
-                <Button
-                  title={deleting ? "إلغاء حذف المنتج" : "حذف المنتج من الملف"}
-                  danger
-                  secondary
-                  disabled={action.disabled}
-                  onPress={() => setDeleting(!deleting)}
-                />
             </Row>
           ) : null}
-          {deleting && privileged ? (
-            <View style={styles.group}>
-              <Notice
-                text="الحذف موثّق ولا يغيّر هوية أو مواصفات الأوامر السابقة."
-                tone="warning"
-              />
-              <Field
-                label="سبب حذف المنتج"
-                value={reason}
-                onChange={setReason}
-                multiline
-              />
-              <Signature value={signature} onChange={setSignature} />
-              <Button
-                title="تأكيد حذف المنتج"
-                danger
-                disabled={action.disabled}
-                onPress={() => remove()}
-              />
-            </View>
+          {privileged ? (
+            <Notice text="الحذف والتعطيل من لوحة «إدارة الأعمال — للأدمن» أعلى الصفحة، مع مراجعة الآثار والسبب والتوقيع. للمنتج القديم غير المستكمل، احفظ ملفه المستقل أولًا دون تغيير المصدر القديم." />
           ) : null}
         </>
       )}
@@ -419,8 +365,8 @@ export function ProductCatalogPanel(props: PanelProps) {
       <Notice text="ملف المنتجات المعتمدة: الهوية وتركيبة الخيوط والمواصفات الفنية فقط. اختيار منتج في أمر الإنتاج يملأ بياناته تلقائيًا دون تغيير ملفه." />
       {!privileged ? (
         <Text style={styles.muted}>
-          الملف للقراءة والاختيار؛ الإضافة والتعديل والحذف للأدمن ومدير الإنتاج
-          أو مشرف الإنتاج.
+          الملف للقراءة والاختيار؛ الإضافة والتعديل للأدمن ومدير الإنتاج أو مشرف
+          الإنتاج. الحذف والتعطيل للأدمن من إدارة الأعمال.
         </Text>
       ) : null}
       <Row>

@@ -6,7 +6,14 @@ import {
   type ProductionOrderIdentity,
 } from "./operations-order-tracking";
 
+export const ADMIN_LIFECYCLE_ACTION_NAMES: Record<string, string> = {
+  "record.delete": "حذف العمل غير المنفذ",
+  "record.disable": "تعطيل مع حفظ الآثار",
+  "record.restore": "إعادة تفعيل السجل",
+};
+
 export const ORDER_TIMELINE_ACTION_NAMES: Record<string, string> = {
+  ...ADMIN_LIFECYCLE_ACTION_NAMES,
   "order.submit": "إرسال أمر الإنتاج إلى المدير",
   "order.send": "إرسال / إعادة إرسال أمر الإنتاج",
   "order.receive": "استلام مدير الإنتاج",
@@ -33,6 +40,52 @@ const object = (value: unknown): OpData =>
   value && typeof value === "object" && !Array.isArray(value)
     ? (value as OpData)
     : {};
+
+/** Whitelisted administrative annotation; the original operational status is independent. */
+export function adminLifecycleRecordValues(
+  record: Pick<OpRecord, "data">,
+): Record<string, string | number | null> {
+  const lifecycle = object(record.data.adminLifecycle);
+  const label = { deleted: "محذوف", disabled: "معطل", active: "أعيد تفعيله" }[
+    String(lifecycle.state)
+  ];
+  if (!label) return {};
+  return {
+    "الحالة الإدارية الحالية": label,
+    "سبب الإجراء الإداري الحالي": string(lifecycle.reason),
+    "وقت الإجراء الإداري الحالي": string(lifecycle.at),
+    "منفذ الإجراء الإداري الحالي":
+      string(lifecycle.byName) ?? numeric(lifecycle.by),
+    "توقيع الإجراء الإداري الحالي": lifecycle.signature ? "موثق" : "غير مسجل",
+  };
+}
+
+/** Never read the current record, a parent snapshot, or stale reasons from a different action. */
+export function adminLifecycleEventValues(
+  event: OpEvent,
+): Record<string, string | number | null> {
+  const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[event.action];
+  const lifecycle = object(event.snapshot.adminLifecycle);
+  const command = object(event.snapshot._command);
+  const data =
+    command.action === event.action && command.id === event.recordId
+      ? object(command.data)
+      : {};
+  return {
+    "الإجراء الإداري": administrative
+      ? ADMIN_LIFECYCLE_ACTION_NAMES[event.action]
+      : null,
+    "سبب الإجراء الإداري": administrative
+      ? string(data.reason ?? lifecycle.reason)
+      : null,
+    "ملاحظات الإجراء الإداري": administrative
+      ? string(data.notes ?? lifecycle.notes)
+      : null,
+    "وقت الإجراء الإداري": administrative ? event.at : null,
+    "منفذ الإجراء الإداري": administrative ? event.actorName : null,
+    "معرّف منفذ الإجراء الإداري": administrative ? event.actorId : null,
+  };
+}
 
 export function orderLifecycleStatusLabel(status: string): string {
   return (
@@ -86,6 +139,7 @@ export function orderTimelineDecisionValues(
     "وقت الحفظ دون تنفيذ": filed ? event.at : null,
     "مسؤول الحفظ دون تنفيذ": filed ? event.actorName : null,
     "ملاحظات الاستلام": received ? string(data.receiptNotes) : null,
+    ...adminLifecycleEventValues(event),
   };
 }
 
@@ -220,11 +274,14 @@ export function buildProductionOrderTimeline(
   };
   for (const event of events) {
     const record = records.get(event.recordId);
+    const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[event.action];
     if (
       !record ||
       seen.has(event.id) ||
       !ORDER_TIMELINE_ACTION_NAMES[event.action] ||
-      record.kind !== expectedKind(event.action) ||
+      (administrative
+        ? !["production_order", "batch", "stage"].includes(record.kind)
+        : record.kind !== expectedKind(event.action)) ||
       event.recordKind !== record.kind
     )
       continue;
@@ -338,19 +395,21 @@ export function buildProductionOrderTimeline(
       batchReference: batch?.kind === "batch" ? batch.reference : null,
       stage,
       stageLabel: stage ? (STAGE_NAMES[stage] ?? stage) : null,
-      requestedPairs: numeric(data.pairs),
+      requestedPairs: administrative ? null : numeric(data.pairs),
       firstPairs,
       secondPairs,
       storedPairs,
       movementIds,
-      sendCount: numeric(
-        event.action === "order.return"
-          ? data.returnedSendCount
-          : event.action === "order.receive"
-            ? (data.receivedSendCount ?? data.sendCount)
-            : data.sendCount,
-      ),
-      receivedVersion: numeric(data.receivedVersion),
+      sendCount: administrative
+        ? null
+        : numeric(
+            event.action === "order.return"
+              ? data.returnedSendCount
+              : event.action === "order.receive"
+                ? (data.receivedSendCount ?? data.sendCount)
+                : data.sendCount,
+          ),
+      receivedVersion: administrative ? null : numeric(data.receivedVersion),
       productValues: orderTimelineProductValues(data),
       decisionValues: orderTimelineDecisionValues(event),
     });

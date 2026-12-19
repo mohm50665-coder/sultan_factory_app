@@ -10,6 +10,11 @@ import {
 } from "react-native";
 import type { OpCommand, OpSnapshot } from "../shared/operations-model";
 import {
+  ADMIN_LIFECYCLE_ACTION_NAMES,
+  adminLifecycleEventValues,
+  adminLifecycleRecordValues,
+} from "../shared/operations-order-timeline";
+import {
   buildOperationsReport,
   operationsPeriod,
   renderOperationsReportHtml,
@@ -63,6 +68,7 @@ const kindNames: Record<string, string> = {
   correction: "تصحيح موثق",
 };
 const actionNames: Record<string, string> = {
+  ...ADMIN_LIFECYCLE_ACTION_NAMES,
   "order.save": "حفظ أمر الإنتاج",
   "order.send": "إرسال أمر الإنتاج",
   "yarn.save": "حفظ العهدة",
@@ -204,7 +210,11 @@ function PeriodControls({
           options={[
             { label: "جميع المكائن", value: "" },
             ...snapshot.records
-              .filter((r) => r.kind === "machine")
+              .filter(
+                (r) =>
+                  r.kind === "machine" &&
+                  r.data.adminLifecycle?.state !== "deleted",
+              )
               .map((r) => ({
                 label: String(r.data.name || r.reference),
                 value: r.id,
@@ -220,7 +230,11 @@ function PeriodControls({
           options={[
             { label: "جميع الورديات", value: "" },
             ...snapshot.records
-              .filter((r) => r.kind === "shift")
+              .filter(
+                (r) =>
+                  r.kind === "shift" &&
+                  r.data.adminLifecycle?.state !== "deleted",
+              )
               .map((r) => ({
                 label: String(r.data.name || r.reference),
                 value: r.id,
@@ -381,6 +395,8 @@ function SourceModal({
     الأزواج:
       movement?.pairs ?? event?.snapshot.pairs ?? record?.data.pairs ?? "",
     التوقيع: s.signature ? "موثق" : "غير مسجل",
+    ...(record ? adminLifecycleRecordValues(record) : {}),
+    ...(event ? adminLifecycleEventValues(event) : {}),
     "تفاصيل التصحيح":
       record?.kind === "correction"
         ? `${record.data.mode === "replace" ? "استبدال" : "إلغاء"} • الأصل ${record.data.originalId ?? ""} • السبب ${record.data.reason ?? ""}`
@@ -445,6 +461,16 @@ function SourceModal({
                       {event.id} • وقت الخادم: {event.at}
                     </Text>
                   ) : null}
+                  {Object.entries({
+                    ...(record ? adminLifecycleRecordValues(record) : {}),
+                    ...(event ? adminLifecycleEventValues(event) : {}),
+                  })
+                    .filter(([, value]) => value != null)
+                    .map(([label, value]) => (
+                      <Text key={label} style={styles.text}>
+                        {label}: {value}
+                      </Text>
+                    ))}
                   {record ? (
                     <Text style={styles.muted}>
                       وقت الإنشاء: {record.createdAt} — لا يستخدم بدل تاريخ
@@ -741,9 +767,13 @@ function ReportsWorkspace({
               >
                 <Text style={styles.link}>
                   {s.reference} • {s.date} •{" "}
-                  {snapshot.staff.find((a) => a.id === s.actorId)?.name ??
+                  {s.actorName ??
+                    snapshot.staff.find((a) => a.id === s.actorId)?.name ??
                     s.actorId}{" "}
                   • الإصدار {s.version} • الحدث {s.eventId}
+                  {ADMIN_LIFECYCLE_ACTION_NAMES[s.action ?? ""]
+                    ? ` • ${ADMIN_LIFECYCLE_ACTION_NAMES[s.action!]} • ${s.at} • السبب: ${s.reason || "غير مسجل"}${s.notes ? ` • الملاحظات: ${s.notes}` : ""} • التوقيع: ${s.signature ? "موثق" : "غير مسجل"}`
+                    : ""}
                 </Text>
               </Pressable>
             ))}

@@ -15,6 +15,9 @@ import {
 import { orderReceiptParts } from "./operations-order-input";
 import { orderTechnicalSpecifications } from "./operations-order-composition";
 import {
+  ADMIN_LIFECYCLE_ACTION_NAMES,
+  adminLifecycleEventValues,
+  adminLifecycleRecordValues,
   buildProductionOrderTimeline,
   orderLifecycleStatusLabel,
   orderSignatureHtml,
@@ -39,6 +42,10 @@ export interface ReportSource {
   signature?: string;
   version?: number;
   action?: string;
+  at?: string;
+  actorName?: string;
+  reason?: string;
+  notes?: string;
   orderId?: string;
   orderNumber?: string;
   orderDate?: string;
@@ -143,6 +150,14 @@ const number = (value: unknown): number => {
 };
 const nonnegative = (value: unknown) => Math.max(0, number(value));
 const text = (value: unknown) => (value == null ? "" : String(value));
+// Reports keep disabled facts. Only deleted work is absent from operational counts;
+// immutable events and the stock ledger remain available for audit/history.
+const reportState = (snapshot: OpState): OpState => ({
+  ...snapshot,
+  records: snapshot.records.filter(
+    (r) => r.data.adminLifecycle?.state !== "deleted",
+  ),
+});
 function orderRequesterValues(data: OpData): ReportRow["values"] {
   const { date, time } = orderReceiptParts(data.dueAt);
   return {
@@ -220,6 +235,18 @@ const source = (
         signature: event.signature,
         version: event.version,
         action: event.action,
+        ...(ADMIN_LIFECYCLE_ACTION_NAMES[event.action]
+          ? {
+              at: event.at,
+              actorName: event.actorName,
+              reason: text(
+                adminLifecycleEventValues(event)["سبب الإجراء الإداري"],
+              ),
+              notes: text(
+                adminLifecycleEventValues(event)["ملاحظات الإجراء الإداري"],
+              ),
+            }
+          : {}),
       }
     : { actorId: record.ownerId, version: record.version }),
   ...(movement ? { movementId: movement.id, actorId: movement.actorId } : {}),
@@ -401,6 +428,7 @@ export function calculateGoalProgress(
   state: OpState,
   now: Date = new Date(),
 ): GoalProgress {
+  state = reportState(state);
   const data = goal.data;
   const from = text(data.startDate);
   const end = text(data.endDate);
@@ -580,8 +608,8 @@ export function buildOperationsReport(
     throw new RangeError(
       "اختر فترة صحيحة: من وتاريخ إلى بصيغة YYYY-MM-DD، دون عكس التاريخين.",
     );
-  const state = snapshot;
-  const byId = new Map(state.records.map((r) => [r.id, r]));
+  const state = reportState(snapshot);
+  const byId = new Map(snapshot.records.map((r) => [r.id, r]));
   const machines = state.records.filter((r) => r.kind === "machine");
   const orderColumns = ["رقم الطلب", "تاريخ الطلب", "نوع الطلب"];
   const identityValues = (
@@ -739,6 +767,7 @@ export function buildOperationsReport(
     "عهد الخيوط والمراحل من أحداث الاستلام والصرف والتسليم وصورها؛ النواقص معروضة عند الحدث وليست جمعًا متكررًا للرصيد.",
     "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
     "رقم الطلب وتاريخه هوية أصلية للعرض فقط؛ اختيار الفترة يبقى بتاريخ الإجراء الفعلي. إنشاء الملصق أو إعادة طباعته ليس دخولًا للمخزون.",
+    "الحذف يستبعد العمل غير المنفذ من الأعداد التشغيلية فقط؛ يبقى تدقيقه. التعطيل وإعادة التفعيل لا يغيران الإنتاج أو المال أو حركات المخزون أو تواريخها الأصلية.",
   ];
   if (filtered)
     notes.push(
@@ -751,6 +780,27 @@ export function buildOperationsReport(
     rows: ReportRow[],
     totals: ReportSection["totals"] = {},
   ) => {
+    const lifecycleColumns = new Set<string>();
+    rows = rows.map((entry) => {
+      // Historical timeline decisions must not acquire a later/current administrative reason.
+      if (id === "orderTimeline") return entry;
+      const annotations = entry.sources.flatMap((s) => {
+        const record = byId.get(s.recordId);
+        return record ? [adminLifecycleRecordValues(record)] : [];
+      });
+      const values: ReportRow["values"] = {};
+      for (const annotation of annotations)
+        for (const [key, value] of Object.entries(annotation)) {
+          lifecycleColumns.add(key);
+          const previous = values[key];
+          values[key] =
+            previous != null && previous !== value
+              ? `${previous} | ${value ?? "غير مسجل"}`
+              : value;
+        }
+      return { ...entry, values: { ...entry.values, ...values } };
+    });
+    columns = [...new Set([...columns, ...lifecycleColumns])];
     const result = { id, title, columns, rows, totals };
     sections.push(result);
     return result;
@@ -760,7 +810,10 @@ export function buildOperationsReport(
   );
   const orderRows: ReportRow[] = [];
   for (const r of orders) {
-    const events = recordEvents(state, r.id).filter((e) =>
+    const operationalEvents = recordEvents(state, r.id).filter(
+      (e) => !ADMIN_LIFECYCLE_ACTION_NAMES[e.action],
+    );
+    const events = operationalEvents.filter((e) =>
       inPeriod(operationsBusinessDate(e.at), from, to),
     );
     if (events.length)
@@ -823,7 +876,7 @@ export function buildOperationsReport(
           ),
         );
     else if (
-      !recordEvents(state, r.id).length &&
+      !operationalEvents.length &&
       inPeriod(operationsBusinessDate(r.createdAt), from, to)
     )
       orderRows.push(
@@ -1360,7 +1413,7 @@ export function buildOperationsReport(
               state.movements.filter(
                 (m) =>
                   m.type === "in" &&
-                  movementCreatingEvent(state, m)?.id === e.id,
+                  movementCreatingEvent(snapshot, m)?.id === e.id,
               ),
               (m) => nonnegative(m.pairs),
             )
@@ -1585,7 +1638,7 @@ export function buildOperationsReport(
         : null);
     if (identity) g.orders.set(identity.orderId, identity);
     const movementSource: ReportSource = r
-      ? source(r, date, movementCreatingEvent(state, m), m)
+      ? source(r, date, movementCreatingEvent(snapshot, m), m)
       : {
           recordId: m.recordId,
           reference: m.recordId,
@@ -2068,11 +2121,11 @@ export function buildOperationsReport(
       sources: productionSources,
     },
   ].map((m) => ({ ...m, sources: sourcesUnique(m.sources) }));
-  const signedDocuments = state.events
+  const signedDocuments = snapshot.events
     .filter(
       (e) =>
         byId.has(e.recordId) &&
-        e.signature &&
+        (e.signature || ADMIN_LIFECYCLE_ACTION_NAMES[e.action]) &&
         inPeriod(operationsBusinessDate(e.at), from, to) &&
         matchesRecord(byId.get(e.recordId)),
     )
@@ -2132,7 +2185,7 @@ const escapeHtml = (value: unknown) =>
 const display = (value: unknown) =>
   value == null ? "غير محسوب / غير مسجل" : text(value);
 const printableSource = (s: ReportSource) =>
-  `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${s.signature ? " | توقيع موثق" : ""}`;
+  `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${ADMIN_LIFECYCLE_ACTION_NAMES[s.action ?? ""] ? ` | ${ADMIN_LIFECYCLE_ACTION_NAMES[s.action!]} | ${s.at ?? ""} | ${s.actorName ?? ""} | السبب ${s.reason || "غير مسجل"}${s.notes ? ` | الملاحظات ${s.notes}` : ""}` : ""}${s.signature ? " | توقيع موثق" : ""}`;
 const printableReportCell = (
   reportRow: ReportRow,
   column: string,
@@ -2165,5 +2218,5 @@ export function renderOperationsReportHtml(
     )
     .join(
       "",
-    )}<h2>سجل المستندات الموقعة</h2>${report.signedDocuments.map((s) => `<p>${escapeHtml(s.reference)} | ${escapeHtml(s.date)} | الحدث ${escapeHtml(s.eventId)} | الموقّع ${escapeHtml(s.actorId)} | الإصدار ${escapeHtml(s.version)}</p>`).join("") || "<p>لا مستند موقع مسجل في الفترة.</p>"}<h2>أسس التقرير</h2>${report.notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</body></html>`;
+    )}<h2>سجل المستندات الموقعة</h2>${report.signedDocuments.map((s) => `<p>${escapeHtml(printableSource(s))}${ADMIN_LIFECYCLE_ACTION_NAMES[s.action ?? ""] ? ` | التوقيع: ${orderSignatureHtml(s.signature)}` : ""}</p>`).join("") || "<p>لا مستند موقع مسجل في الفترة.</p>"}<h2>أسس التقرير</h2>${report.notes.map((n) => `<p>${escapeHtml(n)}</p>`).join("")}</body></html>`;
 }

@@ -16,6 +16,9 @@ import { productionOrderIdentity } from "../../shared/operations-order-tracking"
 import { orderReceiptParts } from "../../shared/operations-order-input";
 import { orderTechnicalSpecifications } from "../../shared/operations-order-composition";
 import {
+  ADMIN_LIFECYCLE_ACTION_NAMES,
+  adminLifecycleEventValues,
+  adminLifecycleRecordValues,
   buildProductionOrderTimeline,
   currentProductionOrderReceipt,
   isOrderSignatureImage,
@@ -323,6 +326,13 @@ export function Header({
         · الإصدار {record.version}
       </Text>
       <Text style={styles.muted}>آخر إجراء: {time(record.updatedAt)}</Text>
+      {Object.entries(adminLifecycleRecordValues(record))
+        .filter(([, value]) => value != null)
+        .map(([label, value]) => (
+          <Text key={label} style={styles.text}>
+            {label}: {value}
+          </Text>
+        ))}
     </View>
   );
 }
@@ -352,6 +362,49 @@ export function orderPrintHtml(
           )}</table><p>توقيع الحدث: ${orderSignatureHtml(signatures[index])}</p></section>`,
     )
     .join("")}`;
+}
+/** Keep operational values and line quantities printable, never nested audit/command/customer snapshots. */
+function operationalPrintValues(data: OpData): OpData {
+  const values = Object.fromEntries(
+    Object.entries(data).filter(
+      ([field, value]) =>
+        !field.startsWith("_") &&
+        ![
+          "signature",
+          "managerSignature",
+          "deleteSignature",
+          "adminLifecycle",
+        ].includes(field) &&
+        (value == null ||
+          ["string", "number", "boolean"].includes(typeof value)),
+    ),
+  );
+  if (Array.isArray(data.lines))
+    values["البنود المحفوظة"] = data.lines
+      .map((line: OpData) =>
+        [
+          "name",
+          "number",
+          "size",
+          "color",
+          "grams",
+          "issuedGrams",
+          "missingGrams",
+          "pairs",
+          "deliveredPairs",
+          "amount",
+          "barcode",
+        ]
+          .filter(
+            (field) =>
+              line?.[field] != null &&
+              ["string", "number"].includes(typeof line[field]),
+          )
+          .map((field) => `${field}: ${line[field]}`)
+          .join(" · "),
+      )
+      .join(" | ");
+  return values;
 }
 export function RecordPrint({
   record,
@@ -384,7 +437,7 @@ export function RecordPrint({
             "sendCount",
           ].map((field) => [field, record.data[field]]),
         )
-      : { ...record.data };
+      : operationalPrintValues(record.data);
   const timeline =
     record.kind === "production_order"
       ? buildProductionOrderTimeline(snapshot, { orderId: record.id })
@@ -480,6 +533,7 @@ export function RecordPrint({
   const detail = [
     {
       ...printableData,
+      ...adminLifecycleRecordValues(record),
       ...tracking,
       المرجع: record.reference,
       الحالة:
@@ -503,14 +557,16 @@ export function RecordPrint({
   const history = snapshot.events
     .filter((event) => event.recordId === record.id)
     .map((event) => ({
+      ...operationalPrintValues(event.snapshot),
       ...tracking,
       المرجع: record.reference,
-      الإجراء: event.action,
+      الإجراء: ADMIN_LIFECYCLE_ACTION_NAMES[event.action] ?? event.action,
       الوقت: time(event.at),
       الموظف: event.actorName,
       الإصدار: event.version,
       التوقيع: event.signature ? "موثق" : "—",
-      البيانات: event.snapshot,
+      ...adminLifecycleEventValues(event),
+      ...orderTimelineProductValues(event.snapshot),
     }));
   const timelineHistory =
     record.kind === "production_order"

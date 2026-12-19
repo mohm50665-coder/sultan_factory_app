@@ -1,5 +1,6 @@
 import { PRODUCT_TYPES, type OpActor, type OpData, type OpRecord, type ProductTechnicalProfile } from "./operations-model";
 import { orderTechnicalSpecifications, validateOrderComposition } from "./operations-order-composition";
+import { operationalBlockers } from "./operations-admin-lifecycle";
 
 export const PRODUCT_IDENTITY_FIELDS = ["name", "size", "color", "colorNumber", "type"] as const;
 export const PRODUCT_BASIC_FIELDS = [...PRODUCT_IDENTITY_FIELDS, "yarnComposition", "technicalSpecifications"] as const;
@@ -149,6 +150,7 @@ export function buildProductCatalog(records: OpRecord[], legacyProducts: (Legacy
   const ids = new Set(real.map(record => record.id));
   const virtual = legacyProducts.map(product => product.kind === "product" && typeof product.id === "string"
     ? product as OpRecord : legacyProductRecord(product as LegacySavedProduct));
-  return structuredClone([...real.filter(record => record.status === "active"), ...virtual.filter(record =>
-    record.status === "active" && !ids.has(record.id) && !legacyIds.has(record.data.legacyProductId))]);
+  const available = (record: OpRecord) => record.status === "active" && operationalBlockers(records, record).length === 0;
+  return structuredClone([...real.filter(available), ...virtual.filter(record =>
+    available(record) && !ids.has(record.id) && !legacyIds.has(record.data.legacyProductId))]);
 }

@@ -413,13 +413,14 @@ describe("saved product catalog UI", () => {
     expect(run.mock.calls[0][0].id).toBeUndefined();
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
   });
-  it("offers signed reference-only deletion of an unmaterialized legacy master", () => {
+  it("keeps legacy master editing and directs deletion to the unified admin workflow", () => {
     const ui = harness();
     const legacy = product({ id: "legacy-product-8", version: 1 });
+    const run = vi.fn();
     const output = ui.render(ui.load("product-catalog").ProductCard, {
       record: legacy,
       snapshot: snapshot([], [legacy]),
-      run: vi.fn(),
+      run,
       busy: false,
     });
     expect(button(output, "تعديل ملف المنتج")).toBeDefined();
@@ -428,36 +429,32 @@ describe("saved product catalog UI", () => {
         (element) =>
           element.type === "Button" && /حذف/.test(element.props.title),
       ),
-    ).toBe(true);
+    ).toBe(false);
+    expect(texts(output)).toContain("إدارة الأعمال — للأدمن");
+    expect(texts(output)).toContain("احفظ ملفه المستقل أولًا");
+    expect(run).not.toHaveBeenCalled();
   });
-  it("deletes a real master only with a reason, signature and expected command id/version", async () => {
-    const ui = harness();
-    const master = product();
-    const run = vi.fn(async (_command: OpCommand) => ({
-      record: product({ status: "deleted" }),
-    }));
-    const render = () =>
-      ui.render(ui.load("product-catalog").ProductCard, {
+  it("never exposes the retired product.delete bypass to admins or production managers", () => {
+    for (const actor of [admin, manager]) {
+      const ui = harness(actor);
+      const master = product();
+      const run = vi.fn();
+      const output = ui.render(ui.load("product-catalog").ProductCard, {
         record: master,
-        snapshot: snapshot([], [master]),
+        snapshot: snapshot([master], [master]),
         run,
         busy: false,
       });
-    button(render(), "حذف المنتج من الملف").props.onPress();
-    button(render(), "تأكيد حذف المنتج").props.onPress();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(run).not.toHaveBeenCalled();
-    expect(texts(render())).toContain("سبب حذف المنتج مطلوب");
-    control(render(), "Field", "سبب حذف المنتج").props.onChange("مكرر");
-    control(render(), "Signature").props.onChange("signed");
-    button(render(), "تأكيد حذف المنتج").props.onPress();
-    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
-    expect(run.mock.calls[0][0]).toMatchObject({
-      action: "product.delete",
-      id: master.id,
-      version: master.version,
-      data: { reason: "مكرر", signature: "signed" },
-    });
+      expect(button(output, "تعديل ملف المنتج")).toBeDefined();
+      expect(
+        output.some(
+          (element) =>
+            element.type === "Button" && /حذف|تعطيل/.test(element.props.title),
+        ),
+      ).toBe(false);
+      expect(texts(output)).toContain("الحذف والتعطيل من لوحة");
+      expect(run).not.toHaveBeenCalled();
+    }
   });
 });
 

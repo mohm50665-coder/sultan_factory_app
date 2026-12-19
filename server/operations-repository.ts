@@ -2,6 +2,7 @@ import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "./db";
 import { directoryRestorationCommands } from "../shared/operations-directory";
 import { validateOrderComposition } from "../shared/operations-order-composition";
+import { operationalBlockers } from "../shared/operations-admin-lifecycle";
 import {
   applyCommand,
   operationDepartment,
@@ -165,7 +166,7 @@ export function operationProductCatalog(
   return [
     ...legacyRows.filter(row => Number(row.isActive) === 1 && !replaced.has(Number(row.id)))
       .map(mapLegacyOperationProduct),
-    ...current.filter(record => record.status === "active"),
+    ...current.filter(record => record.status === "active" && operationalBlockers(records, record).length === 0),
   ];
 }
 
@@ -615,7 +616,7 @@ export async function runOperationsCommand(
       const safe = snapshot(result.state, staff, actor, productCatalog === undefined ? undefined : [
         ...productCatalog.filter(record => record.id.startsWith("legacy-product-") && !result.state.records.some(current =>
           current.kind === "product" && Number(current.data.legacyProductId) === Number(record.data.legacyProductId))),
-        ...result.state.records.filter(record => record.kind === "product" && record.status === "active"),
+        ...result.state.records.filter(record => record.kind === "product" && record.status === "active" && operationalBlockers(result.state.records, record).length === 0),
       ]);
       // Never return an unfiltered authoritative state across the RPC boundary.
       return {

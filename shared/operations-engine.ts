@@ -3,6 +3,14 @@ import {
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
 import { validateOrderReceiptAt } from "./operations-order-input";
+import {
+  adminLifecycleState,
+  commandOperationalBlockers,
+  isRecordLifecycleAction,
+  operationalBlockers,
+  operationalBlockerMessage,
+  recordAdminPolicy,
+} from "./operations-admin-lifecycle";
 import { orderReceiptIsCurrent } from "./operations-order-receipt";
 import {
   buildProductCatalog,
@@ -193,6 +201,7 @@ const modules: Record<RecordKind, OpModule> = {
 function canSee(r: OpRecord, a: OpActor): boolean {
   if (a.isActive === 0) return false;
   if (admin(a)) return true;
+  if (adminLifecycleState(r) === "deleted") return false;
   if (
     boardReader(a) &&
     permissionsFor(a).some((p) => p === "reports" || p === "kpis")
@@ -523,6 +532,9 @@ const actionKinds: Record<string, RecordKind> = {
   "goal.save": "goal",
   "goal.signManager": "goal",
   "record.correct": "correction",
+  "record.delete": "correction",
+  "record.disable": "correction",
+  "record.restore": "correction",
 };
 function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
   check(
@@ -530,6 +542,10 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "الحساب غير مفعّل",
     "FORBIDDEN",
   );
+  if (isRecordLifecycleAction(action)) {
+    check(admin(a) && a.isActive === 1, "إدارة الحذف والتعطيل وإعادة التفعيل للأدمن النشط فقط", "FORBIDDEN");
+    return;
+  }
   if (action === "order.receive" || action === "order.return") {
     check(!!r && r.assigneeId === a.id && (admin(a) || productionManager(a)),
       "قرار استلام أو إعادة أمر الإنتاج للمدير المعيّن فقط", "FORBIDDEN");
@@ -636,6 +652,7 @@ export function applyCommand(
   );
   const previous = input.events.find((e) => e.key === command.key);
   if (previous) {
+    if (isRecordLifecycleAction(command.action)) authorize(command.action, undefined, actor);
     if (command.action === "record.correct")
       check(
         admin(actor) && actor.isActive !== 0,
@@ -650,8 +667,11 @@ export function applyCommand(
       "CONFLICT",
     );
     const record = input.records.find((r) => r.id === previous.recordId);
-    check(record && canSee(record, actor), "السجل غير مخوّل", "FORBIDDEN");
-    return { state: clone(input), record: clone(record), idempotent: true };
+    check(record, "السجل غير موجود", "NOT_FOUND");
+    // A successful command remains retryable after a tombstone without leaking it.
+    const deletedRetry = adminLifecycleState(record) === "deleted" && !admin(actor);
+    check(deletedRetry || canSee(record, actor), "السجل غير مخوّل", "FORBIDDEN");
+    return { state: clone(input), record: deletedRetry ? undefined : clone(record), idempotent: true };
   }
   const state = clone(input),
     at = now.toISOString(),
@@ -665,7 +685,7 @@ export function applyCommand(
   if (command.id) {
     check(record, "السجل غير موجود", "NOT_FOUND");
     check(
-      command.action === "record.correct" || record.kind === kind,
+      command.action === "record.correct" || isRecordLifecycleAction(command.action) || record.kind === kind,
       "نوع السجل لا يطابق الإجراء",
     );
     check(
@@ -693,7 +713,18 @@ export function applyCommand(
       "معرّف السجل مطلوب",
     );
   authorize(command.action, record, actor);
-  if (record && command.action !== "record.correct")
+  const guardedOperation = command.action !== "record.correct" && !isRecordLifecycleAction(command.action);
+  const requireOperational = (row: OpRecord) => {
+    if (!guardedOperation) return;
+    const blocked = operationalBlockers(state.records, row);
+    check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+  };
+  if (guardedOperation) {
+    if (record) requireOperational(record);
+    const blocked = commandOperationalBlockers(state.records, d);
+    check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+  }
+  if (record && guardedOperation)
     check(
       !isRecordVoided(state, record.id),
       "السجل ملغى بتصحيح موثق",
@@ -705,6 +736,7 @@ export function applyCommand(
     check(typeof id === "string", "المرجع المرتبط مطلوب");
     const v = state.records.find((x) => x.id === id && x.kind === expected);
     check(v, "المرجع المرتبط غير موجود", "NOT_FOUND");
+    requireOperational(v);
     return v;
   };
   const create = (
@@ -727,11 +759,16 @@ export function applyCommand(
       updatedAt: at,
       data: clone(data),
     };
+    if (guardedOperation || (command.action === "record.correct" && k !== "correction")) {
+      const blocked = commandOperationalBlockers(state.records, v.data);
+      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+    }
     state.records.push(v);
     touched.add(id);
     return v;
   };
   const touch = (r: OpRecord) => {
+    requireOperational(r);
     if (!touched.has(r.id)) {
       r.version++;
       r.updatedAt = at;
@@ -761,7 +798,8 @@ export function applyCommand(
   const save = (k: RecordKind, data: OpData): OpRecord => {
     if (!record) return create(k, data);
     touch(record);
-    record.data = clone(data);
+    const lifecycle = record.data.adminLifecycle;
+    record.data = { ...clone(data), ...(lifecycle ? { adminLifecycle: clone(lifecycle) } : {}) };
     return record;
   };
   const productCatalog = () => buildProductCatalog(state.records,
@@ -827,6 +865,10 @@ export function applyCommand(
     batchId: string | null = null,
   ) => {
     check(count > 0, "الحركة تتطلب كمية موجبة");
+    if (guardedOperation) {
+      const blocked = commandOperationalBlockers(state.records, { ...data, ...(batchId ? { batchId } : {}) });
+      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+    }
     if (type === "sale" || type === "correction_out")
       check(
         stockBalance(state, data) >= count,
@@ -868,11 +910,13 @@ export function applyCommand(
     first: number,
     second: number,
     receiver: number,
+    sourceId?: string,
   ) =>
     create(
       "stage",
       {
         batchId: batch.id,
+        ...(sourceId ? { sourceId } : {}),
         ...productionOrderIdentity(state.records, batch),
         stage: name,
         barcode: batch.data.barcode,
@@ -1161,7 +1205,22 @@ export function applyCommand(
     }
   };
   const a = command.action;
-  if (a === "product.save") {
+  if (isRecordLifecycleAction(a)) {
+    const reason = text(d.reason, "سبب الإجراء الإداري", 4000);
+    const signature = signed();
+    const policy = recordAdminPolicy(state, record!);
+    const previousState = adminLifecycleState(record!);
+    if (a === "record.delete") check(policy.canDelete, policy.blockers.join("؛ ") || "لا يمكن حذف السجل؛ اختر التعطيل", "CONFLICT");
+    if (a === "record.disable") check(policy.canDisable, "السجل محذوف أو معطل بالفعل", "CONFLICT");
+    if (a === "record.restore") check(policy.canRestore, policy.blockers.join("؛ ") || "إعادة التفعيل للمعطل فقط؛ المحذوف لا يستعاد", "CONFLICT");
+    const before = clone(record!);
+    touch(record!);
+    record!.data.adminLifecycle = {
+      state: a === "record.delete" ? "deleted" : a === "record.disable" ? "disabled" : "active",
+      reason, at, by: actor.id, byName: actor.name, signature, previousState,
+    };
+    d._adminLifecycleBefore = before;
+  } else if (a === "product.save") {
     signed();
     if (record) status(record, ["active"]);
     const selected = record ?? (d.productId ? selectedProduct(d.productId, d.productVersion) : undefined);
@@ -1172,18 +1231,7 @@ export function applyCommand(
       "المنتج موجود بالفعل؛ اختره وعدّل بالإصدار الحالي", "CONFLICT");
     record = saveProductBasics(basics, selected);
   } else if (a === "product.delete") {
-    if (!record) {
-      const selected = selectedProduct(d.productId, d.productVersion);
-      check(/^legacy-product-\d+$/.test(selected.id), "معرّف السجل مطلوب لحذف منتج محفوظ");
-      record = selected;
-    }
-    status(record!, ["active"]);
-    signed();
-    const reason = text(d.reason, "سبب حذف المنتج", 2000);
-    if (/^legacy-product-\d+$/.test(record!.id)) record = create("product", record!.data, "active");
-    touch(record!);
-    record!.status = "deleted";
-    Object.assign(record!.data, { deletedAt: at, deletedBy: actor.id, deletionReason: reason, deleteSignature: d.signature });
+    fail("حذف المنتج انتقل إلى الإدارة الموحدة للأدمن: اختر الحذف لغير المنفذ أو التعطيل مع حفظ الآثار", "CONFLICT");
   } else if (a === "order.save" || a === "order.submit") {
     const needsResolution = !!record && orderNeedsResolution(record);
     if (record) {
@@ -1743,7 +1791,7 @@ export function applyCommand(
         ? "delivered"
         : "partial";
     if (first + second > 0)
-      stage(get(data.batchId, "batch"), next, first, second, receiver);
+      stage(get(data.batchId, "batch"), next, first, second, receiver, record!.id);
   } else if (a === "label.create") {
     status(record!, ["received", "partial"]);
     check(record!.data.stage === "storage", "الملصقات في التخزين فقط");
@@ -1848,6 +1896,7 @@ export function applyCommand(
     check(labels.length > 0, "لا توجد ملصقات غير محوّلة");
     touch(record!);
     for (const l of labels) {
+      requireOperational(l);
       const field =
         l.data.grade === "first"
           ? "remainingFirstPairs"
@@ -2199,6 +2248,11 @@ export function applyCommand(
     const financial = ["invoice", "return", "collection"].includes(
       original.kind,
     );
+    if (financial && mode === "replace") {
+      const blocked = [...operationalBlockers(state.records, original),
+        ...commandOperationalBlockers(state.records, d.replacement)];
+      check(blocked.length === 0, operationalBlockerMessage(blocked), "CONFLICT");
+    }
     check(
       financial || ["production_order", "yarn_request"].includes(original.kind),
       "فرع التصحيح غير مدعوم لهذا النوع؛ لا يمكن عكس آثار المراحل أو التخزين أو الدفعات",
@@ -2597,7 +2651,7 @@ export function applyCommand(
     record.assigneeId = data.assigneeId;
   }
   check(record, "لم ينتج الإجراء سجلًا");
-  if (record.kind === "production_order") {
+  if (record.kind === "production_order" && !isRecordLifecycleAction(a)) {
     record.data.orderNumber = record.reference;
     record.data.orderDate = record.createdAt;
   }
@@ -2637,6 +2691,7 @@ export function applyCommand(
         ...clone(r.data),
         _status: r.status,
         _assigneeId: r.assigneeId,
+        ...(isRecordLifecycleAction(a) ? { _adminLifecycleBefore: clone(d._adminLifecycleBefore) } : {}),
         ...(index === 0 ? { _command: clone(command) } : {}),
       },
     };

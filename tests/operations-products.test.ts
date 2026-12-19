@@ -158,32 +158,35 @@ const productOf = (h: ReturnType<typeof harness>, order: OpRecord) => h.state.re
     expect(sameYarnComposition(composition, [{ name: "قطن ممشط", percentage: "100" }])).toBe(true);
   });
 
-  it("soft deletes products with signature/reason/version, suppresses legacy entries and preserves all snapshots and stock", () => {
+  it("admin disables a referenced product with reason/signature, preserving snapshots and blocking descendant operations", () => {
     const legacy = legacyProductRecord({ id: 9, ...basics() });
     const h = harness(EMPTY_OP_STATE(), [legacy]);
     const order = sentOrder(h, { productId: legacy.id, productVersion: 1 });
     const master = productOf(h, order);
     const snapshot = structuredClone(order.data.productSnapshot);
-    expect(() => h.run("product.delete", { signature }, master)).toThrow("سبب حذف المنتج");
+    expect(() => h.run("record.disable", { signature }, master)).toThrow("سبب الإجراء الإداري");
     expect(() => h.run("product.delete", { signature, reason: "إيقاف" }, master, salesman)).toThrow();
-    const deleted = h.run("product.delete", { signature, reason: "إيقاف" }, master);
-    expect(deleted).toMatchObject({ status: "deleted", version: master.version + 1, data: { deletionReason: "إيقاف", deleteSignature: signature } });
+    expect(() => h.run("product.delete", { signature, reason: "تجاوز" }, master)).toThrow("الإدارة الموحدة");
+    expect(() => h.run("record.delete", { signature, reason: "مرتبط" }, master)).toThrow(order.reference);
+    const disabled = h.run("record.disable", { signature, reason: "إيقاف" }, master);
+    expect(disabled).toMatchObject({ status: "active", version: master.version + 1, data: { adminLifecycle: { state: "disabled", reason: "إيقاف", signature } } });
     expect(buildProductCatalog(h.state.records, [legacy])).toEqual([]);
     expect(h.current(order).data.productSnapshot).toEqual(snapshot);
     expect(h.state.movements).toEqual([]);
-    expect(() => h.run("order.save", { ...orderData(), productId: deleted.id, productVersion: deleted.version })).toThrow("محذوف");
-    const batch = batchSetup(h, order).start();
-    expect(batch.data.productSnapshot).toEqual(snapshot);
-    h.run("batch.finish", finishData(), batch, director);
-    expect(h.current(deleted)).toEqual(deleted);
+    expect(() => h.run("order.save", { ...orderData(), productId: disabled.id, productVersion: disabled.version })).toThrow("معطل");
+    expect(() => batchSetup(h, order).start()).toThrow("معطل");
+    expect(h.current(disabled)).toEqual(disabled);
   });
 
-  it("materializes a virtual legacy tombstone on delete without ever modifying the legacy record", () => {
+  it("requires materializing a legacy reference before admin lifecycle deletion and never changes the source", () => {
     const legacy = legacyProductRecord({ id: 10, name: "جورب", size: "L", color: "أبيض" });
     const h = harness(EMPTY_OP_STATE(), [legacy]);
-    const deleted = h.run("product.delete", { reason: "مكرر", signature }, legacy);
+    expect(() => h.run("product.delete", { reason: "مكرر", signature }, legacy)).toThrow("الإدارة الموحدة");
+    const saved = h.run("product.save", { ...basics(), productId: legacy.id, productVersion: 1, signature });
+    const deleted = h.run("record.delete", { reason: "مكرر", signature }, saved);
     expect(deleted.id).not.toBe(legacy.id);
-    expect(deleted.status).toBe("deleted");
+    expect(deleted.status).toBe("active");
+    expect(deleted.data.adminLifecycle.state).toBe("deleted");
     expect(deleted.data.legacyProductId).toBe(10);
     expect(buildProductCatalog(h.state.records, [legacy])).toEqual([]);
     expect(legacy.status).toBe("active");

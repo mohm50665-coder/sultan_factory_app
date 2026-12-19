@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useRef } from "react";
 import { ActivityIndicator, Text } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useOperations } from "@/lib/operations-client";
@@ -15,7 +15,13 @@ import {
 } from "@/components/operations-commercial";
 import { ReportsPanel, KpisPanel } from "@/components/operations-reports";
 import { OperationsCorrection } from "@/components/operations-correction";
-import { OP_MODULES, type OpModule } from "@/shared/operations-model";
+import { OperationsAdminLifecycle } from "@/components/operations-admin-lifecycle";
+import { operationalSnapshot } from "@/shared/operations-admin-lifecycle";
+import {
+  OP_MODULES,
+  type OpCommand,
+  type OpModule,
+} from "@/shared/operations-model";
 import { MODULE_DETAILS } from "../(tabs)/index";
 const panels = {
   planning: PlanningPanel,
@@ -33,8 +39,27 @@ export default function OperationsModuleScreen() {
   const router = useRouter();
   const { snapshot, loading, busy, error, message, reload, run } =
     useOperations();
+  const lastAction = useRef("");
+  const execute = (command: OpCommand) => {
+    lastAction.current = command.action;
+    return run(command);
+  };
+  // The admin panel verifies the returned record before announcing lifecycle success.
+  const lifecycleAction = [
+    "record.delete",
+    "record.disable",
+    "record.restore",
+  ].includes(lastAction.current);
   const valid = OP_MODULES.includes(module);
   const Panel = valid ? panels[module] : null;
+  // Never filter the raw snapshot used for reports, KPIs, corrections or administration.
+  const panelSnapshot =
+    snapshot &&
+    ["planning", "orders", "production", "stages", "sales", "returns"].includes(
+      module,
+    )
+      ? operationalSnapshot(snapshot)
+      : snapshot;
   return (
     <Page
       title={valid ? MODULE_DETAILS[module].label : "وحدة غير موجودة"}
@@ -51,8 +76,16 @@ export default function OperationsModuleScreen() {
         {busy && <ActivityIndicator color={palette.primary} />}
       </Row>
       {error && <Notice text={error} tone="error" />}
-      {message && <Notice text={message} tone="success" />}
+      {message && !lifecycleAction && <Notice text={message} tone="success" />}
       {loading && <ActivityIndicator color={palette.primary} />}
+      {snapshot && valid && snapshot.permissions.includes(module) && (
+        <OperationsAdminLifecycle
+          snapshot={snapshot}
+          run={execute}
+          busy={busy}
+          module={module}
+        />
+      )}
       {snapshot &&
         (!valid || !snapshot.permissions.includes(module) ? (
           <Notice
@@ -60,12 +93,15 @@ export default function OperationsModuleScreen() {
             tone="error"
           />
         ) : (
-          Panel && <Panel snapshot={snapshot} run={run} busy={busy} />
+          Panel &&
+          panelSnapshot && (
+            <Panel snapshot={panelSnapshot} run={execute} busy={busy} />
+          )
         ))}
       {snapshot && valid && snapshot.permissions.includes(module) && (
         <OperationsCorrection
           snapshot={snapshot}
-          run={run}
+          run={execute}
           busy={busy}
           module={module}
         />

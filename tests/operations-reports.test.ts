@@ -2182,3 +2182,412 @@ describe("تقارير قرار أمر الإنتاج — لقطة الحدث و
     ).not.toContain("evil.invalid");
   });
 });
+
+describe("التقارير الإدارية — حذف غير المنفذ وتعطيل يحفظ الآثار", () => {
+  const admin = { id: 9, name: "أدمن التدقيق", role: "admin", isActive: 1 };
+  function administrative(
+    state: OpState,
+    id: string,
+    action: string,
+    at = "2026-12-19T08:00:00Z",
+    reason = "سبب إداري موثق",
+  ) {
+    const original = state.records.find((r) => r.id === id)!;
+    return applyCommand(
+      state,
+      {
+        key: `${action}-${id}-${at}`,
+        action,
+        id,
+        version: original.version,
+        data: { reason, signature },
+      },
+      admin,
+      new Date(at),
+    ).state;
+  }
+
+  it.each(["invoice", "return", "collection"] as const)(
+    "تعطيل %s لا يغير الأصل المالي أو الرصيد أو مصادره ولا ينقل المبلغ إلى يوم التعطيل",
+    (kind) => {
+      const { state, original } = correctionFixture(kind);
+      const goal = record("goal", "financial-goal", {
+        goalType: kind === "collection" ? "collection" : "sales",
+        target: 200,
+        startDate: "2026-12-01",
+        endDate: "2026-12-31",
+        assigneeId: 1,
+      });
+      state.records.push(goal);
+      const before = buildOperationsReport(state, "2026-12-01", "2026-12-19");
+      const progress = calculateGoalProgress(
+        goal,
+        state,
+        new Date("2026-12-19T10:00:00Z"),
+      );
+      const disabled = administrative(state, original.id, "record.disable");
+      const after = buildOperationsReport(disabled, "2026-12-01", "2026-12-19");
+      expect(after.metrics).toEqual(before.metrics);
+      expect(after.metricCards).toEqual(before.metricCards);
+      expect(
+        calculateGoalProgress(goal, disabled, new Date("2026-12-19T10:00:00Z")),
+      ).toEqual(progress);
+      expect(disabled.movements).toEqual(state.movements);
+      expect(disabled.records.find((r) => r.id === original.id)!.status).toBe(
+        original.status,
+      );
+      expect(
+        buildOperationsReport(disabled, "2026-12-19", "2026-12-19").metrics,
+      ).toMatchObject({
+        invoiceAmount: 0,
+        returnAmount: 0,
+        collectionAmount: 0,
+      });
+      const row = after.sections
+        .find((s) => s.id === "commercial")!
+        .rows.find((r) => r.id === original.id)!;
+      expect(row.values["الحالة الإدارية الحالية"]).toBe("معطل");
+      const audit = after.signedDocuments.find(
+        (s) => s.action === "record.disable",
+      )!;
+      expect(audit).toMatchObject({
+        recordId: original.id,
+        actorId: 9,
+        actorName: admin.name,
+        at: "2026-12-19T08:00:00.000Z",
+        reason: "سبب إداري موثق",
+        signature,
+      });
+    },
+  );
+
+  it("تعطيل الأمر والدفعة والمصدر والماكينة يحفظ الإنتاج في تاريخ إنهائه وهدفه وحركاته", () => {
+    const state = machines();
+    const order = record(
+      "production_order",
+      "order",
+      { pairs: 29, name: "رياضي", planId: "goal" },
+      { status: "sent" },
+    );
+    const goal = record("goal", "goal", {
+      goalType: "production",
+      target: 100,
+      startDate: day,
+      endDate: "2026-12-31",
+      assigneeId: 1,
+    });
+    const batch = state.records.find((r) => r.id === "b29")!;
+    batch.data = {
+      ...batch.data,
+      orderId: order.id,
+      planId: goal.id,
+      wasteGrams: 5,
+      yarnUsedGrams: 100,
+    };
+    const stage = record("stage", "stock-stage", {
+      orderId: order.id,
+      batchId: batch.id,
+      stage: "storage",
+    });
+    state.records.push(order, goal, stage);
+    state.events.push(
+      event(batch, "finish-fact", "batch.finish", `${day}T08:00:00Z`, {
+        ...batch.data,
+      }),
+    );
+    const incoming = movement(
+      "original-stock",
+      `${day}T09:00:00Z`,
+      29,
+      "in",
+      stage.id,
+    );
+    incoming.key = "transfer#movement-1";
+    const transfer = event(
+      stage,
+      "transfer-event",
+      "stock.transfer",
+      incoming.at,
+      { ...stage.data },
+    );
+    transfer.key = "transfer";
+    state.movements.push(incoming);
+    state.events.push(
+      transfer,
+      event(order, "send-order", "order.submit", `${day}T07:00:00Z`, {
+        ...order.data,
+      }),
+    );
+    const before = buildOperationsReport(state, day, "2026-12-19", {
+      machineId: "m1",
+      shiftId: "s1",
+    });
+    const progress = calculateGoalProgress(
+      goal,
+      state,
+      new Date("2026-12-19T10:00:00Z"),
+    );
+    let disabled = state;
+    for (const id of [order.id, batch.id, stage.id, "m1"])
+      disabled = administrative(disabled, id, "record.disable");
+    const after = buildOperationsReport(disabled, day, "2026-12-19", {
+      machineId: "m1",
+      shiftId: "s1",
+    });
+    expect(after.metrics).toEqual(before.metrics);
+    expect(after.metricCards).toEqual(before.metricCards);
+    expect(after.allMachines).toEqual(before.allMachines);
+    expect(
+      calculateGoalProgress(goal, disabled, new Date("2026-12-19T10:00:00Z")),
+    ).toEqual(progress);
+    expect(disabled.movements).toEqual(state.movements);
+    expect(
+      after.sections.find((s) => s.id === "orders")!.rows.map((r) => r.id),
+    ).toEqual(["send-order"]);
+    expect(
+      after.sections.find((s) => s.id === "orders")!.rows[0].values[
+        "المطلوب (زوج)"
+      ],
+    ).toBe(29);
+    expect(
+      after.sections.find((s) => s.id === "production")!.rows[0].sources[0]
+        .eventId,
+    ).toBe("finish-fact");
+    const today = buildOperationsReport(disabled, "2026-12-19", "2026-12-19");
+    expect(today.metrics).toMatchObject({
+      productionPairs: 0,
+      wasteGrams: 0,
+      yarnUsedGrams: 0,
+      stockInPairs: 0,
+      closingStockPairs: 29,
+    });
+    expect(
+      today.sections
+        .find((s) => s.id === "orderTimeline")!
+        .rows.every(
+          (r) =>
+            r.values["المطلوب (زوج)"] === null &&
+            r.values["أول (زوج)"] === null,
+        ),
+    ).toBe(true);
+  });
+
+  it("المحذوف لا يزيد المطلوب أو أعداد المكائن ولا ينشئ منتجًا وهميًا وتبقى شواهده الموقعة بفترتها", () => {
+    const state = EMPTY_OP_STATE();
+    const order = record(
+      "production_order",
+      "deleted-order",
+      { pairs: 999, name: "عمل محذوف", customer: { name: "عميل متاح" } },
+      { status: "received", createdAt: `${day}T07:00:00Z` },
+    );
+    const machine = record("machine", "deleted-machine", {
+      name: "ماكينة محذوفة",
+    });
+    const product = record("product", "deleted-product", {
+      name: "منتج محذوف",
+    });
+    state.records.push(
+      order,
+      machine,
+      product,
+      record("machine", "idle", { name: "ماكينة باقية" }),
+    );
+    state.events.push(
+      event(
+        order,
+        "receipt-before-delete",
+        "order.receive",
+        `${day}T08:00:00Z`,
+        { ...order.data },
+      ),
+    );
+    let deleted = state;
+    for (const id of [order.id, machine.id, product.id])
+      deleted = administrative(
+        deleted,
+        id,
+        "record.delete",
+        "2026-12-19T08:00:00Z",
+        "<script>سبب الحذف</script>",
+      );
+    const report = buildOperationsReport(deleted, day, "2026-12-19");
+    expect(report.sections).toHaveLength(9);
+    expect(report.sections.find((s) => s.id === "orders")!.rows).toEqual([]);
+    expect(report.sections.find((s) => s.id === "orderTimeline")!.rows).toEqual(
+      [],
+    );
+    expect(report.metrics).toMatchObject({
+      productionPairs: 0,
+      workedMachines: 0,
+      idleMachines: 1,
+    });
+    expect(report.allMachines).toHaveLength(1);
+    expect(report.allMachines[0]).toMatchObject({
+      machineId: "idle",
+      name: "",
+      pairs: 0,
+    });
+    expect(report.signedDocuments.map((s) => s.eventId)).toContain(
+      "receipt-before-delete",
+    );
+    expect(
+      report.signedDocuments.filter((s) => s.action === "record.delete"),
+    ).toHaveLength(3);
+    expect(
+      buildOperationsReport(deleted, day, day).signedDocuments.map(
+        (s) => s.eventId,
+      ),
+    ).toEqual(["receipt-before-delete"]);
+    const html = renderOperationsReportHtml(report);
+    expect(html).toContain("حذف العمل غير المنفذ");
+    expect(html).toContain(admin.name);
+    expect(html).toContain("&lt;script&gt;سبب الحذف&lt;/script&gt;");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain(`src="${signature}"`);
+    expect(html).not.toContain("منتج محذوف");
+  });
+
+  it("حذف عمل غير منفذ لا يمحو دفتر حركة قديمة إن وصل ضمن الصورة المسموح بها", () => {
+    const state = machines();
+    const stage = record("stage", "historic-deleted", {
+      batchId: "b29",
+      stage: "storage",
+      adminLifecycle: { state: "deleted", reason: "شاهد مستورد" },
+    });
+    const incoming = movement(
+      "historic-in",
+      `${day}T09:00:00Z`,
+      29,
+      "in",
+      stage.id,
+    );
+    incoming.key = "historic-command#movement-1";
+    const transfer = event(
+      stage,
+      "historic-event",
+      "stock.transfer",
+      incoming.at,
+      { batchId: "b29", stage: "storage" },
+    );
+    transfer.key = "historic-command";
+    state.records.push(stage);
+    state.events.push(transfer);
+    state.movements.push(incoming);
+    const report = buildOperationsReport(state, day, day, { machineId: "m1" });
+    expect(report.metrics.closingStockPairs).toBe(29);
+    expect(
+      report.metricCards.find((m) => m.id === "closingStockPairs")!.sources[0],
+    ).toMatchObject({
+      eventId: transfer.id,
+      movementId: incoming.id,
+      signature,
+    });
+    expect(report.signedDocuments.map((s) => s.eventId)).toContain(transfer.id);
+  });
+
+  it("calculateGoalProgress يستبعد الدفعة المحذوفة دون إخفاء الدفعة المعطلة أو تغيير تاريخ الإنهاء", () => {
+    const state = machines();
+    const goal = record("goal", "g", {
+      goalType: "production",
+      target: 100,
+      startDate: day,
+      endDate: "2026-12-31",
+    });
+    state.records.find((r) => r.id === "b29")!.data.planId = goal.id;
+    state.records.push(
+      record("batch", "deleted-batch", {
+        planId: goal.id,
+        endedAt: `${day}T08:00:00Z`,
+        firstPairs: 900,
+        adminLifecycle: { state: "deleted" },
+      }),
+    );
+    const disabled = administrative(state, "b29", "record.disable");
+    expect(
+      calculateGoalProgress(goal, disabled, new Date("2026-12-19T10:00:00Z")),
+    ).toMatchObject({ achieved: 29, sourceIds: ["b29"] });
+    const todayGoal = {
+      ...goal,
+      data: { ...goal.data, startDate: "2026-12-19" },
+    };
+    expect(
+      calculateGoalProgress(
+        todayGoal,
+        disabled,
+        new Date("2026-12-19T10:00:00Z"),
+      ).achieved,
+    ).toBe(0);
+  });
+});
+
+describe("تدقيق دورات التعطيل وإعادة التفعيل الفعلية", () => {
+  it("يحفظ سبب وتوقيع ومسؤول كل إعادة تفعيل دون استخدام سبب النسخة الأخيرة", () => {
+    let state = EMPTY_OP_STATE();
+    const signatures = ["YQ==", "Yg==", "Yw==", "ZA=="].map(
+      (value) => `data:image/png;base64,${value}`,
+    );
+    const order = record(
+      "production_order",
+      "restore-order",
+      { pairs: 29, name: "منتج محفوظ" },
+      { status: "received", createdAt: "2026-12-10T07:00:00Z" },
+    );
+    state.records.push(order);
+    for (const [index, action] of [
+      "record.disable",
+      "record.restore",
+      "record.disable",
+      "record.restore",
+    ].entries()) {
+      const current = state.records.find((r) => r.id === order.id)!;
+      state = applyCommand(
+        state,
+        {
+          key: `cycle-${index}`,
+          action,
+          id: current.id,
+          version: current.version,
+          data: {
+            reason: `سبب الدورة ${index + 1}`,
+            signature: signatures[index],
+          },
+        },
+        {
+          id: index + 10,
+          name: `أدمن ${index + 1}`,
+          role: "admin",
+          isActive: 1,
+        },
+        new Date(`2026-12-${15 + index}T08:00:00Z`),
+      ).state;
+    }
+    const report = buildOperationsReport(state, "2026-12-15", "2026-12-18");
+    expect(report.sections).toHaveLength(9);
+    expect(report.sections.find((s) => s.id === "orders")!.rows).toEqual([]);
+    expect(
+      report.signedDocuments.map((s) => [s.reason, s.actorName, s.signature]),
+    ).toEqual([
+      ["سبب الدورة 1", "أدمن 1", signatures[0]],
+      ["سبب الدورة 2", "أدمن 2", signatures[1]],
+      ["سبب الدورة 3", "أدمن 3", signatures[2]],
+      ["سبب الدورة 4", "أدمن 4", signatures[3]],
+    ]);
+    expect(report.metrics).toMatchObject({
+      productionPairs: 0,
+      stockInPairs: 0,
+      invoiceAmount: 0,
+    });
+    const onlyRestore = buildOperationsReport(
+      state,
+      "2026-12-16",
+      "2026-12-16",
+    );
+    expect(onlyRestore.signedDocuments).toHaveLength(1);
+    expect(onlyRestore.signedDocuments[0]).toMatchObject({
+      action: "record.restore",
+      reason: "سبب الدورة 2",
+      actorName: "أدمن 2",
+      signature: signatures[1],
+    });
+  });
+});
