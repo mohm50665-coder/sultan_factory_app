@@ -17,6 +17,8 @@ import * as products from "../shared/operations-products";
 import * as calculations from "../shared/operations-production-calculations";
 import * as orderQuantity from "../shared/operations-order-quantity";
 import * as custody from "../shared/operations-yarn-custody";
+import * as orderMedia from "../shared/operations-order-media";
+import * as allocation from "../shared/operations-production-allocation";
 import type {
   OpCommand,
   OpRecord,
@@ -161,6 +163,8 @@ function harness(params: { orderId?: string } = {}) {
     "../../shared/operations-production-calculations": calculations,
     "../../shared/operations-order-quantity": orderQuantity,
     "../../shared/operations-yarn-custody": custody,
+    "../../shared/operations-order-media": orderMedia,
+    "../../shared/operations-production-allocation": allocation,
     "../../lib/auth-context": {
       useAuth: () => ({ user: { id: 2, role: "admin", isActive: 1 } }),
     },
@@ -730,6 +734,10 @@ describe("production batch start receipt and order identity actual UI", () => {
           machineId,
           shiftId: command.data.shiftId,
           orderId: command.data.products[0].orderId,
+          productionAllocationVersion: 1,
+          plannedPairs: command.data.machineAllocations.find(
+            (row: any) => row.machineId === machineId,
+          ).plannedPairs,
         }),
       ),
     }));
@@ -754,8 +762,9 @@ describe("production batch start receipt and order identity actual UI", () => {
       busy: false,
     };
     const render = () => ui.render(ui.load("batches").BatchStart, props);
-    const change = (type: string, label: string | undefined, value: any) =>
+    const change = (type: string, label: string | undefined, value: any) => {
       control(render(), type, label).props.onChange(value);
+    };
     return { ui, run, props, render, change };
   }
   it("offers only the current received dispatch while accepting version changes caused by stock progress", () => {
@@ -798,7 +807,6 @@ describe("production batch start receipt and order identity actual UI", () => {
       )!
       .props.onPress();
     form.change("Select", "الوردية", "shift-1");
-    form.change("Signature", undefined, "signed");
     button(form.render(), "بدء المنتجات المحددة الآن").props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(form.run).not.toHaveBeenCalled();
@@ -816,8 +824,11 @@ describe("production batch start receipt and order identity actual UI", () => {
       )!
       .props.onPress();
     form.change("Select", "الوردية", "shift-1");
-    form.change("Signature", undefined, "signed");
     button(form.render(), "بدء المنتجات المحددة الآن").props.onPress();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Signature", undefined, "signed");
+    button(form.render(), "تأكيد بدء المكائن بالحصص المحددة").props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0]).toMatchObject({
@@ -836,10 +847,8 @@ describe("production batch start receipt and order identity actual UI", () => {
       "technicalProfile",
     );
   });
-  it("retains the five-products cap in the current start form", () => {
+  it("selects one received order without adding or freely defining another product and preserves attachments", () => {
     const form = startForm([record()]);
-    for (let i = 1; i < 5; i++)
-      button(form.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
     expect(
       form
         .render()
@@ -847,9 +856,23 @@ describe("production batch start receipt and order identity actual UI", () => {
           (element) =>
             element.type === "Select" && element.props.label === "أمر الإنتاج",
         ),
-    ).toHaveLength(5);
+    ).toHaveLength(1);
     expect(
-      button(form.render(), "إضافة منتج للتشغيل نفسه").props.disabled,
+      form
+        .render()
+        .some((element) => element.props.title === "إضافة منتج للتشغيل نفسه"),
+    ).toBe(false);
+    expect(
+      form.render().some((element) => element.type === "Attachments"),
     ).toBe(true);
+    expect(
+      form
+        .render()
+        .some(
+          (element) =>
+            element.type === "Field" &&
+            ["اسم المنتج", "المقاس", "اسم اللون"].includes(element.props.label),
+        ),
+    ).toBe(false);
   });
 });

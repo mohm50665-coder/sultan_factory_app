@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { operationsRedirect } from "../shared/operations-navigation";
 import { OP_MODULES } from "../shared/operations-model";
 import * as operationsModel from "../shared/operations-model";
+import * as productionInbox from "../shared/operations-production-inbox";
 
 // Execute the actual screen with inert native components: no browser, API or DB.
 const homeSource = readFileSync(new URL("../app/(tabs)/index.tsx", import.meta.url), "utf8");
@@ -33,6 +34,8 @@ function renderHome(width: number, permissions = [...OP_MODULES]) {
     "@/lib/operations-client": {
       useOperations: () => ({ snapshot: { permissions, records: [], events: [] }, loading: false }),
     },
+    "@/components/operations-home-activity": { DailyActivityCard: "DailyActivityCard" },
+    "@/shared/operations-production-inbox": productionInbox,
     "@/components/operations-ui": {
       Page: "Page", Card: "Card", Row: "Row", Button: "Button", Notice: "Notice", palette: {},
     },

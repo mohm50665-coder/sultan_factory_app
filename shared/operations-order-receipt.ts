@@ -3,7 +3,7 @@ import type { OpRecord } from "./operations-model";
 /** A stock progress update is not a new set of manufacturing instructions.
  * Explicit amendments/resends clear the receipt; sendCount identifies the received dispatch.
  */
-export function orderReceiptIsCurrent(order: OpRecord): boolean {
+export function orderReceiptIsCurrent(order: Pick<OpRecord, "kind" | "status" | "data">): boolean {
   return order.kind === "production_order" &&
     order.status === "sent" &&
     typeof order.data.receivedAt === "string" &&

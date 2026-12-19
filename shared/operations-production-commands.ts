@@ -7,6 +7,10 @@ import type {
 } from "./operations-model";
 import { APPROVED_MACHINE_NAMES } from "./operations-machines";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
+import {
+  productionOrderUnallocatedPairs,
+  validateMachineAllocations,
+} from "./operations-production-allocation";
 
 export interface ProductionCommandResult {
   state: OpState;
@@ -106,10 +110,32 @@ export function applyProductionCompoundCommand(
     ), "قائمة أوامر الإنتاج غير صالحة");
     require(new Set(d.products.map((p: any) => p.orderId)).size ===
       d.products.length, "لا تكرر أمر الإنتاج في مجموعة البدء");
+    require(d.products.length === 1, "بدء الإنتاج الجديد يوزع أمر إنتاج واحدًا على المكائن المختارة");
+    const order = input.records.find(
+      (record) => record.kind === "production_order" && record.id === d.products[0].orderId,
+    );
+    require(order, "أمر الإنتاج غير موجود", "NOT_FOUND");
+    const remaining = productionOrderUnallocatedPairs(input.records, order);
+    require(remaining !== null,
+      "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي", "CONFLICT");
+    let allocations;
+    try {
+      allocations = validateMachineAllocations(
+        d.machineIds,
+        d.machineAllocations === undefined && d.machineIds.length === 1
+          ? [{ machineId: d.machineIds[0], plannedPairs: remaining }]
+          : d.machineAllocations,
+        remaining,
+      );
+    } catch (error) {
+      throw dependencies.error("BAD_REQUEST", error instanceof Error ? error.message : "حصص المكائن غير صالحة");
+    }
     for (const machineId of d.machineIds) {
       for (const product of d.products) {
         const batch = execute("batch.start", {
           machineId,
+          plannedPairs: allocations.find((row) => row.machineId === machineId)!.plannedPairs,
+          productionAllocationVersion: 1,
           shiftId: d.shiftId,
           orderId: product.orderId,
           ...(product.yarnRequestId

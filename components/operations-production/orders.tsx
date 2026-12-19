@@ -44,7 +44,7 @@ import {
   useAction,
   workerOptions,
 } from "./common";
-import { YarnPanel } from "./yarn";
+import { OrderReviewDetails, ProductionOrderInboxCard } from "./yarn";
 import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
 import { OrderQuantity } from "./order-quantity";
 import { OrderComposition } from "./order-composition";
@@ -71,58 +71,6 @@ function orderHasVisibleEffects(
       (item.kind === "yarn_request" &&
         item.data.productionOrderId === orderId &&
         item.status !== "draft"),
-  );
-}
-
-function OrderReviewDetails({ record }: { record: OpRecord }) {
-  return (
-    <View style={styles.group}>
-      {record.status === "returned" || record.data.returnReason ? (
-        <>
-          <Text style={styles.title}>
-            {record.status === "returned"
-              ? "معاد إلى منشئه للمعالجة"
-              : "سجل إعادة سابقة"}
-          </Text>
-          <Text style={styles.text}>
-            سبب إعادة الأمر: {record.data.returnReason || "غير مسجل"}
-          </Text>
-          <Text style={styles.text}>
-            تاريخ الإعادة: {time(record.data.returnedAt)} · مدير الإعادة:{" "}
-            {record.data.returnedByName || "غير مسجل"}
-          </Text>
-          {record.data.returnNotes ? (
-            <Text style={styles.text}>
-              ملاحظات الإعادة: {record.data.returnNotes}
-            </Text>
-          ) : null}
-        </>
-      ) : null}
-      {record.data.receiptNotes ? (
-        <Text style={styles.text}>
-          ملاحظات الاستلام: {record.data.receiptNotes}
-        </Text>
-      ) : null}
-      {record.data.resolutionNotes ? (
-        <Text style={styles.text}>
-          بيان معالجة الملاحظة: {record.data.resolutionNotes} ·{" "}
-          {time(record.data.resolvedAt)} · المسؤول:{" "}
-          {record.data.resolvedByName || record.data.resolvedBy || "غير مسجل"}
-        </Text>
-      ) : null}
-      {record.status === "filed" ? (
-        <>
-          <Text style={styles.title}>محفوظ دون تنفيذ — حالة نهائية</Text>
-          <Text style={styles.text}>
-            سبب حفظ الطلب دون تنفيذ: {record.data.filingReason || "غير مسجل"}
-          </Text>
-          <Text style={styles.text}>
-            تاريخ الحفظ: {time(record.data.filedAt)} · المسؤول:{" "}
-            {record.data.filedByName || "غير مسجل"}
-          </Text>
-        </>
-      ) : null}
-    </View>
   );
 }
 
@@ -378,7 +326,7 @@ function OrderForm({
       {record?.status === "returned" ? (
         <>
           <OrderReviewDetails record={record} />
-          <Notice text="عدّل بيانات الأمر لمعالجة سبب الإعادة، ثم اكتب بيان المعالجة ووقّع من جديد. الحفظ يعيد إرسال نفس المرجع ويطلب استلامًا جديدًا، دون تنفيذ إنتاج أو صرف." />
+          <Notice text="تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة. عدّل بيانات الأمر لمعالجة سبب عدم الموافقة وملاحظات التعديل، ثم اكتب بيان المعالجة ووقّع من جديد. الحفظ يعيد إرسال نفس المرجع ويطلب استلامًا جديدًا، دون تنفيذ إنتاج أو صرف." />
         </>
       ) : null}
       <Select
@@ -697,6 +645,7 @@ function OrderCard(
 ) {
   const { record, snapshot } = props;
   const [editing, setEditing] = useState(false);
+  const [resending, setResending] = useState(false);
   const [receiver, setReceiver] = useState(String(record.assigneeId ?? ""));
   const [signature, setSignature] = useState("");
   const [resolutionNotes, setResolutionNotes] = useState("");
@@ -721,6 +670,12 @@ function OrderCard(
     user.isActive !== 0 &&
     (user.role === "admin" || record.ownerId === user.id);
   const mutable = !completed && !filed && !hasEffects && (!returned || creator);
+  const recipientDecision =
+    record.status === "sent" &&
+    record.data.returnPending !== true &&
+    !hasEffects &&
+    record.assigneeId === user?.id &&
+    canManageProducts(user);
   const send = () =>
     action.perform(async () => {
       if (!mutable || filing)
@@ -751,6 +706,7 @@ function OrderCard(
         );
       setSignature("");
       setResolutionNotes("");
+      setResending(false);
     });
   const file = () =>
     action.perform(async () => {
@@ -802,12 +758,12 @@ function OrderCard(
           <Text style={styles.text}>
             استلام أمر الإنتاج:{" "}
             {orderReceiptIsCurrent(record)
-              ? `مستلم من ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
+              ? `تم الاستلام والحفظ من ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
               : returned
-                ? "معاد إلى منشئه للمعالجة — غير جاهز للإنتاج"
+                ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة — غير جاهز للإنتاج"
                 : filed
                   ? "محفوظ دون تنفيذ — لا استلام أو إنتاج"
-                  : "مرسل — لم يُستلم الإرسال الحالي بعد"}
+                  : "مرسل — بانتظار الاستلام والموافقة"}
           </Text>
           <Text style={styles.text}>
             المواصفات الفنية:{" "}
@@ -847,6 +803,9 @@ function OrderCard(
               تعليمات التنفيذ: {record.data.instructions}
             </Text>
           ) : null}
+          {!resending ? (
+            <ProductionOrderInboxCard {...props} decisionOnly />
+          ) : null}
           {completed ? (
             <Notice text="أمر الإنتاج منتهي؛ لا يتاح تعديله أو إعادة إرساله. تبقى التفاصيل وسجل الإجراءات متاحين للطباعة." />
           ) : filed ? (
@@ -855,16 +814,16 @@ function OrderCard(
             <Notice
               text={
                 returned
-                  ? "معاد إلى منشئه للمعالجة؛ لا يملك حسابك صلاحية التعديل أو الحفظ دون تنفيذ. يتابعه المنشئ أو الأدمن فقط."
+                  ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة؛ لا يملك حسابك صلاحية التعديل أو الحفظ النهائي دون تنفيذ. يتابعه المنشئ أو الأدمن فقط."
                   : "لا يمكن تعديل الأمر أو إعادة إرساله لوجود آثار إنتاج أو صرف."
               }
               tone="warning"
             />
-          ) : !filing ? (
+          ) : !filing && (!recipientDecision || resending) ? (
             <>
               {returned ? (
                 <Notice
-                  text="تابع سبب الإعادة: اختر تعديل ومعالجة الأمر ثم أعد إرساله ببيان معالجة إلزامي وتوقيع جديد، أو احفظه دون تنفيذ بسبب وتوقيع. لا تُنشأ آثار إنتاج أو صرف."
+                  text="تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة. عالج سبب عدم الموافقة وملاحظات التعديل ثم أعد الإرسال ببيان معالجة إلزامي وتوقيع جديد لاستلام جديد، أو اختر الحفظ النهائي دون تنفيذ بسبب وتوقيع. لا تُنشأ آثار إنتاج أو صرف."
                   tone="warning"
                 />
               ) : null}
@@ -886,73 +845,106 @@ function OrderCard(
                 />
               ) : null}
               <Signature value={signature} onChange={setSignature} />
-            </>
-          ) : null}
-          {!filed ? (
-            <Row>
-              <Button
-                title={
-                  record.status === "draft"
-                    ? "إرسال إلى مدير الإنتاج"
-                    : "إعادة إرسال وإشعار المستلم"
-                }
-                onPress={() => void send()}
-                disabled={action.disabled || !mutable || filing}
-              />
-              {returned && creator && !hasEffects ? (
+              {resending ? (
                 <Button
-                  title="حفظ الطلب دون تنفيذ"
+                  title="السابق"
                   secondary
                   disabled={action.disabled}
-                  onPress={() => setFiling(!filing)}
+                  onPress={() => setResending(false)}
                 />
               ) : null}
-            </Row>
-          ) : null}
-          {filing && returned && creator && !hasEffects ? (
-            <View style={styles.group}>
-              <Notice
-                text="الحفظ دون تنفيذ نهائي؛ لا يلغي المرجع ولا يسجل إنتاجًا أو مخزونًا. اكتب السبب ثم وقّع وأكّد القرار الأخير."
-                tone="warning"
-              />
-              <Field
-                label="سبب حفظ الطلب دون تنفيذ"
-                value={filingReason}
-                onChange={setFilingReason}
-                multiline
-              />
-              <Signature
-                value={filingSignature}
-                onChange={setFilingSignature}
-              />
-              <Button
-                title="تأكيد حفظ الطلب دون تنفيذ"
-                disabled={action.disabled}
-                onPress={() => void file()}
-              />
-              <Button
-                title="السابق"
-                secondary
-                disabled={action.disabled}
-                onPress={() => setFiling(false)}
-              />
-            </View>
+            </>
           ) : null}
         </>
       )}
-      <RecordPrint record={record} snapshot={snapshot} disabled={props.busy} />
-      {!editing ? (
-        <ProductionOrderDeletion
-          record={record}
-          snapshot={props.accountingSnapshot ?? snapshot}
-          run={props.run}
-          busy={action.disabled}
-          onDeleted={(message, deleted) => props.onDeleted?.(message, deleted)}
-          onEdit={() => {
-            if (mutable && !filing && !action.disabled) setEditing(true);
-          }}
-          editDisabled={!mutable || filing}
-        />
+      <RecordPrint
+        record={record}
+        snapshot={snapshot}
+        disabled={props.busy}
+        renderActions={(printActions) =>
+          editing || filed ? (
+            <View style={styles.orderActions}>{printActions}</View>
+          ) : (
+            <ProductionOrderDeletion
+              record={record}
+              snapshot={props.accountingSnapshot ?? snapshot}
+              run={props.run}
+              busy={action.disabled}
+              onDeleted={(message, deleted) =>
+                props.onDeleted?.(message, deleted)
+              }
+              onEdit={() => {
+                if (mutable && !filing && !action.disabled) setEditing(true);
+              }}
+              editDisabled={!mutable || filing}
+              renderActions={(deletionActions) => (
+                <View
+                  accessibilityLabel={`إجراءات أمر الإنتاج ${record.reference}`}
+                  style={styles.orderActions}
+                >
+                  {!filed ? (
+                    <View style={styles.orderAction}>
+                      <Button
+                        title={
+                          record.status === "draft"
+                            ? "إرسال إلى مدير الإنتاج"
+                            : "إعادة إرسال وإشعار المستلم"
+                        }
+                        onPress={() => {
+                          if (action.disabled || !mutable || filing) return;
+                          if (recipientDecision && !resending)
+                            setResending(true);
+                          else void send();
+                        }}
+                        disabled={action.disabled || !mutable || filing}
+                      />
+                    </View>
+                  ) : null}
+                  {returned && creator && !hasEffects ? (
+                    <View style={styles.orderAction}>
+                      <Button
+                        title="حفظ الطلب دون تنفيذ"
+                        secondary
+                        disabled={action.disabled}
+                        onPress={() => {
+                          if (!action.disabled) setFiling(!filing);
+                        }}
+                      />
+                    </View>
+                  ) : null}
+                  {printActions}
+                  {deletionActions}
+                </View>
+              )}
+            />
+          )
+        }
+      />
+      {!editing && filing && returned && creator && !hasEffects ? (
+        <View style={styles.group}>
+          <Notice
+            text="الحفظ دون تنفيذ نهائي؛ لا يلغي المرجع ولا يسجل إنتاجًا أو مخزونًا. اكتب السبب ثم وقّع وأكّد القرار الأخير."
+            tone="warning"
+          />
+          <Field
+            label="سبب حفظ الطلب دون تنفيذ"
+            value={filingReason}
+            onChange={setFilingReason}
+            multiline
+          />
+          <Signature value={filingSignature} onChange={setFilingSignature} />
+          <Button
+            title="تأكيد حفظ الطلب دون تنفيذ"
+            disabled={action.disabled}
+            onPress={() => void file()}
+          />
+          <Button
+            title="السابق"
+            secondary
+            disabled={action.disabled}
+            onPress={() => setFiling(false)}
+          />
+        </View>
       ) : null}
     </Card>
   );
@@ -972,9 +964,9 @@ export function OrdersPanel(props: PanelProps) {
   };
   const saved = (record: OpRecord) => {
     setNewOpen(false);
-    setTab("yarn");
+    setTab("orders");
     setSavedMessage(
-      `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. يلزم استلام أمر الإنتاج بالتوقيع قبل التنفيذ؛ طلب المواد الخام اختياري.`,
+      `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. تابع الاستلام والموافقة أو ملاحظات المستلم هنا؛ التنفيذ وطلب المواد من شاشة الإنتاج للمخوّلين.`,
     );
   };
   const orders = props.snapshot.records
@@ -993,13 +985,23 @@ export function OrdersPanel(props: PanelProps) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const followUp = orders.filter(
     (record) =>
+      tab !== "filed" &&
       record.status === "returned" &&
       !!user &&
       (record.ownerId === user.id || user.role === "admin"),
   );
-  const otherOrders = orders.filter(
-    (record) => !followUp.some((item) => item.id === record.id),
+  const filedOrders = orders.filter(
+    (record) =>
+      record.status === "filed" &&
+      !!user &&
+      (record.ownerId === user.id || user.role === "admin"),
   );
+  const otherOrders = orders.filter(
+    (record) =>
+      record.status !== "filed" &&
+      !followUp.some((item) => item.id === record.id),
+  );
+  const visibleOrders = tab === "filed" ? filedOrders : otherOrders;
   return (
     <View style={styles.panel}>
       {savedMessage ? <Notice text={savedMessage} tone="success" /> : null}
@@ -1014,10 +1016,10 @@ export function OrdersPanel(props: PanelProps) {
           onPress={() => setTab("orders")}
         />
         <Button
-          title="عهدة الإنتاج والمواد الخام"
-          secondary={tab !== "yarn"}
+          title="الأوامر المحفوظة"
+          secondary={tab !== "filed"}
           disabled={props.busy}
-          onPress={() => setTab("yarn")}
+          onPress={() => setTab("filed")}
         />
         <Button
           title="ملف المنتجات"
@@ -1028,16 +1030,16 @@ export function OrdersPanel(props: PanelProps) {
       </Row>
       {tab === "products" ? (
         <ProductCatalogPanel {...props} />
-      ) : tab === "yarn" ? (
-        <YarnPanel {...props} />
       ) : (
         <>
           <Row>
-            <Button
-              title={newOpen ? "إخفاء نموذج الأمر" : "أمر إنتاج جديد"}
-              onPress={() => setNewOpen(!newOpen)}
-              disabled={props.busy}
-            />
+            {tab === "orders" ? (
+              <Button
+                title={newOpen ? "إخفاء نموذج الأمر" : "أمر إنتاج جديد"}
+                onPress={() => setNewOpen(!newOpen)}
+                disabled={props.busy}
+              />
+            ) : null}
             <Field
               label="بحث في أوامر الإنتاج"
               value={filter}
@@ -1045,22 +1047,29 @@ export function OrdersPanel(props: PanelProps) {
               placeholder="المرجع أو اسم المنتج"
             />
           </Row>
-          {newOpen ? (
+          {tab === "orders" && newOpen ? (
             <Card title="أمر إنتاج جديد">
               <OrderForm {...props} onSaved={saved} />
             </Card>
           ) : null}
-          {!orders.length ? (
-            <Empty text="لا توجد أوامر إنتاج ضمن السجلات المخوّل بها." />
+          {!visibleOrders.length && !followUp.length ? (
+            <Empty
+              text={
+                tab === "filed"
+                  ? "لا توجد أوامر محفوظة نهائيًا تملك صلاحية عرضها."
+                  : "لا توجد أوامر إنتاج ضمن السجلات المخوّل بها."
+              }
+            />
           ) : (
             <>
               {followUp.length ? (
                 <View style={styles.group}>
                   <Text style={styles.title}>
-                    متابعة المنشئ — أوامر معادة للمعالجة
+                    متابعة المنشئ — تم الحفظ بدون تنفيذ، معاد إلى المرسل
+                    للمعالجة
                   </Text>
                   <Notice
-                    text="الأوامر التالية معادة إلى المنشئ وليست جاهزة للإنتاج؛ عالج سبب الإعادة وأعد الإرسال صراحةً أو احفظ دون تنفيذ."
+                    text="تم الحفظ بدون تنفيذ: الأوامر التالية معادة إلى المرسل للمعالجة وليست نهائية أو جاهزة للإنتاج؛ عالج سبب عدم الموافقة وملاحظات التعديل وأعد الإرسال صراحةً لاستلام جديد، أو اختر الحفظ النهائي دون تنفيذ."
                     tone="warning"
                   />
                   {followUp.map((record) => (
@@ -1074,7 +1083,7 @@ export function OrdersPanel(props: PanelProps) {
                   ))}
                 </View>
               ) : null}
-              {otherOrders.map((record) => (
+              {visibleOrders.map((record) => (
                 <OrderCard
                   key={record.id}
                   {...props}

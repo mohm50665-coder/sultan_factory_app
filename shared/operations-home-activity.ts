@@ -108,8 +108,19 @@ export function dailyActivityEntries(snapshot: OpSnapshot, day: string): HomeAct
         if (file && privateFile(file.key) && !files.some(existing => existing.key === file.key))
           files.push({ key: file.key, name: readable(file.name) ? file.name : "مرفق" });
       }
-      if (privateFile(data.image) && !files.some(file => file.key === data.image))
-        files.push({ key: data.image, name: "صورة المنتج" });
+      const executionKey = typeof data.image === "object" ? data.image?.key : data.image;
+      if (privateFile(executionKey) && !files.some(file => file.key === executionKey))
+        files.push({ key: executionKey, name: "صورة المنتج" });
+      if (data.orderMediaSnapshot?.version === 1) {
+        for (const [field, name] of [
+          ["image", "صورة أمر الإنتاج الأصلية"],
+          ["document", "مرفق أمر الإنتاج الأصلي"],
+        ]) {
+          const file = data.orderMediaSnapshot[field];
+          if (file && privateFile(file.key) && !files.some(existing => existing.key === file.key))
+            files.push({ key: file.key, name: readable(file.name) ? `${name} — ${file.name}` : name });
+        }
+      }
       return {
         event, record, title: ACTION_NAMES[event.action] ?? "إجراء موثق على السجل",
         reference: record.reference, fields, files,

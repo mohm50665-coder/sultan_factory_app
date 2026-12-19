@@ -35,6 +35,7 @@ type Props = {
   onDeleted: (message: string, record: OpRecord) => void;
   onEdit?: () => void;
   editDisabled?: boolean;
+  renderActions?: (actions: React.ReactNode) => React.ReactNode;
 };
 type Review = {
   fingerprint: string;
@@ -115,6 +116,7 @@ export function ProductionOrderDeletion({
   onDeleted,
   onEdit,
   editDisabled = false,
+  renderActions,
 }: Props) {
   const { user, isLoading } = useAuth();
   const [open, setOpen] = useState(false);
@@ -448,40 +450,49 @@ export function ProductionOrderDeletion({
     return: "المرتجعات المرتبطة",
     correction: "التصحيحات المرتبطة",
   };
+  const actions = (
+    <>
+      {onEdit ? (
+        <OrderAction
+          title="تعديل"
+          reference={record.reference}
+          disabled={disabled || editDisabled || open}
+          onPress={onEdit}
+        />
+      ) : null}
+      {authorized ? (
+        <OrderAction
+          title="حذف"
+          reference={record.reference}
+          danger
+          disabled={disabled || !available}
+          onPress={() => {
+            if (
+              !current.current.authorized ||
+              !current.current.available ||
+              current.current.busy ||
+              locked.current
+            )
+              return;
+            invalidate();
+            setOpen(true);
+          }}
+        />
+      ) : null}
+    </>
+  );
   return (
     <View style={styles.panel}>
-      <View
-        accessibilityLabel={`إجراءات أمر الإنتاج ${record.reference}`}
-        style={local.actions}
-      >
-        {onEdit ? (
-          <OrderAction
-            title="تعديل"
-            reference={record.reference}
-            disabled={disabled || editDisabled || open}
-            onPress={onEdit}
-          />
-        ) : null}
-        {authorized ? (
-          <OrderAction
-            title="حذف"
-            reference={record.reference}
-            danger
-            disabled={disabled || !available}
-            onPress={() => {
-              if (
-                !current.current.authorized ||
-                !current.current.available ||
-                current.current.busy ||
-                locked.current
-              )
-                return;
-              invalidate();
-              setOpen(true);
-            }}
-          />
-        ) : null}
-      </View>
+      {renderActions ? (
+        renderActions(actions)
+      ) : (
+        <View
+          accessibilityLabel={`إجراءات أمر الإنتاج ${record.reference}`}
+          style={local.actions}
+        >
+          {actions}
+        </View>
+      )}
       {open && authorized ? (
         <View style={local.confirmation}>
           <Text style={styles.title}>
@@ -720,6 +731,8 @@ const local = StyleSheet.create({
   },
   action: {
     flex: 1,
+    flexBasis: 120,
+    maxWidth: "100%",
     minWidth: 0,
     minHeight: 44,
     paddingHorizontal: 12,

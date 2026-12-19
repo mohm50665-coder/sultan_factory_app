@@ -10,6 +10,7 @@ import {
   type ProductionCommandOptions,
 } from "./operations-production-commands";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
+import { productionOrderUnallocatedPairs } from "./operations-production-allocation";
 import {
   canonicalBatchYarnUsage,
   getYarnCustodyBalance,
@@ -20,6 +21,11 @@ import {
   storedProductionOrderPairs,
 } from "./operations-order-tracking";
 import { validateOrderReceiptAt } from "./operations-order-input";
+import {
+  createOrderMediaSnapshot,
+  orderMediaForRecord,
+  type OrderMediaFile,
+} from "./operations-order-media";
 import {
   adminLifecycleState,
   commandOperationalBlockers,
@@ -928,7 +934,10 @@ export function applyCommand(
   command: OpCommand,
   actor: OpActor,
   now: Date = new Date(),
-  options: ProductionCommandOptions = {},
+  options: ProductionCommandOptions & {
+    /** Authoritative private-file metadata supplied only by the locked repository. */
+    orderMediaFiles?: ReadonlyMap<string, OrderMediaFile>;
+  } = {},
 ): ProductionCommandResult {
   check(command && typeof command === "object", "الأمر غير صالح");
   const internalKey =
@@ -1056,6 +1065,11 @@ export function applyCommand(
       "معرّف السجل مطلوب",
     );
   authorize(command.action, record, actor);
+  if (record?.kind === "batch" && command.action.startsWith("batch.")) {
+    for (const field of ["plannedPairs", "productionAllocationVersion"])
+      check(d[field] === undefined || d[field] === record.data[field],
+        "حصة الماكينة المعتمدة ثابتة ولا تتغير بعد بدء الإنتاج");
+  }
   if (command.action === "order.deleteCascade" ||
       (command.action === "record.delete" && record?.kind === "production_order")) {
     check(record?.kind === "production_order", "أمر الإنتاج غير موجود", "NOT_FOUND");
@@ -1399,6 +1413,29 @@ export function applyCommand(
     });
     return state.movements.at(-1)!;
   };
+  const orderSnapshot = (order: OpRecord) => createOrderMediaSnapshot({
+    ...order,
+    data: {
+      ...order.data,
+      attachments: Array.isArray(order.data.attachments)
+        ? order.data.attachments.map((file: unknown) => {
+            const key = typeof file === "string" ? file : (file as OpData | null)?.key;
+            return options.orderMediaFiles?.get(key) ?? file;
+          })
+        : [],
+    },
+  });
+  const inheritedOrderMedia = (row: OpRecord) => {
+    if (Object.hasOwn(row.data, "orderMediaSnapshot"))
+      return orderMediaForRecord(state.records, row);
+    const batch = state.records.find((r) =>
+      r.kind === "batch" && r.id === row.data.batchId);
+    if (batch && Object.hasOwn(batch.data, "orderMediaSnapshot"))
+      return orderMediaForRecord(state.records, row);
+    const order = state.records.find((r) =>
+      r.kind === "production_order" && r.id === (row.data.orderId ?? batch?.data.orderId));
+    return order ? orderSnapshot(order) : orderMediaForRecord(state.records, row);
+  };
   const stage = (
     batch: OpRecord,
     name: string,
@@ -1421,6 +1458,11 @@ export function applyCommand(
         ...fields(batch.data, ["colorNumber"]),
         type: batch.data.type,
         image: batch.data.image,
+        orderMediaSnapshot: clone(inheritedOrderMedia(
+          sourceId
+            ? state.records.find((row) => row.id === sourceId && row.kind === "stage") ?? batch
+            : batch,
+        )),
         planId: batch.data.planId,
         firstPairs: first,
         secondPairs: second,
@@ -1872,6 +1914,10 @@ export function applyCommand(
       number(data.durationHours, "مدة التنفيذ القديمة");
     validateOperationsSignature(data.signature);
     attachments(data, true);
+    data.attachments = data.attachments.map((file: unknown) => {
+      const key = typeof file === "string" ? file : (file as OpData | null)?.key;
+      return options.orderMediaFiles?.get(key) ?? file;
+    });
     linkPlan(data);
     productionOrderCustomer(data);
     if (record && !canManageProducts(actor))
@@ -1910,6 +1956,7 @@ export function applyCommand(
       record.data.sentAt = at;
       record.data.sendCount = (record.data.sendCount ?? 0) + 1;
     } else if (needsResolution) record.data.returnPending = true;
+    record.data.orderMediaSnapshot = orderSnapshot(record);
   } else if (a === "order.send") {
     status(record!, ["draft", "sent", "returned"]);
     check(
@@ -1937,6 +1984,7 @@ export function applyCommand(
     record!.data.sendCount = (record!.data.sendCount ?? 0) + 1;
     record!.status = "sent";
     record!.assigneeId = receiverId;
+    record!.data.orderMediaSnapshot = orderSnapshot(record!);
   } else if (a === "order.receive") {
     status(record!, ["sent"]);
     check(
@@ -2552,6 +2600,17 @@ export function applyCommand(
       "الحد خمسة منتجات مختلفة للماكينة والوردية في اليوم التشغيلي بتوقيت الرياض",
       "CONFLICT",
     );
+    const remaining = productionOrderUnallocatedPairs(state.records, order);
+    check(remaining !== null,
+      "حصة التشغيل التاريخي غير موثقة؛ أنهِ التشغيل القديم بتوقيع وكمياته الفعلية قبل توزيع الباقي", "CONFLICT");
+    check(remaining > 0, "لا توجد كمية متبقية آمنة للتوزيع", "CONFLICT");
+    const plannedPairs = pairs(d.plannedPairs ?? remaining, "حصة الماكينة");
+    check(plannedPairs > 0 && plannedPairs <= remaining,
+      "حصة الماكينة يجب أن تكون موجبة ولا تتجاوز المتبقي من أمر الإنتاج");
+    check(internalKey || plannedPairs === remaining,
+      "يجب توزيع كامل المتبقي؛ استخدم البدء الجماعي لتحديد حصص المكائن");
+    check(d.productionAllocationVersion === undefined || d.productionAllocationVersion === 1,
+      "إصدار حصص الإنتاج غير صالح");
     if (d.yarnRequestId) {
       const yarn = get(d.yarnRequestId, "yarn_request");
       check(
@@ -2574,6 +2633,8 @@ export function applyCommand(
       "batch",
       {
         machineId: d.machineId,
+        plannedPairs,
+        productionAllocationVersion: 1,
         ...(d.productionEntryVersion === 3
           ? { productionEntryVersion: 3 }
           : {}),
@@ -2602,6 +2663,11 @@ export function applyCommand(
         color: order.data.color,
         type: order.data.type,
         image: d.image,
+        orderMediaSnapshot: clone(
+          Object.hasOwn(order.data, "orderMediaSnapshot")
+            ? order.data.orderMediaSnapshot
+            : orderSnapshot(order),
+        ),
         signature: d.signature,
         attachments: d.attachments,
         startedAt: at,
@@ -2629,6 +2695,14 @@ export function applyCommand(
       d.productionEntryVersion === 3 ||
       record!.data.productionEntryVersion === 3;
     for (const f of ["firstPairs", "secondPairs"]) pairs(d[f], f);
+    if (Object.hasOwn(record!.data, "plannedPairs") ||
+        Object.hasOwn(record!.data, "productionAllocationVersion")) {
+      const planned = pairs(record!.data.plannedPairs, "حصة الماكينة");
+      check(record!.data.productionAllocationVersion === 1 && planned > 0,
+        "حصة الماكينة المسجلة غير صالحة", "CONFLICT");
+      check(d.firstPairs + d.secondPairs === planned,
+        "مجموع النخب الأول والثاني يجب أن يساوي حصة الماكينة دون زيادة أو نقص؛ لا يتجاوزها ولا يقل عنها");
+    }
     if (!entryV3 || d.needles !== undefined) pairs(d.needles, "الإبر التالفة");
     if (entryV3 || d.needlesUsed !== undefined)
       pairs(d.needlesUsed, "الإبر المستخدمة");
@@ -2843,6 +2917,12 @@ export function applyCommand(
   } else if (a === "batch.send") {
     status(record!, ["finished"]);
     signed();
+    if (Object.hasOwn(record!.data, "plannedPairs") ||
+        Object.hasOwn(record!.data, "productionAllocationVersion"))
+      check(record!.data.productionAllocationVersion === 1 &&
+        pairs(record!.data.plannedPairs, "حصة الماكينة") > 0 &&
+        pairs(record!.data.firstPairs) + pairs(record!.data.secondPairs) === record!.data.plannedPairs,
+      "لا يمكن إرسال دفعة لا يساوي إنتاجها حصة الماكينة المعتمدة", "CONFLICT");
     const receiver = assign();
     touch(record!);
     record!.status = "sent";
@@ -3219,6 +3299,10 @@ export function applyCommand(
       attachments: d.attachments ?? record!.data.attachments ?? [],
     };
     attachments(design, true);
+    design.attachments = design.attachments.map((file: unknown) => {
+      const key = typeof file === "string" ? file : (file as OpData | null)?.key;
+      return options.orderMediaFiles?.get(key) ?? file;
+    });
     customer(record!.data);
     touch(record!);
     const shortageIdentity = {
@@ -3231,7 +3315,7 @@ export function applyCommand(
     const shortageProduct = productCatalog().find((r) =>
       sameProductIdentity(r.data, shortageIdentity),
     );
-    create(
+    const shortageOrder = create(
       "production_order",
       {
         ...(shortageProduct
@@ -3272,6 +3356,7 @@ export function applyCommand(
       "sent",
       options.productionReceiverId ?? null,
     );
+    shortageOrder.data.orderMediaSnapshot = orderSnapshot(shortageOrder);
   } else if (a === "collection.save") {
     check(
       !record,

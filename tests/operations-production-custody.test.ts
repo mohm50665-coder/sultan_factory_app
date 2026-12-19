@@ -71,7 +71,7 @@ function fixture(machineCount = 3, linked = true, v3 = true) {
     type: "رياضي",
     orderKind: "product",
     source: "warehouse",
-    pairs: 2000,
+    pairs: 12 * machineCount,
     yarnComposition: [
       { name: "قطن ممشط", percentage: 80 },
       { name: "نايلون", percentage: 20 },
@@ -118,6 +118,7 @@ function fixture(machineCount = 3, linked = true, v3 = true) {
   state.records.push(yarn);
   const groupData = {
     machineIds: machines.map((row) => row.id),
+    machineAllocations: machines.map((row) => ({ machineId: row.id, plannedPairs: 12 })),
     shiftId: shift.id,
     products: [
       { orderId: order.id, ...(linked ? { yarnRequestId: yarn.id } : {}) },
@@ -276,8 +277,10 @@ describe("atomic production custody and v3 entry", () => {
     const f = fixture();
     const [batch] = f.start().records!;
     f.run("batch.finish", f.reviewed(batch), batch.id);
-    f.run("batch.finish", f.reviewed(batch, { firstPairs: 12 }), batch.id);
-    f.run("batch.finish", f.reviewed(batch, { firstPairs: 10 }), batch.id);
+    f.run("batch.finish", f.reviewed(batch, { wasteGrams: 15 }), batch.id);
+    f.run("batch.finish", f.reviewed(batch, { wasteGrams: 1, components: [
+      { name: "قطن ممشط", grams: 8 }, { name: "نايلون", grams: 1.5 },
+    ] }), batch.id);
     expect(
       f.state.events
         .filter((e) => e.action === "yarn.consume")
@@ -395,6 +398,11 @@ describe("atomic production custody and v3 entry", () => {
     for (const v3 of [true, false]) {
       const f = fixture(1, false, v3);
       const [batch] = f.start().records!;
+      if (!v3) {
+        // Only genuine pre-allocation history uses the manual legacy branch.
+        delete f.current(batch.id).data.plannedPairs;
+        delete f.current(batch.id).data.productionAllocationVersion;
+      }
       f.run(
         "batch.finish",
         finish({

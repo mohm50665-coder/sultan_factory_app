@@ -71,6 +71,15 @@ export interface ReportSection {
   columns: string[];
   rows: ReportRow[];
   totals: Record<string, number | null>;
+  /** Structured detail cards travel with the section in screen and print output. */
+  details?: ReportDetail[];
+}
+export interface ReportDetail {
+  id: string;
+  title: string;
+  values: ReportRow["values"];
+  sources: ReportSource[];
+  children?: ReportDetail[];
 }
 export interface MachineReportRow {
   machineId: string;
@@ -80,6 +89,7 @@ export interface MachineReportRow {
   name: string;
   size: string;
   color: string;
+  colorNumber?: string;
   shiftId: string;
   shiftName: string;
   pairs: number;
@@ -302,6 +312,86 @@ const batchQuantity = (data: OpData) =>
     batchProducts(data),
     (p) => nonnegative(p.firstPairs) + nonnegative(p.secondPairs),
   );
+/** Report-only validation: missing/invalid facts are never coerced into zero. */
+const savedAmount = (value: unknown, integer = false): number | null => {
+  if (
+    !["string", "number"].includes(typeof value) ||
+    (typeof value === "string" && !value.trim())
+  )
+    return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) &&
+    amount >= 0 &&
+    (!integer || Number.isSafeInteger(amount))
+    ? amount
+    : null;
+};
+const precise = (value: number) => Number(value.toFixed(6));
+const savedSum = (values: (number | null)[]) =>
+  values.length && values.every((value) => value !== null)
+    ? precise(sum(values, (value) => value!))
+    : null;
+const savedTime = (value: unknown): string | null =>
+  typeof value === "string" &&
+  value.includes("T") &&
+  operationsBusinessDate(value) !== null
+    ? value
+    : null;
+const savedInterval = (data: OpData): [number, number] | null => {
+  const start = savedTime(data.startedAt),
+    end = savedTime(data.endedAt ?? data.finishedAt);
+  if (!start || !end) return null;
+  const a = Date.parse(start),
+    b = Date.parse(end);
+  return b >= a ? [a, b] : null;
+};
+const riyadhTime = (value: unknown): string | null => {
+  const at = savedTime(value);
+  if (!at) return null;
+  return (
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Riyadh",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).format(new Date(at)) + " — بتوقيت الرياض"
+  );
+};
+/** Clip to the chosen Riyadh business days and merge overlapping machine intervals. */
+const intervalUnionHours = (
+  intervals: [number, number][],
+  from: string,
+  to: string,
+) => {
+  const lower = Date.parse(`${from}T00:00:00+03:00`),
+    upper = Date.parse(`${shiftDay(to, 1)}T00:00:00+03:00`);
+  const clipped = intervals
+    .map(([a, b]) => [Math.max(a, lower), Math.min(b, upper)])
+    .filter(([a, b]) => b >= a)
+    .sort((a, b) => a[0] - b[0]);
+  if (!clipped.length) return null;
+  let [start, end] = clipped[0],
+    total = 0;
+  for (const [a, b] of clipped.slice(1)) {
+    if (a <= end) end = Math.max(end, b);
+    else {
+      total += end - start;
+      start = a;
+      end = b;
+    }
+  }
+  return precise((total + end - start) / 3_600_000);
+};
+const savedComponents = (data: OpData): OpData[] =>
+  Array.isArray(data.components)
+    ? data.components
+    : Array.isArray(data.technicalProfile?.components)
+      ? data.technicalProfile.components
+      : [];
 const recordEvents = (state: OpState, id: string, action?: string) =>
   state.events
     .filter((e) => e.recordId === id && (!action || e.action === action))
@@ -727,6 +817,7 @@ export function buildOperationsReport(
           product.name ?? "",
           product.size ?? "",
           product.color ?? "",
+          product.colorNumber ?? "",
           shiftId,
         ]);
         const current = groups.get(key) ?? {
@@ -737,6 +828,7 @@ export function buildOperationsReport(
           name: text(product.name),
           size: text(product.size),
           color: text(product.color),
+          colorNumber: text(product.colorNumber),
           shiftId,
           shiftName: text(byId.get(shiftId)?.data.name),
           pairs: 0,
@@ -788,6 +880,8 @@ export function buildOperationsReport(
     "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
     "رقم الطلب وتاريخه هوية أصلية للعرض فقط؛ اختيار الفترة يبقى بتاريخ الإجراء الفعلي. إنشاء الملصق أو إعادة طباعته ليس دخولًا للمخزون.",
     "حذف أمر الإنتاج الكامل يزيل عملياته وتخصيصاته المرتبطة من التقارير والمجاميع، ويبقى شاهد إداري فقط. حذف الأعمال الأخرى يستبعد غير المنفذ مع حفظ تدقيقه. التعطيل وإعادة التفعيل لا يغيران الإنتاج أو المال أو حركات المخزون أو تواريخها الأصلية.",
+    "مدة التشغيل هي الفرق بين البدء والإنهاء المسجلين وليست قياس حركة لحظيًا، ولا تستبعد استراحات غير مسجلة. ملخص كل ماكينة يدمج الفترات المتداخلة ويقتصر على تقاطعها مع الفترة المختارة؛ النواقص معلنة ولا تتحول إلى أصفار.",
+    "أوزان مكونات المنتج واستهلاكها مشتقة من صورة التشغيل المحفوظة والنخبين الفعليين، دون قراءة أحدث ملف منتج. الهدر وإجمالي الخيوط المسجلان للدفعة يحتسبان مرة واحدة، ولا يوزع الهدر على أنواع الخيوط أو المنتجات تخمينيًا.",
   ];
   if (filtered)
     notes.push(
@@ -821,7 +915,7 @@ export function buildOperationsReport(
       return { ...entry, values: { ...entry.values, ...values } };
     });
     columns = [...new Set([...columns, ...lifecycleColumns])];
-    const result = { id, title, columns, rows, totals };
+    const result: ReportSection = { id, title, columns, rows, totals };
     sections.push(result);
     return result;
   };
@@ -851,7 +945,10 @@ export function buildOperationsReport(
                     ? "returned"
                     : e.action === "order.file"
                       ? "filed"
-                      : r.status),
+                      : e.action === "order.receive"
+                        ? "sent"
+                        : r.status),
+                e.snapshot,
               ),
               "المخزن (زوج)":
                 r.data.storedPairs == null
@@ -906,7 +1003,7 @@ export function buildOperationsReport(
             المرجع: r.reference,
             التاريخ: operationsBusinessDate(r.createdAt)!,
             ...orderValues(r),
-            الحالة: orderLifecycleStatusLabel(r.status),
+            الحالة: orderLifecycleStatusLabel(r.status, r.data),
             "المخزن (زوج)":
               r.data.storedPairs == null
                 ? null
@@ -937,7 +1034,7 @@ export function buildOperationsReport(
                 : Math.floor(nonnegative(r.data.pairs) / 12),
             "باقي المطلوب (زوج)":
               r.data.pairs == null ? null : nonnegative(r.data.pairs) % 12,
-            الإجراء: orderLifecycleStatusLabel(r.status),
+            الإجراء: orderLifecycleStatusLabel(r.status, r.data),
             المسؤول: r.ownerId,
             الإصدار: r.version,
             التوقيع: "لا حدث توقيع مسجل",
@@ -1771,7 +1868,7 @@ export function buildOperationsReport(
       .filter((m) => m.machineStatus === "idle")
       .map((m) => m.machineId),
   ).size;
-  section(
+  const machineSummary = section(
     "machines",
     "جميع المكائن المسجلة",
     [
@@ -1780,6 +1877,7 @@ export function buildOperationsReport(
       "المنتج",
       "المقاس",
       "اللون",
+      "رقم اللون",
       "الوردية",
       "أول (زوج)",
       "ثانٍ (زوج)",
@@ -1796,6 +1894,7 @@ export function buildOperationsReport(
           المنتج: m.name,
           المقاس: m.size,
           اللون: m.color,
+          "رقم اللون": m.colorNumber || null,
           الوردية: m.shiftName,
           "أول (زوج)": m.firstPairs,
           "ثانٍ (زوج)": m.secondPairs,
@@ -1812,6 +1911,320 @@ export function buildOperationsReport(
       "لم تعمل": idleMachines,
     },
   );
+  type MachineRun = {
+    record: OpRecord;
+    event?: OpEvent;
+    data: OpData;
+    date: string;
+    completed: boolean;
+  };
+  const machineRuns: MachineRun[] = facts.map((f) => ({
+    ...f,
+    date: f.date!,
+    completed: true,
+  }));
+  // Starts are separate activity, never zero-output finishes. A later completion
+  // must not backfill quantities, weights or end time into a historical period.
+  for (const record of state.records.filter((r) => r.kind === "batch")) {
+    if (machineRuns.some((run) => run.record.id === record.id)) continue;
+    const finished = batchFact(state, record, to);
+    if (finished.date && finished.date <= to) continue;
+    const starts = recordEvents(state, record.id, "batch.start");
+    const event = starts
+      .filter((entry) => inPeriod(operationsBusinessDate(entry.at), from, to))
+      .at(-1);
+    if (starts.length && !event) continue;
+    const date = event
+      ? operationsBusinessDate(event.at)
+      : operationsBusinessDate(record.data.startedAt);
+    if (!inPeriod(date, from, to)) continue;
+    const d = event?.snapshot ?? record.data;
+    if (
+      !allowedIds.has(text(d.machineId)) ||
+      (filters.shiftId && d.shiftId !== filters.shiftId)
+    )
+      continue;
+    // Whitelist identity only for event-less legacy starts; mutable finish data
+    // is deliberately not used as evidence of production or material usage.
+    const data = event
+      ? d
+      : Object.fromEntries(
+          [
+            "machineId",
+            "shiftId",
+            "orderId",
+            "orderNumber",
+            "orderDate",
+            "orderKind",
+            "name",
+            "size",
+            "color",
+            "colorNumber",
+            "barcode",
+            "startedAt",
+          ].map((key) => [key, d[key]]),
+        );
+    machineRuns.push({ record, event, data, date: date!, completed: false });
+  }
+  const quantityText = (pairs: number | null) =>
+    pairs === null ? null : `${Math.floor(pairs / 12)} درزن و${pairs % 12} زوج`;
+  const runSource = (run: MachineRun) =>
+    source(run.record, run.date, run.event);
+  const runValues = (run: MachineRun): ReportRow["values"] => {
+    const d = run.data,
+      interval = run.completed ? savedInterval(d) : null;
+    const used = run.completed ? savedAmount(d.yarnUsedGrams) : null,
+      waste = run.completed ? savedAmount(d.wasteGrams) : null;
+    const execution = productionExecutionValues(d);
+    const ratio =
+      used !== null && used > 0 && waste !== null ? (waste / used) * 100 : null;
+    return {
+      الدفعة: run.record.reference,
+      "تاريخ الحدث الفعلي": run.date,
+      "وقت الحدث الفعلي": riyadhTime(
+        run.event?.at ??
+          (run.completed ? (d.endedAt ?? d.finishedAt) : d.startedAt),
+      ),
+      ...identityValues(
+        productionOrderIdentity(state.records, { ...run.record, data: d }),
+      ),
+      الماكينة: text(byId.get(d.machineId)?.data.name || d.machineId) || null,
+      الوردية: text(byId.get(d.shiftId)?.data.name || d.shiftId) || null,
+      المسؤول: run.event?.actorName || run.event?.actorId || null,
+      الحالة: run.completed
+        ? "إنهاء مسجل"
+        : "بدء مسجل — لا إنهاء مسجل حتى نهاية الفترة",
+      "بدء التشغيل": riyadhTime(d.startedAt),
+      "إنهاء التشغيل": run.completed
+        ? riyadhTime(d.endedAt ?? d.finishedAt)
+        : null,
+      "مدة الفترة المسجلة (ساعة)": interval
+        ? precise((interval[1] - interval[0]) / 3_600_000)
+        : null,
+      "حالة الوقت": interval
+        ? "بدء ونهاية مسجلان؛ لا استبعاد لاستراحات غير مسجلة"
+        : "غير محسوب — وقت ناقص أو غير صالح؛ لا قياس لحظي مفترض",
+      "حصة الماكينة المعتمدة (زوج)":
+        execution["حصة الماكينة المعتمدة (زوج)"],
+      "حصة الماكينة (درزن وباقي)": quantityText(
+        execution["حصة الماكينة المعتمدة (زوج)"] as number | null,
+      ),
+      "فرق الإنتاج عن الحصة (زوج)": run.completed
+        ? execution["فرق الإنتاج عن الحصة (زوج)"]
+        : null,
+      "عدد الإبر المستخدمة في الإنتاج": run.completed
+        ? savedAmount(d.needlesUsed, true)
+        : null,
+      "إبر تالفة أثناء الإنتاج": run.completed
+        ? savedAmount(d.needles, true)
+        : null,
+      "الخيوط المستخدمة للدفعة (جم)": used,
+      "هدر الدفعة (جم)": waste,
+      "نسبة هدر الدفعة %": ratio,
+      "حالة الهدر":
+        ratio === null
+          ? "غير محسوب — الوزن أو المقام غير مسجل"
+          : ratio > 5
+            ? "تحذير: تجاوز 5%"
+            : ratio === 5
+              ? "تنبيه: يساوي 5%"
+              : "ضمن الحد: أقل من 5%",
+      "إسناد الهدر":
+        "إجمالي الدفعة مرة واحدة؛ لا توزيع تخميني على الأنواع أو المنتجات",
+      التوقيع: run.event?.signature ? "موثق" : "غير مسجل",
+    };
+  };
+  const productDetails = (run: MachineRun): ReportDetail[] =>
+    batchProducts(run.data).map((p, index, products) => {
+      const d = products.length === 1 ? { ...run.data, ...p } : p;
+      const identity = orderTimelineProductValues(d);
+      const first = run.completed ? savedAmount(p.firstPairs, true) : null,
+        second = run.completed ? savedAmount(p.secondPairs, true) : null,
+        pairs = savedSum([first, second]);
+      const components = savedComponents(d);
+      const snapshot = d.productSnapshot?.data ?? d.productSnapshot ?? {};
+      const composition: OpData[] = Array.isArray(snapshot.yarnComposition)
+        ? snapshot.yarnComposition
+        : Array.isArray(d.yarnComposition)
+          ? d.yarnComposition
+          : [];
+      const allRequiredWeighted = composition.every((c) =>
+        components.some(
+          (component) =>
+            component.name === c.name && savedAmount(component.grams) !== null,
+        ),
+      );
+      const pairWeight = allRequiredWeighted
+        ? savedSum(components.map((c) => savedAmount(c.grams)))
+        : null;
+      const productWeight =
+        pairs !== null && pairWeight !== null
+          ? precise(pairs * pairWeight)
+          : null;
+      const matched = new Set<string>();
+      const componentDetails: ReportDetail[] = components.map(
+        (c, componentIndex) => {
+          const name = text(c.name),
+            grams = savedAmount(c.grams);
+          matched.add(name);
+          const required = composition.find((line) => line.name === name);
+          return {
+            id: `${run.record.id}:${index}:component:${componentIndex}`,
+            title: `خيط ${componentIndex + 1} — ${name || "نوع غير مسجل"}`,
+            sources: [runSource(run)],
+            values: {
+              "نوع الخيط": name || null,
+              "النسبة المطلوبة في التركيبة %": savedAmount(
+                required?.percentage,
+              ),
+              "وزن المكون لكل زوج (جم)": grams,
+              "نسبة الوزن الفعلية %":
+                grams !== null && pairWeight !== null && pairWeight > 0
+                  ? precise((grams / pairWeight) * 100)
+                  : null,
+              "استهلاك المكون في المنتج دون الهدر (جم)":
+                pairs !== null && grams !== null
+                  ? precise(pairs * grams)
+                  : null,
+              "هدر هذا النوع (جم)": null,
+              "إسناد الاستهلاك":
+                "أزواج النخبين × وزن المكون المحفوظ؛ لا يشمل توزيع الهدر",
+            },
+          };
+        },
+      );
+      for (const [index, c] of composition.entries())
+        if (!matched.has(text(c.name)))
+          componentDetails.push({
+            id: `${run.record.id}:${index}:composition:${text(c.name)}`,
+            title: `خيط مطلوب — ${text(c.name) || "غير مسجل"}`,
+            sources: [runSource(run)],
+            values: {
+              "نوع الخيط": text(c.name) || null,
+              "النسبة المطلوبة في التركيبة %": savedAmount(c.percentage),
+              "وزن المكون لكل زوج (جم)": null,
+              "استهلاك المكون في المنتج دون الهدر (جم)": null,
+              "حالة الوزن": "نوع مسجل في التركيبة دون وزن مكون مسجل",
+            },
+          });
+      return {
+        id: `${run.record.id}:product:${index}`,
+        title: `المنتج ${index + 1} — ${identity["المنتج"] || text(p.name) || "غير مسجل"}`,
+        sources: [runSource(run)],
+        values: {
+          المنتج: identity["المنتج"],
+          المقاس: identity["المقاس"],
+          "اسم اللون": identity["اسم اللون"],
+          "رقم اللون": identity["رقم اللون"],
+          "معرّف المنتج": identity["معرّف المنتج"],
+          "إصدار المنتج": identity["إصدار المنتج"],
+          الباركود: text(p.barcode ?? run.data.barcode) || null,
+          "المواصفات الفنية": identity["المواصفات الفنية"],
+          "أول (زوج)": first,
+          "أول (درزن وباقي)": quantityText(first),
+          "ثانٍ (زوج)": second,
+          "ثانٍ (درزن وباقي)": quantityText(second),
+          "المجموع (زوج)": pairs,
+          "المجموع (درزن وباقي)": quantityText(pairs),
+          "وزن الزوج من المكونات (جم)": pairWeight,
+          "وزن المنتج دون الهدر (جم)": productWeight,
+          "حالة المكونات": components.length
+            ? "أوزان محفوظة في صورة التشغيل؛ ليست ملف الكتالوج الحالي"
+            : "أوزان المكونات غير مسجلة",
+        },
+        children: componentDetails,
+      };
+    });
+  machineSummary.details = allowedMachines.map((machine) => {
+    const runs = machineRuns.filter((run) => run.data.machineId === machine.id),
+      completed = runs.filter((run) => run.completed);
+    const intervals = completed
+      .map((run) => savedInterval(run.data))
+      .filter((value): value is [number, number] => value !== null);
+    const total = (key: string, integer = false) =>
+      completed.length
+        ? savedSum(completed.map((run) => savedAmount(run.data[key], integer)))
+        : null;
+    const qty = (key: string) =>
+      completed.length
+        ? savedSum(
+            completed.flatMap((run) =>
+              batchProducts(run.data).map((p) => savedAmount(p[key], true)),
+            ),
+          )
+        : runs.length
+          ? null
+          : 0;
+    const first = qty("firstPairs"),
+      second = qty("secondPairs"),
+      pairs = savedSum([first, second]),
+      used = total("yarnUsedGrams"),
+      waste = total("wasteGrams");
+    return {
+      id: `machine-summary:${machine.id}`,
+      title: text(machine.data.name || machine.reference),
+      sources: sourcesUnique(runs.map(runSource)),
+      values: {
+        الماكينة: text(machine.data.name || machine.reference),
+        الحالة: machineWorked(machine.id)
+          ? "عملت — إنتاج فعلي مسجل"
+          : runs.length
+            ? "لا إنتاج موجب مسجل؛ توجد تفاصيل تشغيل"
+            : "لا نشاط تشغيل مسجل في الفترة",
+        "تشغيلات بإنهاء مسجل": completed.length,
+        "بدايات دون إنهاء مسجل في الفترة": runs.length - completed.length,
+        "أول (زوج)": first,
+        "أول (درزن وباقي)": quantityText(first),
+        "ثانٍ (زوج)": second,
+        "ثانٍ (درزن وباقي)": quantityText(second),
+        "المجموع (زوج)": pairs,
+        "المجموع (درزن وباقي)": quantityText(pairs),
+        "اتحاد المدة المسجلة داخل الفترة (ساعة)": intervalUnionHours(
+          intervals,
+          from,
+          to,
+        ),
+        "حالة تغطية الوقت": `${intervals.length} من ${runs.length} تشغيل بوقت مكتمل؛ الفترات المتداخلة لا تجمع مرتين؛ لا استبعاد لاستراحات غير مسجلة`,
+        "عدد الإبر المستخدمة في الإنتاج": total("needlesUsed", true),
+        "إبر تالفة أثناء الإنتاج": total("needles", true),
+        "الخيوط المستخدمة (جم)": used,
+        "الهدر (جم)": waste,
+        "نسبة الهدر %":
+          used !== null && used > 0 && waste !== null
+            ? (waste / used) * 100
+            : null,
+        "نطاق الإجماليات":
+          "للإنهاءات المسجلة فقط؛ البدء غير المنتهي ليس إنتاجًا صفريًا ولا استهلاكًا مفترضًا",
+      },
+      children: runs.map((run) => ({
+        id: `machine-run:${run.record.id}`,
+        title: `تشغيل — ${run.record.reference}`,
+        values: runValues(run),
+        sources: [runSource(run)],
+        children: productDetails(run),
+      })),
+    };
+  });
+  for (const summary of machineSummary.details) {
+    if (summary.values["المجموع (زوج)"] !== null) continue;
+    const machineId = summary.id.slice("machine-summary:".length);
+    for (const entry of machineSummary.rows.filter((entry) =>
+      entry.sources.some(
+        (s) => s.kind === "machine" && s.recordId === machineId,
+      ),
+    )) {
+      entry.values["الحالة"] = "بدء مسجل — الإنتاج غير مسجل حتى نهاية الفترة";
+      for (const key of [
+        "أول (زوج)",
+        "ثانٍ (زوج)",
+        "المجموع (زوج)",
+        "درزن كامل",
+        "باقي (زوج)",
+      ])
+        entry.values[key] = null;
+      entry.sources = summary.sources;
+    }
+  }
   const stockGroups = new Map<
     string,
     {
@@ -2488,6 +2901,27 @@ const printableReportCell = (
     ? orderSignatureHtml(reportRow.sources.find((s) => s.eventId)?.signature)
     : escapeHtml(display(reportRow.values[column]));
 };
+const printableReportDetail = (detail: ReportDetail, depth = 0): string =>
+  `<div class="report-detail depth-${depth}"><h3>${escapeHtml(detail.title)}</h3><table><tbody>${Object.entries(
+    detail.values,
+  )
+    .map(
+      ([label, value]) =>
+        `<tr><th style="width:32%">${escapeHtml(label)}</th><td>${
+          label === "التوقيع"
+            ? orderSignatureHtml(
+                detail.sources.find((s) => s.eventId)?.signature,
+              )
+            : escapeHtml(display(value))
+        }</td></tr>`,
+    )
+    .join(
+      "",
+    )}</tbody></table><p class="sources">${detail.sources.map((s) => escapeHtml(printableSource(s))).join("<br>")}</p>${
+    detail.children
+      ?.map((child) => printableReportDetail(child, depth + 1))
+      .join("") ?? ""
+  }</div>`;
 /** Text-based print document; includes every row, period, filters, totals and trace references. */
 export function renderOperationsReportHtml(
   report: OperationsReport,
@@ -2509,7 +2943,9 @@ export function renderOperationsReportHtml(
           s.totals,
         )
           .map(([k, v]) => `${escapeHtml(k)}: ${escapeHtml(display(v))}`)
-          .join(" | ")}</p></section>`,
+          .join(
+            " | ",
+          )}</p>${s.details?.length ? `<h2>ملخص كل ماكينة وتفاصيل التشغيل</h2>${s.details.map((detail) => printableReportDetail(detail)).join("")}` : ""}</section>`,
     )
     .join(
       "",

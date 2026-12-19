@@ -76,6 +76,36 @@ describe("home daily activity: authorized immutable event details", () => {
     expect(row.signature).toBe(signature);
     expect(JSON.stringify(row.fields)).not.toMatch(/_command|secret-retry|hidden/);
   });
+  it("keeps original and execution media from the event snapshot without resolving newer record media", () => {
+    const original = { key: "private/operations/1/original.png", name: "الأصل.png" };
+    const document = { key: "private/operations/1/design.pdf", name: "التصميم.pdf" };
+    const saved = { ...event(), snapshot: {
+      image: { key: "private/operations/2/execution.png" },
+      orderMediaSnapshot: { version: 1, image: original, document },
+    } };
+    const current = { ...record(), data: {
+      image: "private/operations/2/later.png",
+      orderMediaSnapshot: { version: 1, image: { key: "private/operations/1/later-original.png" } },
+    } };
+    const state = snapshot([saved], [current]);
+    const before = structuredClone(state);
+    expect(dailyActivityEntries(state, "2026-12-19")[0].files).toEqual([
+      { key: "private/operations/2/execution.png", name: "صورة المنتج" },
+      { key: original.key, name: "صورة أمر الإنتاج الأصلية — الأصل.png" },
+      { key: document.key, name: "مرفق أمر الإنتاج الأصلي — التصميم.pdf" },
+    ]);
+    expect(state).toEqual(before);
+  });
+  it("does not leak invalid or duplicate inherited media references", () => {
+    const key = "private/operations/1/photo.png";
+    const saved = { ...event(), snapshot: {
+      attachments: [{ key, name: "صورة خاصة" }], image: key,
+      orderMediaSnapshot: { version: 1, image: { key }, document: { key: "https://other/private.pdf" } },
+    } };
+    expect(dailyActivityEntries(snapshot([saved]), "2026-12-19")[0].files).toEqual([{ key, name: "صورة خاصة" }]);
+    saved.snapshot.orderMediaSnapshot.document.key = "private/operations/../hidden.pdf";
+    expect(dailyActivityEntries(snapshot([saved]), "2026-12-19")[0].files).toHaveLength(1);
+  });
   it.each(["https://other/signature.png", "data:image/svg+xml;base64,PHN2Zz4="])("does not render untrusted signature %s", signature => {
     expect(dailyActivityEntries(snapshot([{ ...event(), signature }]), "2026-12-19")[0].signature).toBeUndefined();
   });

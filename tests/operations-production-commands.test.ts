@@ -106,6 +106,7 @@ function fixture(receive = true) {
     action: "batch.startGroup",
     data: {
       machineIds: machines.map((machine) => machine.id),
+      machineAllocations: machines.map((machine) => ({ machineId: machine.id, plannedPairs: 12 })),
       shiftId: shift.id,
       products: [{ orderId: order.id }],
       signature,
@@ -229,18 +230,21 @@ describe("atomic production commands", () => {
   });
   it("enforces each machine capacity before exposing any partial group result", () => {
     const f = fixture();
-    for (let i = 0; i < 5; i++)
+    for (let i = 0; i < 5; i++) {
+      const order = f.run("order.submit", orderData(`منتج سعة ${i}`)).record!;
+      f.run("order.receive", { signature }, order.id, director);
       f.run(
         "batch.start",
         {
           machineId: f.machines[1].id,
           shiftId: f.shift.id,
-          orderId: f.order.id,
+          orderId: order.id,
           signature,
         },
         undefined,
         director,
       );
+    }
     const before = structuredClone(f.state);
     expect(() =>
       applyCommand(f.state, f.group(), director, at, options),
@@ -569,6 +573,10 @@ describe("atomic production commands", () => {
     const f = fixture();
     const started = applyCommand(f.state, f.group(), director, at, options);
     const batch = started.records![0];
+    // This case deliberately represents a pre-allocation persisted batch.
+    const historical = started.state.records.find((row) => row.id === batch.id)!;
+    delete historical.data.plannedPairs;
+    delete historical.data.productionAllocationVersion;
     const finished = applyCommand(
       started.state,
       {

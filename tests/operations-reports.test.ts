@@ -1078,7 +1078,7 @@ describe("تقارير هوية طلب الإنتاج — عرض مستقل عن
       (s) => s.id === "orders",
     )!.rows;
     expect(rows[0].values).toMatchObject({
-      الحالة: "sent",
+      الحالة: "مرسل — بانتظار الاستلام والموافقة",
       "المخزن (زوج)": 6,
       "المتبقي للتخزين (زوج)": 6,
       "وقت الإكمال": null,
@@ -2136,7 +2136,7 @@ describe("تقارير قرار أمر الإنتاج — لقطة الحدث و
       report.sections
         .find((s) => s.id === "orders")!
         .rows.find((r) => r.id === "return-2")!.values.الحالة,
-    ).toBe("معاد إلى منشئه للمعالجة");
+    ).toBe("تم الحفظ بدون تنفيذ");
     expect(report.metrics).toMatchObject({
       productionPairs: 0,
       stockInPairs: 0,
@@ -2146,6 +2146,28 @@ describe("تقارير قرار أمر الإنتاج — لقطة الحدث و
       [],
     );
     expect(state.movements).toEqual([]);
+  });
+
+  it("يثبت حالة الموافقة في نسخة حدثها ولو أعيد الأمر لاحقًا دون تغيير التاريخ أو الأرقام", () => {
+    const state = EMPTY_OP_STATE();
+    const order = record("production_order", "decision-state", { pairs: 12, returnPending: true, returnReason: "راجع التصميم" }, { status: "returned" });
+    state.records.push(order);
+    const sent = { name: "جورب قرار", pairs: 12, sendCount: 1 };
+    const received = { ...sent, receivedAt: `${day}T09:00:00Z`, receivedBy: 2, receivedSendCount: 1 };
+    state.events.push(
+      event(order, "decision-send", "order.submit", `${day}T08:00:00Z`, { ...sent, _status: "sent" }),
+      event(order, "decision-receive", "order.receive", `${day}T09:00:00Z`, received, 2, 2),
+      event(order, "decision-return", "order.return", `${day}T10:00:00Z`, { ...sent, returnPending: true, returnReason: "راجع التصميم" }, 2, 3),
+    );
+    const before = structuredClone(state);
+    const report = buildOperationsReport(state, day, day);
+    const rows = report.sections.find(section => section.id === "orders")!.rows;
+    expect(rows.find(row => row.id === "decision-send")!.values.الحالة).toBe("مرسل — بانتظار الاستلام والموافقة");
+    expect(rows.find(row => row.id === "decision-receive")!.values.الحالة).toBe("تم الاستلام والحفظ");
+    expect(rows.find(row => row.id === "decision-return")!.values.الحالة).toBe("تم الحفظ بدون تنفيذ");
+    expect(state).toEqual(before);
+    expect(report.metrics.productionPairs).toBe(0);
+    expect(report.metrics.stockInPairs).toBe(0);
   });
 
   it("لا يكشف قرار أو توقيع أو عميل أمر محجوب ويطبع ملاحظات الاستلام المستقلة", () => {

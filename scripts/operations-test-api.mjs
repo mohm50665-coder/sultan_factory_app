@@ -1,6 +1,8 @@
 import { build } from "esbuild";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 // Test-only entry point. The application routes, authentication, upload validation,
@@ -26,7 +28,45 @@ const temporary = await mkdtemp(path.join(parent, "isolated-file-api-"));
 const storageRoot = path.join(temporary, "files");
 const outfile = path.join(temporary, "api.mjs");
 let child;
+let downloadProvider;
+let downloadEnvironment = {};
 try {
+  if (process.env.MANUS_WEBDEV_TEST_DOWNLOAD_ISOLATED === "1") {
+    const token = randomUUID();
+    const downloads = new Map();
+    downloadProvider = createServer(async (request, response) => {
+      response.setHeader("Cache-Control", "no-store");
+      try {
+        const url = new URL(request.url, "http://localhost");
+        if (request.method !== "GET") throw new Error("GET only");
+        if (url.pathname === "/v1/storage/presign/get") {
+          if (request.headers.authorization !== `Bearer ${token}`) {
+            response.writeHead(401).end();
+            return;
+          }
+          const key = url.searchParams.get("path");
+          if (!key?.startsWith("private/operations/") || key.includes("..") || /[\\\s?#]/.test(key)) throw new Error("Invalid test file");
+          const file = path.resolve(storageRoot, key);
+          if (!file.startsWith(storageRoot + path.sep)) throw new Error("Invalid test path");
+          await readFile(file);
+          const id = randomUUID();
+          downloads.set(id, { file, expires: Date.now() + 300000 });
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify({ url: `http://127.0.0.1:${downloadProvider.address().port}/isolated-file/${id}` }));
+          return;
+        }
+        const entry = downloads.get(url.pathname.replace(/^\/isolated-file\//, ""));
+        if (!url.pathname.startsWith("/isolated-file/") || !entry || entry.expires < Date.now()) throw new Error("Unknown test download");
+        response.setHeader("Content-Type", { ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".pdf": "application/pdf" }[path.extname(entry.file)] ?? "application/octet-stream");
+        response.end(await readFile(entry.file));
+      } catch {
+        response.writeHead(404).end();
+      }
+    });
+    await new Promise(resolve => downloadProvider.listen(0, "127.0.0.1", resolve));
+    downloadEnvironment = { MANUS_API_URL: `http://127.0.0.1:${downloadProvider.address().port}/`, MANUS_API_KEY: token };
+    console.log("[isolated-storage] private download provider ready on loopback; production file authorization unchanged");
+  }
   const result = await build({
     entryPoints: ["server/_core/index.ts"],
     bundle: true,
@@ -76,7 +116,7 @@ try {
   await writeFile(outfile, result.outputFiles[0].contents);
   child = spawn(process.execPath, [outfile], {
     stdio: "inherit",
-    env: process.env,
+    env: { ...process.env, ...downloadEnvironment },
   });
   for (const signal of ["SIGINT", "SIGTERM"])
     process.once(signal, () => child?.kill(signal));
@@ -87,5 +127,7 @@ try {
   process.exitCode = code;
 } finally {
   child?.kill("SIGTERM");
+  downloadProvider?.closeAllConnections();
+  downloadProvider?.close();
   await rm(temporary, { recursive: true, force: true });
 }

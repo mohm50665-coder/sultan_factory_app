@@ -52,11 +52,12 @@ export function OrderReviewDetails({ record }: { record: OpRecord }) {
         <>
           <Text style={styles.title}>
             {record.status === "returned"
-              ? "معاد إلى منشئه للمعالجة"
+              ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة"
               : "سجل إعادة سابقة"}
           </Text>
           <Text style={styles.text}>
-            سبب إعادة الأمر: {record.data.returnReason || "غير مسجل"}
+            سبب عدم الموافقة وملاحظات التعديل:{" "}
+            {record.data.returnReason || "غير مسجل"}
           </Text>
           <Text style={styles.text}>
             تاريخ الإعادة: {time(record.data.returnedAt)} · مدير الإعادة:{" "}
@@ -97,13 +98,15 @@ export function OrderReviewDetails({ record }: { record: OpRecord }) {
   );
 }
 
-function ProductionOrderInboxCard(
+export function ProductionOrderInboxCard(
   props: PanelProps & {
     record: OpRecord;
-    requestMaterials: () => void;
+    requestMaterials?: () => void;
+    /** Reuse the signed decision flow without repeating the order or sender controls. */
+    decisionOnly?: boolean;
   },
 ) {
-  const { record } = props;
+  const { record, decisionOnly = false } = props;
   const router = useRouter();
   const { user } = useAuth();
   const [decision, setDecision] = useState<"" | "receive" | "return">("");
@@ -121,7 +124,10 @@ function ProductionOrderInboxCard(
     user.isActive !== 0 &&
     (user.role === "admin" || operationDepartment(user) === "production");
   const received = orderReceiptIsCurrent(record);
-  const hasEffects = orderHasVisibleEffects(props.snapshot, record.id);
+  const hasEffects = orderHasVisibleEffects(
+    props.accountingSnapshot ?? props.snapshot,
+    record.id,
+  );
   const reviewable =
     record.status === "sent" &&
     !hasEffects &&
@@ -156,7 +162,8 @@ function ProductionOrderInboxCard(
           );
         if (!decision)
           throw new Error("اختر استلام الأمر أو إعادته إلى المنشئ");
-        if (decision === "return") requireText(reason, "سبب إعادة الأمر");
+        if (decision === "return")
+          requireText(reason, "سبب عدم الموافقة وملاحظات التعديل");
         requireSignature(signature);
         const result = await action.issue(
           decision === "receive" ? "order.receive" : "order.return",
@@ -192,8 +199,8 @@ function ProductionOrderInboxCard(
         setReturnNotes("");
       },
       decision === "return"
-        ? "تمت إعادة أمر الإنتاج إلى منشئه للمعالجة؛ لا يتاح تنفيذه."
-        : "تم استلام أمر الإنتاج بالتوقيع؛ أصبح التنفيذ وطلب المواد الاختياري متاحين.",
+        ? "تم الحفظ بدون تنفيذ — معاد إلى المرسل للمعالجة؛ لا يتاح التنفيذ قبل المعالجة وإعادة الإرسال والاستلام الجديد."
+        : "تم الاستلام والحفظ بالتوقيع والموافقة؛ أصبح التنفيذ وطلب المواد الاختياري متاحين.",
     );
   const reassign = () =>
     action.perform(async () => {
@@ -236,51 +243,62 @@ function ProductionOrderInboxCard(
     record.data.returnPending !== true &&
     decision !== "return" &&
     !action.disabled;
-  return (
-    <Card title={`أمر محوّل للإنتاج — ${record.reference}`}>
+  if (decisionOnly && (!canReceive || !reviewable)) return null;
+  const content = (
+    <>
       {action.notices}
-      <OrderDetails record={record} snapshot={props.snapshot} />
-      <OrderReviewDetails record={record} />
-      <Text style={styles.text}>
-        المستلم المعيّن: {receiverName} · الحساب الحالي: {currentName}
-      </Text>
-      <Text style={styles.text}>
-        استلام أمر الإنتاج:{" "}
-        {received
-          ? `مستلم · ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
-          : "مرسل — بانتظار استلام الإرسال الحالي بالتوقيع"}
-      </Text>
+      {!decisionOnly ? (
+        <>
+          <OrderDetails record={record} snapshot={props.snapshot} />
+          <OrderReviewDetails record={record} />
+          <Text style={styles.text}>
+            المستلم المعيّن: {receiverName} · الحساب الحالي: {currentName}
+          </Text>
+          <Text style={styles.text}>
+            استلام أمر الإنتاج:{" "}
+            {received
+              ? `تم الاستلام والحفظ · ${record.data.receivedByName || record.data.receivedBy} · ${time(record.data.receivedAt)}`
+              : "مرسل — بانتظار الاستلام والموافقة"}
+          </Text>
+        </>
+      ) : null}
       {record.status === "sent" && (!received || (canReceive && reviewable)) ? (
         <>
           <Notice
             text={
-              hasEffects
-                ? `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. القرار غير متاح لوجود آثار إنتاج أو صرف؛ حدّث البيانات.`
-                : canReceive
-                  ? `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. اختر استلام أمر الإنتاج أو إعادته بسبب، ثم وقّع وأكّد. عرض الأمر لا يعني استلامه.`
-                  : `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. ${!assigned ? "حسابك ليس المستلم المعيّن؛ حتى الأدمن غير المعيّن لا يستلم أو يعيد نيابةً عنه." : "حسابك غير مفعّل أو لا يملك دور مدير/مشرف الإنتاج أو الأدمن المعيّن."}${canReassign ? " لتغيير التعيين افتح «تغيير المستلم وإعادة إرسال الأمر»، اختر المدير ثم وقّع وأكّد إعادة الإرسال صراحةً." : " القرار متاح للمستلم المعيّن المؤهل فقط."}`
+              decisionOnly
+                ? "اختر «تم الاستلام والموافقة» أو «تعديل والإعادة للمرسل»، ثم أدخل ملاحظاتك ووقّع وأكّد بالزر الأخير. الضغط الأول لا يحفظ أو ينفذ الأمر."
+                : hasEffects
+                  ? `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. القرار غير متاح لوجود آثار إنتاج أو صرف؛ حدّث البيانات.`
+                  : canReceive
+                    ? `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. اختر «تم الاستلام والموافقة» أو «تعديل والإعادة للمرسل» بسبب عدم الموافقة وملاحظات التعديل، ثم وقّع وأكّد. عرض الأمر لا يعني استلامه.`
+                    : `المستلم المعيّن: ${receiverName}؛ الحساب الحالي: ${currentName}. ${!assigned ? "حسابك ليس المستلم المعيّن؛ حتى الأدمن غير المعيّن لا يستلم أو يعيد نيابةً عنه." : "حسابك غير مفعّل أو لا يملك دور مدير/مشرف الإنتاج أو الأدمن المعيّن."}${canReassign ? " لتغيير التعيين افتح «تغيير المستلم وإعادة إرسال الأمر»، اختر المدير ثم وقّع وأكّد إعادة الإرسال صراحةً." : " القرار متاح للمستلم المعيّن المؤهل فقط."}`
             }
             tone="warning"
           />
-          <Row>
-            <Button
-              title="استلام أمر الإنتاج"
-              disabled={action.disabled || !canReceive || !pending}
-              onPress={() => {
-                if (canReceive && pending && !action.disabled)
-                  setDecision("receive");
-              }}
-            />
-            <Button
-              title="إعادة الأمر إلى المنشئ"
-              secondary
-              disabled={action.disabled || !canReceive || !reviewable}
-              onPress={() => {
-                if (canReceive && reviewable && !action.disabled)
-                  setDecision("return");
-              }}
-            />
-          </Row>
+          <View style={styles.orderActions}>
+            <View style={styles.orderAction}>
+              <Button
+                title="تم الاستلام والموافقة"
+                disabled={action.disabled || !canReceive || !pending}
+                onPress={() => {
+                  if (canReceive && pending && !action.disabled)
+                    setDecision("receive");
+                }}
+              />
+            </View>
+            <View style={styles.orderAction}>
+              <Button
+                title="تعديل والإعادة للمرسل"
+                secondary
+                disabled={action.disabled || !canReceive || !reviewable}
+                onPress={() => {
+                  if (canReceive && reviewable && !action.disabled)
+                    setDecision("return");
+                }}
+              />
+            </View>
+          </View>
           {decision &&
           canReceive &&
           reviewable &&
@@ -295,7 +313,7 @@ function ProductionOrderInboxCard(
               {decision === "return" ? (
                 <>
                   <Field
-                    label="سبب إعادة الأمر"
+                    label="سبب عدم الموافقة وملاحظات التعديل"
                     value={reason}
                     onChange={setReason}
                     multiline
@@ -338,7 +356,7 @@ function ProductionOrderInboxCard(
               </Row>
             </View>
           ) : null}
-          {canReassign ? (
+          {!decisionOnly && canReassign ? (
             <>
               <Button
                 title="تغيير المستلم وإعادة إرسال الأمر"
@@ -382,36 +400,45 @@ function ProductionOrderInboxCard(
           ) : null}
         </>
       ) : null}
-      {record.status === "sent" ? (
-        <Row>
-          <Button
-            title={`تنفيذ الأمر ${record.reference}`}
-            disabled={!executable}
-            onPress={() => {
-              if (executable)
-                router.push(
-                  `/operations/production?orderId=${encodeURIComponent(record.id)}` as any,
-                );
-            }}
+      {!decisionOnly ? (
+        <>
+          {record.status === "sent" ? (
+            <Row>
+              <Button
+                title={`تنفيذ الأمر ${record.reference}`}
+                disabled={!executable}
+                onPress={() => {
+                  if (executable)
+                    router.push(
+                      `/operations/production?orderId=${encodeURIComponent(record.id)}` as any,
+                    );
+                }}
+              />
+              <Button
+                title={`طلب مواد خام للأمر ${record.reference}`}
+                secondary
+                disabled={!executable}
+                onPress={() => {
+                  if (executable) props.requestMaterials?.();
+                }}
+              />
+            </Row>
+          ) : (
+            <Notice text="هذا الأمر غير جاهز للإنتاج؛ «تم الحفظ بدون تنفيذ» يعني معادًا إلى المرسل للمعالجة في أوامر الإنتاج، أما المحفوظ دون تنفيذ نهائيًا فللقراءة والطباعة فقط." />
+          )}
+          <RecordPrint
+            record={record}
+            snapshot={props.snapshot}
+            disabled={props.busy}
           />
-          <Button
-            title={`طلب مواد خام للأمر ${record.reference}`}
-            secondary
-            disabled={!executable}
-            onPress={() => {
-              if (executable) props.requestMaterials();
-            }}
-          />
-        </Row>
-      ) : (
-        <Notice text="هذا الأمر غير جاهز للإنتاج؛ المعاد يتابعه المنشئ في أوامر الإنتاج، والمحـفوظ دون تنفيذ للقراءة والطباعة فقط." />
-      )}
-      <RecordPrint
-        record={record}
-        snapshot={props.snapshot}
-        disabled={props.busy}
-      />
-    </Card>
+        </>
+      ) : null}
+    </>
+  );
+  return decisionOnly ? (
+    <View style={styles.group}>{content}</View>
+  ) : (
+    <Card title={`أمر محوّل للإنتاج — ${record.reference}`}>{content}</Card>
   );
 }
 

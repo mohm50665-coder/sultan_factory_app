@@ -2,6 +2,7 @@ import type { OpData, OpEvent, OpRecord, OpState } from "./operations-model";
 import { STAGE_NAMES } from "./operations-model";
 import { orderTechnicalSpecifications } from "./operations-order-composition";
 import { isProductionOrderCascadeDeleted } from "./operations-order-cascade";
+import { orderReceiptIsCurrent } from "./operations-order-receipt";
 import {
   productionOrderIdentity,
   type ProductionOrderIdentity,
@@ -47,7 +48,33 @@ const object = (value: unknown): OpData =>
 export function productionExecutionValues(
   data: OpData,
 ): Record<string, string | number | null> {
+  const savedPlan = numeric(data.plannedPairs);
+  const planned =
+    data.productionAllocationVersion === 1 &&
+    typeof data.plannedPairs === "number" &&
+    savedPlan !== null &&
+    Number.isSafeInteger(savedPlan) &&
+    savedPlan > 0
+      ? savedPlan
+      : null;
+  const products =
+    Array.isArray(data.products) && data.products.length ? data.products : [data];
+  const counts: (number | null)[] = products.flatMap((product: unknown) => [
+    numeric(object(product).firstPairs),
+    numeric(object(product).secondPairs),
+  ]);
+  const actual = counts.every(
+    (value: number | null) =>
+      value !== null && Number.isSafeInteger(value) && value >= 0,
+  )
+    ? counts.reduce((sum: number, value: number | null) => sum + value!, 0)
+    : null;
   return {
+    "حصة الماكينة المعتمدة (زوج)": planned,
+    "فرق الإنتاج عن الحصة (زوج)":
+      planned !== null && actual !== null && Number.isSafeInteger(actual)
+        ? actual - planned
+        : null,
     "إبر تالفة أثناء الإنتاج": numeric(data.needles),
     "عدد الإبر المستخدمة في الإنتاج": numeric(data.needlesUsed),
   };
@@ -103,10 +130,16 @@ export function adminLifecycleEventValues(
   };
 }
 
-export function orderLifecycleStatusLabel(status: string): string {
+export function orderLifecycleStatusLabel(status: string, data?: OpData): string {
+  if (status === "sent") {
+    return orderReceiptIsCurrent({ kind: "production_order", status, data: data ?? {} })
+      ? "تم الاستلام والحفظ"
+      : "مرسل — بانتظار الاستلام والموافقة";
+  }
   return (
     {
-      returned: "معاد إلى منشئه للمعالجة",
+      draft: "مسودة",
+      returned: "تم الحفظ بدون تنفيذ",
       filed: "محفوظ دون تنفيذ",
       completed: "منتهي",
     }[status] ?? status

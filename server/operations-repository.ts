@@ -5,6 +5,11 @@ import { validateOrderComposition } from "../shared/operations-order-composition
 import { operationalBlockers } from "../shared/operations-admin-lifecycle";
 import { isRetiredProductionOrderCommand } from "../shared/operations-order-cascade";
 import {
+  imageReference,
+  orderMediaForRecord,
+  type OrderMediaFile,
+} from "../shared/operations-order-media";
+import {
   applyCommand,
   operationDepartment,
   OperationsError,
@@ -626,8 +631,51 @@ async function validatePrivateFiles(
   command: OpCommand,
   state: OpState,
   actor: OpActor,
-): Promise<void> {
+): Promise<ReadonlyMap<string, OrderMediaFile>> {
+  const metadata = new Map<string, OrderMediaFile>();
+  const inheritedImages: unknown[] = [];
+  const inheritedDocuments: unknown[] = [];
+  const orderAttachments: unknown[] = [];
+  const existing = state.records.find((row) => row.id === command.id);
+  const useOrder = (order: OpRecord) => {
+    if (Object.hasOwn(order.data, "orderMediaSnapshot")) {
+      const snapshot = order.data.orderMediaSnapshot;
+      if (snapshot?.image) inheritedImages.push(snapshot.image);
+      if (snapshot?.document) inheritedDocuments.push(snapshot.document);
+    } else if (Array.isArray(order.data.attachments)) {
+      orderAttachments.push(...order.data.attachments);
+    }
+  };
+  if (["order.save", "order.submit", "order.send"].includes(command.action)) {
+    const attachments = command.action === "order.send"
+      ? existing?.data.attachments
+      : command.data.attachments ?? existing?.data.attachments;
+    if (Array.isArray(attachments)) orderAttachments.push(...attachments);
+  }
+  if (command.action === "sales.toProduction") {
+    const attachments = command.data.attachments ?? existing?.data.attachments;
+    if (Array.isArray(attachments)) orderAttachments.push(...attachments);
+  }
+  const orderIds = command.action === "batch.start"
+    ? [command.data.orderId]
+    : command.action === "batch.startGroup" && Array.isArray(command.data.products)
+      ? command.data.products.map((product: OpData) => product?.orderId)
+      : [];
+  for (const id of orderIds) {
+    const order = state.records.find((row) => row.kind === "production_order" && row.id === id);
+    if (order) useOrder(order);
+  }
+  if (existing && ["batch.finish", "batch.finishAndSend", "batch.send", "stage.deliver"].includes(command.action)) {
+    const snapshot = orderMediaForRecord(state.records, existing);
+    if (snapshot?.image) inheritedImages.push(snapshot.image);
+    if (snapshot?.document) inheritedDocuments.push(snapshot.document);
+  }
   const images = [
+    ...inheritedImages,
+    ...orderAttachments.filter((file: any) =>
+      !!imageReference(file) ||
+      ["image/png", "image/jpeg", "image/webp"].includes(file?.mime) ||
+      /\.(?:png|jpe?g|webp)$/i.test(typeof file === "string" ? file : file?.key ?? "")),
     ...(command.data.image ? [command.data.image] : []),
     ...(command.data.replacement?.image
       ? [command.data.replacement.image]
@@ -656,6 +704,8 @@ async function validatePrivateFiles(
     }
   }
   const inputs = [
+    ...orderAttachments,
+    ...inheritedDocuments,
     ...(Array.isArray(command.data.attachments)
       ? command.data.attachments
       : []),
@@ -683,7 +733,7 @@ async function validatePrivateFiles(
       );
     const files = rows(
       await tx.execute(
-        sql`SELECT owner_id,mime FROM op_files WHERE file_key=${key}`,
+        sql`SELECT owner_id,name,mime,byte_count FROM op_files WHERE file_key=${key}`,
       ),
     );
     if (files.length !== 1)
@@ -696,6 +746,14 @@ async function validatePrivateFiles(
         "BAD_REQUEST",
         "صورة المنتج يجب أن تكون صورة raster خاصة فعلية، لا PDF أو ملفًا غير صورة",
       );
+    if (orderAttachments.includes(input) &&
+        !["image/png", "image/jpeg", "image/webp", "application/pdf"].includes(files[0].mime))
+      throw new OperationsError("BAD_REQUEST", "مرفق الأمر يجب أن يكون صورة raster أو PDF فعليًا");
+    if ((inheritedDocuments.includes(input) ||
+        (orderAttachments.includes(input) &&
+          (input?.mime === "application/pdf" || /\.pdf$/i.test(key)))) &&
+        files[0].mime !== "application/pdf")
+      throw new OperationsError("BAD_REQUEST", "وثيقة الأمر يجب أن تكون PDF خاصًا فعليًا");
     const authorized =
       Number(files[0].owner_id) === actor.id ||
       actor.role === "admin" ||
@@ -707,7 +765,14 @@ async function validatePrivateFiles(
         "FORBIDDEN",
         "لا تملك صلاحية ربط هذا المرفق الخاص",
       );
+    metadata.set(key, {
+      key,
+      name: files[0].name,
+      mime: files[0].mime,
+      size: Number(files[0].byte_count),
+    });
   }
+  return metadata;
 }
 async function persist(
   tx: OperationsDatabase,
@@ -772,11 +837,12 @@ export async function runOperationsCommand(
         actor = authenticatedActor(staff, suppliedActor);
       let productionReceiverId: number | undefined;
       let productCatalog: OpRecord[] | undefined;
+      let orderMediaFiles: ReadonlyMap<string, OrderMediaFile> | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
       if (!before.events.some((e) => e.key === command.key) &&
           !isRetiredProductionOrderCommand(before, command.key)) {
         validateTargets(command, before, staff, actor);
-        await validatePrivateFiles(tx, command, before, actor);
+        orderMediaFiles = await validatePrivateFiles(tx, command, before, actor);
         if (
           [
             "order.save",
@@ -829,6 +895,7 @@ export async function runOperationsCommand(
         productionReceiverId,
         productCatalog,
         staff,
+        orderMediaFiles,
       });
       if (!result.idempotent) await persist(tx, before, result.state);
       if (

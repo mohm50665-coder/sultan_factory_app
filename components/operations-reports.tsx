@@ -36,6 +36,7 @@ import {
   type ReportFilters,
   type ReportPeriod,
   type ReportSection,
+  type ReportDetail,
   type ReportSource,
 } from "../shared/operations-reports";
 import {
@@ -64,8 +65,12 @@ const display = (value: string | number | null | undefined) =>
     : typeof value === "number"
       ? numeric(value)
       : value || "—";
+const detailDisplay = (value: string | number | null | undefined) =>
+  typeof value === "number"
+    ? new Intl.NumberFormat("ar-SA", { maximumFractionDigits: 6 }).format(value)
+    : display(value);
 const reportValueTone = (label: string, value: unknown) =>
-  label !== "الحالة" || typeof value !== "string"
+  !["الحالة", "حالة الهدر"].includes(label) || typeof value !== "string"
     ? undefined
     : value.includes("تجاوز 5%")
       ? { color: "#B3261E" }
@@ -339,6 +344,55 @@ function Sources({
     <Text style={styles.muted}>لا مصدر نشاط مسجل.</Text>
   );
 }
+function ReportDetailView({
+  detail,
+  open,
+  depth = 0,
+}: {
+  detail: ReportDetail;
+  open: (sources: ReportSource[]) => void;
+  depth?: number;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <View style={styles.listItem}>
+      <Text style={styles.heading}>{detail.title}</Text>
+      {Object.entries(detail.values).map(([label, value]) => (
+        <Text key={label} style={[styles.text, reportValueTone(label, value)]}>
+          {label}: {detailDisplay(value)}
+        </Text>
+      ))}
+      <Sources sources={detail.sources} open={open} />
+      {detail.children?.length ? (
+        <>
+          <Button
+            title={
+              expanded
+                ? "إخفاء التفاصيل"
+                : depth === 0
+                  ? `عرض التشغيلات والمنتجات والخيوط (${detail.children.length})`
+                  : depth === 1
+                    ? `عرض تفاصيل المنتجات (${detail.children.length})`
+                    : `عرض مكونات الخيوط (${detail.children.length})`
+            }
+            secondary
+            onPress={() => setExpanded((value) => !value)}
+          />
+          {expanded
+            ? detail.children.map((child) => (
+                <ReportDetailView
+                  key={child.id}
+                  detail={child}
+                  open={open}
+                  depth={depth + 1}
+                />
+              ))
+            : null}
+        </>
+      ) : null}
+    </View>
+  );
+}
 function SectionView({
   section,
   report,
@@ -416,6 +470,24 @@ function SectionView({
             .map(([label, value]) => `${label}: ${display(value)}`)
             .join(" | ")}
         </Text>
+      ) : null}
+      {section.details?.length ? (
+        <View style={styles.stack}>
+          <Text style={styles.heading}>ملخص كل ماكينة وتفاصيل التشغيل</Text>
+          <Text style={styles.muted}>
+            افتح تشغيلات الماكينة ثم المنتج لرؤية مكونات الخيوط. النواقص تظهر
+            صراحة؛ المدة من الوقت المسجل وليست قياس حركة لحظيًا، واتحاد المدة
+            داخل الفترة دون تكرار التداخل. الطباعة تشمل جميع التفاصيل حتى لو
+            كانت مغلقة على الشاشة.
+          </Text>
+          {section.details.map((detail) => (
+            <ReportDetailView
+              key={`${report.from}:${report.to}:${JSON.stringify(report.filters)}:${detail.id}`}
+              detail={detail}
+              open={open}
+            />
+          ))}
+        </View>
       ) : null}
     </Card>
   );

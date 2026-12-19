@@ -50,7 +50,7 @@ const basics = () => ({
 });
 const orderData = () => ({
   ...basics(),
-  pairs: 100,
+  pairs: 1,
   source: "warehouse",
   customer: { name: "عميل", phone: "0500000000" },
   dueAt: "2026-12-20T11:30:00.000Z",
@@ -517,6 +517,7 @@ describe("production technical profiles and costs", () => {
   it("hydrates batch profile from the current compatible product even when the historical order snapshot predates it", () => {
     const h = harness();
     const setup = batchSetup(h);
+    const historicalOrder = sentOrder(h);
     const first = setup.start();
     h.run(
       "batch.finish",
@@ -528,7 +529,7 @@ describe("production technical profiles and costs", () => {
       first,
       director,
     );
-    const second = setup.start();
+    const second = batchSetup(h, historicalOrder).start();
     expect(second.data.technicalProfile.totalCostPerPair).toBe(3);
     expect(second.data.productSnapshot.version).toBe(
       productOf(h, setup.order).version,
@@ -602,8 +603,9 @@ describe("production technical profiles and costs", () => {
   it("fails optimistic concurrent technical overwrites atomically and permits correction by the same batch", () => {
     const h = harness();
     const { start } = batchSetup(h);
+    const concurrentSetup = batchSetup(h);
     const first = start(),
-      concurrent = start();
+      concurrent = concurrentSetup.start();
     h.run("batch.finish", finishData(), first, director);
     const before = structuredClone(h.state);
     expect(() =>
@@ -632,8 +634,9 @@ describe("production technical profiles and costs", () => {
     ({ components }) => {
       const h = harness();
       const { order, start } = batchSetup(h);
+      const emptySetup = batchSetup(h);
       const weighted = start(),
-        empty = start();
+        empty = emptySetup.start();
       h.run("batch.finish", finishData(), weighted, director);
       const master = structuredClone(productOf(h, order));
       const finished = h.run(

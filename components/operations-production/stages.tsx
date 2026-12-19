@@ -19,8 +19,8 @@ import {
   Header,
   integer,
   number,
+  OrderMediaGallery,
   PanelProps,
-  ProductImage,
   RecordPrint,
   requireSignature,
   stageStaff,
@@ -134,7 +134,7 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
       <Text style={styles.text} selectable>
         باركود التتبع: {record.data.barcode}
       </Text>
-      <ProductImage value={record.data.image} />
+      <OrderMediaGallery record={record} snapshot={snapshot} />
       <Text style={styles.muted}>
         الاستلام: {time(record.data.receivedAt)} · التسليم الأخير:{" "}
         {time(record.data.deliveredAt)}

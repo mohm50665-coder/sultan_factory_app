@@ -11,6 +11,7 @@ import * as tracking from "../shared/operations-order-tracking";
 import * as orderInput from "../shared/operations-order-input";
 import * as composition from "../shared/operations-order-composition";
 import * as timeline from "../shared/operations-order-timeline";
+import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as cascade from "../shared/operations-order-cascade";
 import * as cascadeResponse from "../shared/operations-order-cascade-response";
 import { operationDepartment } from "../shared/operations-engine";
@@ -237,6 +238,7 @@ function harness(
     "../../shared/operations-order-input": orderInput,
     "../../shared/operations-order-composition": composition,
     "../../shared/operations-order-timeline": timeline,
+    "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-engine": { operationDepartment },
     "./operations-ui": controls,
     "../operations-ui": controls,

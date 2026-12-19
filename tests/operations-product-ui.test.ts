@@ -12,6 +12,7 @@ import * as tracking from "../shared/operations-order-tracking";
 import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
+import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as materials from "../shared/operations-materials";
 import * as yarnCustody from "../shared/operations-yarn-custody";
 import * as cascade from "../shared/operations-order-cascade";
@@ -167,6 +168,7 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-order-quantity": quantity,
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-timeline": timeline,
+    "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-materials": materials,
     "../../shared/operations-yarn-custody": yarnCustody,
     "../../shared/operations-order-cascade": cascade,
@@ -239,9 +241,17 @@ function harness(actor: OpActor = admin) {
         throw new Error(`Unexpected UI dependency: ${dependency}`);
       },
     });
-    // Printing is a separate integration owned by the reporting UI tests.
-    // Keep the actual action hook and command builder under test here.
-    if (name === "common") exports.RecordPrint = "RecordPrint";
+    // Keep the actual print action composition; print/file operations remain mocked above.
+    // A named host preserves record-prop assertions without bypassing the real component.
+    if (name === "common") {
+      const ActualRecordPrint = exports.RecordPrint;
+      exports.RecordPrint = (props: any) =>
+        React.createElement(
+          "RecordPrint",
+          props,
+          React.createElement(ActualRecordPrint, props),
+        );
+    }
     return exports;
   };
   const render = (Component: any, props: any) => {
@@ -668,7 +678,7 @@ describe("production inbox receipt UI", () => {
     button(output, "طلب مواد خام للأمر PO-001").props.onPress();
     expect(ui.push).not.toHaveBeenCalled();
     expect(ui.requestMaterials).not.toHaveBeenCalled();
-    button(output, "استلام أمر الإنتاج").props.onPress();
+    button(output, "تم الاستلام والموافقة").props.onPress();
     expect(ui.run).not.toHaveBeenCalled();
     button(ui.render(), "تأكيد استلام أمر الإنتاج").props.onPress();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -706,10 +716,10 @@ describe("production inbox receipt UI", () => {
     "denies receipt to an unassigned/inactive/non-production-manager actor %j",
     (actor) => {
       const ui = inbox(actor);
-      expect(button(ui.render(), "استلام أمر الإنتاج").props.disabled).toBe(
+      expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
         true,
       );
-      button(ui.render(), "استلام أمر الإنتاج").props.onPress();
+      button(ui.render(), "تم الاستلام والموافقة").props.onPress();
       expect(ui.run).not.toHaveBeenCalled();
       expect(ui.render().some((element) => element.type === "Signature")).toBe(
         false,
@@ -722,7 +732,7 @@ describe("production inbox receipt UI", () => {
       { ...manager, role: "supervisor" },
     ]) {
       const ui = inbox(actor);
-      expect(button(ui.render(), "استلام أمر الإنتاج").props.disabled).toBe(
+      expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
         false,
       );
     }
@@ -749,7 +759,7 @@ describe("production inbox receipt UI", () => {
       data: { ...current.data, sendCount: 2 },
     });
     expect(button(ui.render(), "تنفيذ الأمر PO-001").props.disabled).toBe(true);
-    expect(button(ui.render(), "استلام أمر الإنتاج")).toBeDefined();
+    expect(button(ui.render(), "تم الاستلام والموافقة")).toBeDefined();
   });
   it("blocks linked material requests if current order receipt was invalidated", async () => {
     const ui = harness(manager);
@@ -886,8 +896,8 @@ describe("production order review UI", () => {
     expect(texts(ui.render())).toContain("Shohel Rana");
     expect(texts(ui.render())).toContain("الحساب الحالي: أدمن (#1)");
     expect(texts(ui.render())).toContain("حسابك ليس المستلم المعيّن");
-    await ui.press("استلام أمر الإنتاج");
-    await ui.press("إعادة الأمر إلى المنشئ");
+    await ui.press("تم الاستلام والموافقة");
+    await ui.press("تعديل والإعادة للمرسل");
     expect(ui.run).not.toHaveBeenCalled();
     await ui.press("تغيير المستلم وإعادة إرسال الأمر");
     expect(ui.run).not.toHaveBeenCalled();
@@ -904,93 +914,286 @@ describe("production order review UI", () => {
       data: { assigneeId: 1, signature: "new-admin-signature" },
     });
     ui.props.record = (await ui.run.mock.results[0].value).record;
-    expect(button(ui.render(), "استلام أمر الإنتاج").props.disabled).toBe(
+    expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
       false,
     );
     expect(ui.run).toHaveBeenCalledOnce();
   });
-  it("sends optional receipt notes, keeps fields and signature on incomplete or rejected receipt, and permits retry", async () => {
-    const ui = card();
-    await ui.press("استلام أمر الإنتاج");
-    ui.change("Field", "ملاحظات الاستلام (اختياري)", "راجع العينة");
-    await ui.press("تأكيد استلام أمر الإنتاج");
-    expect(ui.run).not.toHaveBeenCalled();
-    ui.change("Signature", undefined, "receipt-signature");
-    ui.run.mockResolvedValueOnce({ record: order() });
-    await ui.press("تأكيد استلام أمر الإنتاج");
-    expect(ui.run.mock.calls[0][0].data).toEqual({
-      signature: "receipt-signature",
-      notes: "راجع العينة",
-    });
-    expect(texts(ui.render())).toContain("تعذر تأكيد القرار");
-    expect(control(ui.render(), "Signature").props.value).toBe(
-      "receipt-signature",
-    );
+  it("shows exactly one recipient decision in the main order card with no execution/material controls or duplicate details", async () => {
+    const ui = card(manager, order(), "orders");
+    const output = ui.render();
+    expect(button(output, "تم الاستلام والموافقة").props.disabled).toBe(false);
+    expect(button(output, "تعديل والإعادة للمرسل").props.disabled).toBe(false);
+    expect(output.filter((e) => e.type === "Card")).toHaveLength(1);
+    expect(output.some((e) => e.type === "OrderDetails")).toBe(false);
+    expect(output.some((e) => e.type === "Signature")).toBe(false);
     expect(
-      control(ui.render(), "Field", "ملاحظات الاستلام (اختياري)").props.value,
-    ).toBe("راجع العينة");
-    ui.run.mockRejectedValueOnce(new Error("تعذر الاتصال"));
-    await ui.press("تأكيد استلام أمر الإنتاج");
-    expect(control(ui.render(), "Signature").props.value).toBe(
-      "receipt-signature",
-    );
-    await ui.press("تأكيد استلام أمر الإنتاج");
-    expect(ui.run).toHaveBeenCalledTimes(3);
+      output.some(
+        (e) =>
+          e.type === "Button" && /تنفيذ الأمر|طلب مواد خام/.test(e.props.title),
+      ),
+    ).toBe(false);
+    await ui.press("تم الاستلام والموافقة");
+    expect(ui.run).not.toHaveBeenCalled();
+    expect(ui.render().filter((e) => e.type === "Signature")).toHaveLength(1);
+    expect(
+      ui
+        .render()
+        .filter(
+          (e) =>
+            e.type === "Field" &&
+            e.props.label === "ملاحظات الاستلام (اختياري)",
+        ),
+    ).toHaveLength(1);
   });
-  it("requires return reason and a signature before the API, sends reason/notes and retains the draft on missing response", async () => {
-    const ui = card();
-    await ui.press("إعادة الأمر إلى المنشئ");
-    await ui.press("تأكيد إعادة أمر الإنتاج");
-    expect(ui.run).not.toHaveBeenCalled();
-    expect(texts(ui.render())).toContain("سبب إعادة الأمر مطلوب");
-    ui.change("Field", "سبب إعادة الأمر", "  المقاس غير واضح  ");
-    ui.change("Field", "ملاحظات الإعادة (اختياري)", "راجع العميل");
-    await ui.press("تأكيد إعادة أمر الإنتاج");
-    expect(ui.run).not.toHaveBeenCalled();
-    ui.change("Signature", undefined, "return-signature");
-    ui.run.mockResolvedValueOnce(undefined);
-    await ui.press("تأكيد إعادة أمر الإنتاج");
-    expect(control(ui.render(), "Field", "سبب إعادة الأمر").props.value).toBe(
-      "  المقاس غير واضح  ",
-    );
-    expect(control(ui.render(), "Signature").props.value).toBe(
-      "return-signature",
-    );
-    await ui.press("تأكيد إعادة أمر الإنتاج");
-    expect(ui.run.mock.calls[1][0]).toMatchObject({
-      action: "order.return",
-      id: order().id,
-      version: order().version,
-      data: {
-        reason: "المقاس غير واضح",
-        notes: "راجع العميل",
-        signature: "return-signature",
-      },
-    });
-    ui.props.record = (await ui.run.mock.results[1].value).record;
-    expect(texts(ui.render())).toContain("معاد إلى منشئه للمعالجة");
-    expect(texts(ui.render())).toContain("مدير الإعادة: مدير الإنتاج");
+  it.each([
+    admin,
+    { ...manager, id: 9 },
+    { ...manager, isActive: 0 },
+    { ...manager, role: "user" },
+    { ...manager, department: "sales" },
+  ])(
+    "hides both main-card decision buttons from an unassigned or ineligible actor %j",
+    (actor) => {
+      const ui = card(actor, order(), "orders");
+      expect(
+        ui
+          .render()
+          .some(
+            (e) =>
+              e.type === "Button" &&
+              ["تم الاستلام والموافقة", "تعديل والإعادة للمرسل"].includes(
+                e.props.title,
+              ),
+          ),
+      ).toBe(false);
+      expect(ui.run).not.toHaveBeenCalled();
+    },
+  );
+  it.each([
+    { ...admin, id: manager.id },
+    { ...manager, role: "supervisor" },
+  ])(
+    "allows an assigned qualified admin or production supervisor in the main card %j",
+    (actor) => {
+      const ui = card(actor, order(), "orders");
+      expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
+        false,
+      );
+      expect(button(ui.render(), "تعديل والإعادة للمرسل").props.disabled).toBe(
+        false,
+      );
+      expect(ui.run).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["batch", "yarn_request"])(
+    "hides main-card decisions when authorized accounting contains a %s effect",
+    (kind) => {
+      const ui = card(manager, order(), "orders");
+      Object.assign(ui.props, {
+        accountingSnapshot: snapshot([
+          order(),
+          order({
+            id: "effect-1",
+            kind: kind as OpRecord["kind"],
+            data:
+              kind === "batch"
+                ? { orderId: order().id }
+                : { productionOrderId: order().id },
+          }),
+        ]),
+      });
+      expect(
+        ui
+          .render()
+          .some(
+            (e) =>
+              e.type === "Button" &&
+              ["تم الاستلام والموافقة", "تعديل والإعادة للمرسل"].includes(
+                e.props.title,
+              ),
+          ),
+      ).toBe(false);
+      expect(ui.run).not.toHaveBeenCalled();
+    },
+  );
+  it("shows the sender the current-cycle receipt status without enabling execution or decision buttons", async () => {
+    const ui = card(manager, order(), "orders");
+    await ui.press("تم الاستلام والموافقة");
+    ui.change("Signature", undefined, "signed");
+    await ui.press("تأكيد استلام أمر الإنتاج");
+    ui.props.record = (await ui.run.mock.results[0].value).record;
+    ui.setActor(admin);
+    expect(texts(ui.render())).toContain("الحالة: تم الاستلام والحفظ");
     expect(
       ui
         .render()
         .some(
           (e) =>
             e.type === "Button" &&
-            /تنفيذ الأمر|طلب مواد خام|تأكيد استلام/.test(e.props.title),
+            /تنفيذ الأمر|طلب مواد خام|تم الاستلام والموافقة|تعديل والإعادة للمرسل/.test(
+              e.props.title,
+            ),
         ),
     ).toBe(false);
+    ui.props.record = {
+      ...ui.props.record,
+      data: { ...ui.props.record.data, sendCount: 2 },
+    };
+    expect(texts(ui.render())).toContain(
+      "الحالة: مرسل — بانتظار الاستلام والموافقة",
+    );
+    expect(ui.run).toHaveBeenCalledOnce();
   });
+  it("keeps OrdersPanel separate from custody/execution, including after a successful new send", async () => {
+    const ui = harness(admin);
+    const current = order();
+    const props = {
+      snapshot: snapshot([current], [product()]),
+      run: vi.fn(),
+      busy: false,
+    };
+    const render = () => ui.render(ui.load("orders").OrdersPanel, props);
+    const forbidden = (output: React.ReactElement<any>[]) =>
+      output.filter(
+        (e) =>
+          e.type === "Button" &&
+          /عهدة الإنتاج والمواد الخام|تنفيذ الأمر|طلب مواد خام|طلب خيوط/.test(
+            e.props.title,
+          ),
+      );
+    expect(forbidden(render())).toHaveLength(0);
+    expect(button(render(), "ملف المنتجات")).toBeDefined();
+    button(render(), "أمر إنتاج جديد").props.onPress();
+    const formHost = render().find(
+      (e) => e.type === "Card" && e.props.title === "أمر إنتاج جديد",
+    )!;
+    const form = React.Children.toArray(
+      formHost.props.children,
+    )[0] as React.ReactElement<any>;
+    form.props.onSaved(current);
+    expect(forbidden(render())).toHaveLength(0);
+    expect(texts(render())).toContain(
+      "تابع الاستلام والموافقة أو ملاحظات المستلم هنا",
+    );
+    expect(
+      render().some(
+        (e) => e.type === "Card" && e.props.title === current.reference,
+      ),
+    ).toBe(true);
+    expect(
+      render().some(
+        (e) => e.type === "Card" && /أمر محوّل للإنتاج/.test(e.props.title),
+      ),
+    ).toBe(false);
+    expect(props.run).not.toHaveBeenCalled();
+  });
+  it.each(["yarn", "orders"] as const)(
+    "%s sends optional receipt notes, keeps fields and signature on incomplete or rejected receipt, and permits retry",
+    async (area) => {
+      const ui = card(manager, order(), area);
+      await ui.press("تم الاستلام والموافقة");
+      expect(ui.run).not.toHaveBeenCalled();
+      expect(ui.render().filter((e) => e.type === "Signature")).toHaveLength(1);
+      ui.change("Field", "ملاحظات الاستلام (اختياري)", "راجع العينة");
+      await ui.press("تأكيد استلام أمر الإنتاج");
+      expect(ui.run).not.toHaveBeenCalled();
+      ui.change("Signature", undefined, "receipt-signature");
+      ui.run.mockResolvedValueOnce({ record: order() });
+      await ui.press("تأكيد استلام أمر الإنتاج");
+      expect(ui.run.mock.calls[0][0].data).toEqual({
+        signature: "receipt-signature",
+        notes: "راجع العينة",
+      });
+      expect(texts(ui.render())).toContain("تعذر تأكيد القرار");
+      expect(control(ui.render(), "Signature").props.value).toBe(
+        "receipt-signature",
+      );
+      expect(
+        control(ui.render(), "Field", "ملاحظات الاستلام (اختياري)").props.value,
+      ).toBe("راجع العينة");
+      ui.run.mockRejectedValueOnce(new Error("تعذر الاتصال"));
+      await ui.press("تأكيد استلام أمر الإنتاج");
+      expect(control(ui.render(), "Signature").props.value).toBe(
+        "receipt-signature",
+      );
+      await ui.press("تأكيد استلام أمر الإنتاج");
+      expect(ui.run).toHaveBeenCalledTimes(3);
+    },
+  );
+  it.each(["yarn", "orders"] as const)(
+    "%s requires return reason and a signature before the API, sends reason/notes and retains the draft on missing response",
+    async (area) => {
+      const ui = card(manager, order(), area);
+      await ui.press("تعديل والإعادة للمرسل");
+      expect(ui.run).not.toHaveBeenCalled();
+      expect(ui.render().filter((e) => e.type === "Signature")).toHaveLength(1);
+      await ui.press("تأكيد إعادة أمر الإنتاج");
+      expect(ui.run).not.toHaveBeenCalled();
+      expect(texts(ui.render())).toContain(
+        "سبب عدم الموافقة وملاحظات التعديل مطلوب",
+      );
+      ui.change(
+        "Field",
+        "سبب عدم الموافقة وملاحظات التعديل",
+        "  المقاس غير واضح  ",
+      );
+      ui.change("Field", "ملاحظات الإعادة (اختياري)", "راجع العميل");
+      await ui.press("تأكيد إعادة أمر الإنتاج");
+      expect(ui.run).not.toHaveBeenCalled();
+      ui.change("Signature", undefined, "return-signature");
+      ui.run.mockResolvedValueOnce(undefined);
+      await ui.press("تأكيد إعادة أمر الإنتاج");
+      expect(
+        control(ui.render(), "Field", "سبب عدم الموافقة وملاحظات التعديل").props
+          .value,
+      ).toBe("  المقاس غير واضح  ");
+      expect(control(ui.render(), "Signature").props.value).toBe(
+        "return-signature",
+      );
+      expect(
+        control(ui.render(), "Field", "ملاحظات الإعادة (اختياري)").props.value,
+      ).toBe("راجع العميل");
+      await ui.press("تأكيد إعادة أمر الإنتاج");
+      expect(ui.run.mock.calls[1][0]).toMatchObject({
+        action: "order.return",
+        id: order().id,
+        version: order().version,
+        data: {
+          reason: "المقاس غير واضح",
+          notes: "راجع العميل",
+          signature: "return-signature",
+        },
+      });
+      ui.props.record = (await ui.run.mock.results[1].value).record;
+      expect(ui.props.record.status).toBe("returned");
+      expect(texts(ui.render())).toContain("تم الحفظ بدون تنفيذ");
+      expect(texts(ui.render())).toContain("معاد إلى المرسل للمعالجة");
+      expect(texts(ui.render())).toContain("مدير الإعادة: مدير الإنتاج");
+      expect(
+        ui
+          .render()
+          .some(
+            (e) =>
+              e.type === "Button" &&
+              /تنفيذ الأمر|طلب مواد خام|تأكيد استلام/.test(e.props.title),
+          ),
+      ).toBe(false);
+    },
+  );
   it("blocks receipt, return and reassignment before API when visible production effects exist", async () => {
     const ui = card();
     ui.props.snapshot.records.push(
       order({ id: "batch-1", kind: "batch", data: { orderId: order().id } }),
     );
-    expect(button(ui.render(), "استلام أمر الإنتاج").props.disabled).toBe(true);
-    expect(button(ui.render(), "إعادة الأمر إلى المنشئ").props.disabled).toBe(
+    expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
       true,
     );
-    await ui.press("استلام أمر الإنتاج");
-    await ui.press("إعادة الأمر إلى المنشئ");
+    expect(button(ui.render(), "تعديل والإعادة للمرسل").props.disabled).toBe(
+      true,
+    );
+    await ui.press("تم الاستلام والموافقة");
+    await ui.press("تعديل والإعادة للمرسل");
     expect(ui.run).not.toHaveBeenCalled();
     const owner = card(admin);
     owner.props.snapshot.records.push(
@@ -1105,11 +1308,74 @@ describe("production order review UI", () => {
         .render()
         .some((e) => e.type === "Button" && /إرسال|تنفيذ/.test(e.props.title)),
     ).toBe(false);
-    expect(control(ui.render(), "Pressable").props.disabled).toBe(true);
+    expect(ui.render().some((e) => e.type === "Pressable")).toBe(false);
+    expect(
+      ui
+        .render()
+        .some((e) => ["Field", "Signature", "Select"].includes(String(e.type))),
+    ).toBe(false);
+    expect(
+      ui
+        .render()
+        .filter((e) => e.type === "Button")
+        .map((e) => e.props.title),
+    ).toEqual(["طباعة التفاصيل", "طباعة سجل الإجراءات"]);
     expect(control(ui.render(), "RecordPrint").props.record.status).toBe(
       "filed",
     );
   });
+  it.each([admin, sales, manager])(
+    "separates final filed orders from work and exposes read-only saved cards only to the owner/admin %j",
+    (actor) => {
+      const ui = harness(actor);
+      const filed = order({
+        id: "filed-only",
+        reference: "PO-FILED",
+        status: "filed",
+        ownerId: sales.id,
+        data: { ...order().data, filingReason: "تعذر التنفيذ", filedAt: at },
+      });
+      const props = {
+        snapshot: snapshot([filed], [product()]),
+        run: vi.fn(),
+        busy: false,
+      };
+      const render = () => ui.render(ui.load("orders").OrdersPanel, props);
+      expect(
+        render().some(
+          (e) => e.type === "Card" && e.props.title === filed.reference,
+        ),
+      ).toBe(false);
+      button(render(), "الأوامر المحفوظة").props.onPress();
+      const visible = actor.id === filed.ownerId || actor.role === "admin";
+      expect(
+        render().some(
+          (e) => e.type === "Card" && e.props.title === filed.reference,
+        ),
+      ).toBe(visible);
+      expect(
+        render().some((e) =>
+          ["Pressable", "Signature", "Select"].includes(String(e.type)),
+        ),
+      ).toBe(false);
+      expect(
+        render().some(
+          (e) =>
+            e.type === "Button" &&
+            /إعادة إرسال|حفظ الطلب|تم الاستلام والموافقة|تعديل والإعادة|تنفيذ الأمر|طلب مواد/.test(
+              e.props.title,
+            ),
+        ),
+      ).toBe(false);
+      const inbox = ui.render(ui.load("yarn").YarnPanel, props);
+      expect(
+        inbox.some(
+          (e) => e.type === "Card" && /أمر محوّل للإنتاج/.test(e.props.title),
+        ),
+      ).toBe(false);
+      expect(props.run).not.toHaveBeenCalled();
+    },
+  );
   it("denies returned editing/send/file to the assignee who is not the creator or admin, even through direct callbacks", async () => {
     const ui = card(manager, returned(), "orders");
     expect(control(ui.render(), "Pressable").props.disabled).toBe(true);
@@ -1146,7 +1412,9 @@ describe("production order review UI", () => {
       busy: false,
     };
     const output = ui.render(ui.load("orders").OrdersPanel, props);
-    expect(texts(output)).toContain("متابعة المنشئ — أوامر معادة للمعالجة");
+    expect(texts(output)).toContain(
+      "متابعة المنشئ — تم الحفظ بدون تنفيذ، معاد إلى المرسل للمعالجة",
+    );
     const inbox = ui.render(ui.load("yarn").YarnPanel, props);
     expect(
       inbox.some(
@@ -1165,13 +1433,19 @@ describe("production order review UI", () => {
       },
     });
     const ui = card(manager, current);
-    expect(button(ui.render(), "استلام أمر الإنتاج").props.disabled).toBe(true);
-    expect(button(ui.render(), "إعادة الأمر إلى المنشئ").props.disabled).toBe(
+    expect(button(ui.render(), "تم الاستلام والموافقة").props.disabled).toBe(
+      true,
+    );
+    expect(button(ui.render(), "تعديل والإعادة للمرسل").props.disabled).toBe(
       false,
     );
-    await ui.press("إعادة الأمر إلى المنشئ");
+    await ui.press("تعديل والإعادة للمرسل");
     expect(button(ui.render(), "تنفيذ الأمر PO-001").props.disabled).toBe(true);
-    ui.change("Field", "سبب إعادة الأمر", "توضيح تعليمات التنفيذ");
+    ui.change(
+      "Field",
+      "سبب عدم الموافقة وملاحظات التعديل",
+      "توضيح تعليمات التنفيذ",
+    );
     ui.change("Signature", undefined, "new-return-signature");
     await ui.press("تأكيد إعادة أمر الإنتاج");
     expect(ui.run).toHaveBeenCalledOnce();
@@ -1333,7 +1607,7 @@ describe("production order full deletion UI", () => {
     );
     return { ...result, snapshot: { ...before, ...result.state } };
   }
-  it("renders fixed horizontal RTL edit/delete actions with meaningful order labels, including on small screens", () => {
+  it("composes send, print, edit and delete in one wrapping RTL bar with meaningful order labels and 44px targets", () => {
     const ui = setup(admin, true);
     const row = ui
       .render()
@@ -1346,15 +1620,40 @@ describe("production order full deletion UI", () => {
     expect(row.props.style).toMatchObject({
       direction: "rtl",
       flexDirection: "row",
-      flexWrap: "nowrap",
+      flexWrap: "wrap",
       width: "100%",
       minWidth: 0,
     });
-    const children = React.Children.toArray(row.props.children).filter(
-      React.isValidElement,
-    ) as React.ReactElement<any>[];
-    expect(children).toHaveLength(2);
-    expect(children.map((e) => e.props.title)).toEqual(["تعديل", "حذف"]);
+    const titles: string[] = [];
+    const collect = (nodes: React.ReactNode) =>
+      React.Children.forEach(nodes, (node) => {
+        if (!React.isValidElement<any>(node)) return;
+        const element = node as React.ReactElement<any>;
+        if (element.props.title) titles.push(element.props.title);
+        collect(element.props.children);
+      });
+    collect(row.props.children);
+    expect(titles).toEqual([
+      "إعادة إرسال وإشعار المستلم",
+      "طباعة التفاصيل",
+      "طباعة سجل الإجراءات",
+      "تعديل",
+      "حذف",
+    ]);
+    const item = React.Children.toArray(
+      row.props.children,
+    )[0] as React.ReactElement<any>;
+    expect(item.props.style).toMatchObject({
+      flexBasis: 120,
+      flexGrow: 1,
+      flexShrink: 1,
+      minWidth: 0,
+      minHeight: 44,
+    });
+    // At 390px even a padded card can fit at least two 120px actions plus the gap.
+    expect(
+      item.props.style.flexBasis * 2 + row.props.style.gap,
+    ).toBeLessThanOrEqual(300);
     expect(ui.action("تعديل").props.disabled).toBe(true);
     expect(ui.action("حذف").props.disabled).toBe(false);
     expect(ui.action("حذف").props.style[0]).toMatchObject({

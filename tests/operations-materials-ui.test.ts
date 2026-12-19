@@ -12,6 +12,7 @@ import * as tracking from "../shared/operations-order-tracking";
 import * as quantity from "../shared/operations-order-quantity";
 import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
+import * as orderMediaHelpers from "../shared/operations-order-media";
 import * as materials from "../shared/operations-materials";
 import * as yarnCustody from "../shared/operations-yarn-custody";
 import * as cascade from "../shared/operations-order-cascade";
@@ -117,6 +118,7 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
     "../../shared/operations-order-quantity": quantity,
     "../../shared/operations-order-receipt": receipt,
     "../../shared/operations-order-timeline": timeline,
+    "../../shared/operations-order-media": orderMediaHelpers,
     "../../shared/operations-materials": materials,
     "../../shared/operations-yarn-custody": yarnCustody,
     "../../shared/operations-order-cascade": cascade,

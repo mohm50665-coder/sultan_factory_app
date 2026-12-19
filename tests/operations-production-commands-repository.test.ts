@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { URL } from "node:url";
 import { createPool, type Pool } from "mysql2/promise";
@@ -7,7 +7,6 @@ import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { APPROVED_MACHINE_NAMES } from "../shared/operations-machines";
 import type {
   OpActor,
-  OpCommand,
   OpData,
   OpEvent,
   OpRecord,
@@ -18,7 +17,10 @@ import {
   runOperationsCommand,
   type OperationsDatabase,
 } from "../server/operations-repository";
-import { operationsCommandSchema } from "../server/operations-router";
+import { operationsCommandSchema, operationsRouter } from "../server/operations-router";
+import * as databaseModule from "../server/db";
+import type { TrpcContext } from "../server/_core/context";
+import { productionOrderUnallocatedPairs } from "../shared/operations-production-allocation";
 
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
 const admin: OpActor = {
@@ -128,6 +130,8 @@ describe.skipIf(!isolated)(
       const uri = new URL(process.env.DATABASE_URL!);
       if (!["127.0.0.1", "localhost", "[::1]"].includes(uri.hostname))
         throw new Error("Refusing non-loopback factory database");
+      if (uri.port === "3000")
+        throw new Error("Refusing preview port for isolated SQL");
       const database = `production_commands_${process.pid}_${Date.now()}`;
       const bootstrap = createPool(uri.toString());
       try {
@@ -137,6 +141,8 @@ describe.skipIf(!isolated)(
       }
       uri.pathname = `/${database}`;
       pool = createPool({ uri: uri.toString(), timezone: "Z" });
+      // No storage/Forge/network traffic: private file metadata is an isolated SQL double.
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("External fetch forbidden in allocation SQL tests"));
       const schema = readFileSync(
         new URL("../scripts/operations-test-schema.sql", import.meta.url),
         "utf8",
@@ -173,6 +179,8 @@ describe.skipIf(!isolated)(
           ],
         );
       db = drizzle(pool) as unknown as OperationsDatabase;
+      // Exercise the actual protected router/repository against this per-suite SQL database.
+      vi.spyOn(databaseModule, "getDb").mockResolvedValue(db as unknown as NonNullable<Awaited<ReturnType<typeof databaseModule.getDb>>>);
       await ensureOperationsSchema(db);
       await pool.query(
         "CREATE TABLE op_files (file_key VARCHAR(255) PRIMARY KEY, owner_id INT NOT NULL, name VARCHAR(255) NOT NULL, mime VARCHAR(60) NOT NULL, byte_count INT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX(owner_id))",
@@ -199,9 +207,11 @@ describe.skipIf(!isolated)(
     });
     afterAll(async () => {
       await pool?.end();
+      vi.restoreAllMocks();
     });
 
     const snapshot = () => getOperationsSnapshot(admin, db);
+    const api = (actor = director) => operationsRouter.createCaller({ user: actor } as TrpcContext);
     async function current(id: string): Promise<OpRecord> {
       const state = await snapshot();
       const row = [...state.records, ...(state.productCatalog ?? [])].find(
@@ -215,13 +225,13 @@ describe.skipIf(!isolated)(
       data: OpData = {},
       row?: OpRecord,
       key = `production-db-${++sequence}`,
-    ): OpCommand {
+    ) {
       return operationsCommandSchema.parse({
         key,
         action,
         data,
         ...(row ? { id: row.id, version: row.version } : {}),
-      }) as OpCommand;
+      });
     }
     async function run(
       action: string,
@@ -236,8 +246,8 @@ describe.skipIf(!isolated)(
         database,
       );
     }
-    async function setup() {
-      const order = (await run("order.submit", orderData())).record!;
+    async function setup(pairs = 24) {
+      const order = (await run("order.submit", { ...orderData(), pairs })).record!;
       await run("order.receive", { signature }, order.id, director);
       const machines: OpRecord[] = [];
       for (const name of ["RS1", "RS2"])
@@ -249,6 +259,7 @@ describe.skipIf(!isolated)(
           "batch.startGroup",
           {
             machineIds: machines.map((machine) => machine.id),
+            machineAllocations: machines.map((machine) => ({ machineId: machine.id, plannedPairs: pairs / 2 })),
             shiftId: shift.id,
             products: [{ orderId: order.id }],
             signature,
@@ -352,6 +363,8 @@ describe.skipIf(!isolated)(
             machineId: f.machines[index].id,
             shiftId: f.shift.id,
             orderId: f.order.id,
+            plannedPairs: 12,
+            productionAllocationVersion: 1,
             orderNumber: f.order.reference,
             orderDate: f.order.createdAt,
             firstPairs: 0,
@@ -393,7 +406,13 @@ describe.skipIf(!isolated)(
       const before = await persistedState();
       await expect(
         runOperationsCommand(
-          f.group({ machineIds: [f.machines[0].id, "missing-machine"] }),
+          f.group({
+            machineIds: [f.machines[0].id, "missing-machine"],
+            machineAllocations: [
+              { machineId: f.machines[0].id, plannedPairs: 12 },
+              { machineId: "missing-machine", plannedPairs: 12 },
+            ],
+          }),
           director,
           db,
         ),
@@ -425,6 +444,7 @@ describe.skipIf(!isolated)(
               .value as OpEvent
           ).key;
         expect(await persistedState()).toEqual(before);
+        expect(productionOrderUnallocatedPairs((await snapshot()).records, f.order)).toBe(24);
       }
       const committed = await runOperationsCommand(root, director, db);
       expect(committed.records).toHaveLength(2);
@@ -433,6 +453,10 @@ describe.skipIf(!isolated)(
           (event) => event.key === observedChildKey,
         ),
       ).toBe(true);
+      expect(productionOrderUnallocatedPairs((await snapshot()).records, f.order)).toBe(0);
+      const afterCommit = await persistedState();
+      expect((await api().command(root)).idempotent).toBe(true);
+      expect(await persistedState()).toEqual(afterCommit);
     });
 
     it("serializes concurrent root retries into only two batches and returns both persisted records without writes on retry", async () => {
@@ -462,6 +486,149 @@ describe.skipIf(!isolated)(
       expect(new Set(state.events.map((event) => event.key)).size).toBe(
         state.events.length,
       );
+    });
+
+    it("serializes competing allocation roots through the API and reserves each machine only once", async () => {
+      const f = await setup(36);
+      const data = { machineAllocations: [
+        { machineId: f.machines[0].id, plannedPairs: 14 },
+        { machineId: f.machines[1].id, plannedPairs: 22 },
+      ] };
+      const roots = [f.group(data), f.group(data)];
+      const results = await Promise.allSettled(roots.map((root) => api().command(root)));
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+      const winner = results.findIndex((result) => result.status === "fulfilled");
+      const state = await snapshot();
+      const batches = state.records.filter((row) => row.kind === "batch");
+      expect(batches.map((row) => row.data.plannedPairs).sort((a, b) => a - b)).toEqual([14, 22]);
+      expect(batches.every((row) => row.data.productionAllocationVersion === 1)).toBe(true);
+      expect(productionOrderUnallocatedPairs(state.records, await current(f.order.id))).toBe(0);
+      expect(state.events.filter((event) => event.action === "batch.startGroup")).toHaveLength(1);
+      const beforeRetry = await persistedState();
+      expect((await api().command(roots[winner])).idempotent).toBe(true);
+      expect(await persistedState()).toEqual(beforeRetry);
+      await expect(api().command(command("batch.start", {
+        orderId: f.order.id, machineId: f.machines[0].id, shiftId: f.shift.id, signature,
+        plannedPairs: 1, productionAllocationVersion: 1, compoundKey: "forged-root",
+        productionCompoundRoot: "forged-root",
+      }))).rejects.toThrow("متبقية");
+      expect(await persistedState()).toEqual(beforeRetry);
+      await unchangedLegacy();
+    });
+
+    it("rejects invalid allocations and quota edits through the API with every SQL table unchanged", async () => {
+      const f = await setup();
+      const before = await persistedState();
+      for (const plannedPairs of [0, -1, 1.1, "12", null, 11, 13]) {
+        await expect(api().command(f.group({ machineAllocations: [
+          { machineId: f.machines[0].id, plannedPairs },
+          { machineId: f.machines[1].id, plannedPairs: 12 },
+        ] }))).rejects.toThrow();
+        expect(await persistedState()).toEqual(before);
+      }
+      await expect(api().command(command("batch.start", {
+        orderId: f.order.id, machineId: f.machines[0].id, shiftId: f.shift.id,
+        plannedPairs: 12, signature, compoundKey: "forged", productionCompoundRoot: "forged",
+      }))).rejects.toThrow("كامل");
+      expect(await persistedState()).toEqual(before);
+      const batch = (await f.start()).records![0];
+      const running = await persistedState();
+      for (const action of ["batch.finish", "batch.finishAndSend"]) {
+        for (const firstPairs of [10, 12]) {
+          await expect(api().command(command(action, finishData(firstPairs, 1), batch))).rejects.toThrow("حصة");
+          expect(await persistedState()).toEqual(running);
+        }
+        for (const patch of [{ plannedPairs: 11 }, { plannedPairs: null }, { productionAllocationVersion: 0 }, { productionAllocationVersion: null }]) {
+          await expect(api().command(command(action, { ...finishData(), ...patch }, batch))).rejects.toThrow("ثابتة");
+          expect(await persistedState()).toEqual(running);
+        }
+      }
+      const finished = await api().command(command("batch.finish", finishData(), batch));
+      expect(finished.record).toMatchObject({ status: "finished", data: { plannedPairs: 12, productionAllocationVersion: 1 } });
+      const beforeSend = await persistedState();
+      await expect(api().command(command("batch.send", { signature, receiverId: rosso.id, plannedPairs: 11 }, finished.record))).rejects.toThrow("ثابتة");
+      expect(await persistedState()).toEqual(beforeSend);
+      // Corrupt persisted output must not bypass equality merely by using the separate send route.
+      const corrupt = structuredClone(finished.record!);
+      corrupt.data.firstPairs = 10;
+      await pool.query("UPDATE op_documents SET document=? WHERE id=?", [JSON.stringify(corrupt), corrupt.id]);
+      const corruptState = await persistedState();
+      await expect(api().command(command("batch.send", { signature, receiverId: rosso.id }, corrupt))).rejects.toThrow("حصة");
+      expect(await persistedState()).toEqual(corruptState);
+    });
+
+    it("keeps unknown legacy quota null on reads and new API starts, then reserves only the signed actual remainder", async () => {
+      const f = await setup();
+      const old = (await run("batch.start", {
+        orderId: f.order.id, machineId: f.machines[0].id, shiftId: f.shift.id, signature,
+      }, undefined, director)).record!;
+      // Represent genuine pre-allocation history only in this suite's synthetic ledger.
+      delete old.data.plannedPairs;
+      delete old.data.productionAllocationVersion;
+      await pool.query("UPDATE op_documents SET document=? WHERE id=?", [JSON.stringify(old), old.id]);
+      const before = await persistedState();
+      const state = await snapshot();
+      expect(productionOrderUnallocatedPairs(state.records, f.order)).toBeNull();
+      expect((await current(old.id)).data.plannedPairs).toBeUndefined();
+      expect(await persistedState()).toEqual(before);
+      for (const root of [f.group(), command("batch.start", {
+        orderId: f.order.id, machineId: f.machines[1].id, shiftId: f.shift.id, signature,
+      })]) {
+        await expect(api().command(root)).rejects.toMatchObject({ code: "CONFLICT" });
+        expect(await persistedState()).toEqual(before);
+      }
+      await expect(api().command(command("batch.finish", { ...finishData(9, 1), signature: "" }, old))).rejects.toThrow("التوقيع");
+      expect(await persistedState()).toEqual(before);
+      const finished = await api().command(command("batch.finish", { ...finishData(9, 1), yarnUsedGrams: 500 }, old));
+      expect(finished.record).toMatchObject({ status: "finished", data: { firstPairs: 9, secondPairs: 1, yarnUsedGrams: 500 } });
+      expect(finished.record!.data.plannedPairs).toBeUndefined();
+      expect(finished.record!.data.productionAllocationVersion).toBeUndefined();
+      expect(productionOrderUnallocatedPairs((await snapshot()).records, f.order)).toBe(14);
+      const remaining = await api().command(f.group({ machineAllocations: [
+        { machineId: f.machines[0].id, plannedPairs: 6 },
+        { machineId: f.machines[1].id, plannedPairs: 8 },
+      ] }));
+      expect(remaining.records?.map((row) => row.data.plannedPairs)).toEqual([6, 8]);
+      expect(productionOrderUnallocatedPairs((await snapshot()).records, f.order)).toBe(0);
+      expect((await current(old.id)).data.plannedPairs).toBeUndefined();
+      await api().command(command("batch.send", { signature, receiverId: rosso.id }, finished.record));
+      expect((await snapshot()).records.filter((row) => row.kind === "stage")).toHaveLength(1);
+      await unchangedLegacy();
+    });
+
+    it("finishes and transfers 14 then 22 independently through the API with stable quotas and exactly two Rosso custodies", async () => {
+      const f = await setup(36);
+      const started = await api().command(f.group({ machineAllocations: [
+        { machineId: f.machines[0].id, plannedPairs: 14 },
+        { machineId: f.machines[1].id, plannedPairs: 22 },
+      ] }));
+      const [first, second] = started.records!;
+      const firstRoot = command("batch.finishAndSend", finishData(13, 1), first);
+      const done = await api().command(firstRoot);
+      expect(done.record).toMatchObject({ status: "sent", data: {
+        plannedPairs: 14, productionAllocationVersion: 1, firstPairs: 13, secondPairs: 1, yarnUsedGrams: 145,
+      } });
+      expect(await current(second.id)).toEqual(second);
+      expect((await snapshot()).records.filter((row) => row.kind === "stage")).toHaveLength(1);
+      const master = await current(second.data.productId);
+      const secondRoot = command("batch.finishAndSend", {
+        ...finishData(21, 1), reviewedTechnicalProductVersion: master.version,
+      }, second);
+      const final = await api().command(secondRoot);
+      expect(final.record).toMatchObject({ status: "sent", data: {
+        plannedPairs: 22, productionAllocationVersion: 1, firstPairs: 21, secondPairs: 1, yarnUsedGrams: 225,
+      } });
+      const state = await snapshot();
+      expect(state.records.filter((row) => row.kind === "stage")).toHaveLength(2);
+      expect(state.records.filter((row) => row.kind === "batch").reduce((sum, row) => sum + row.data.firstPairs + row.data.secondPairs, 0)).toBe(36);
+      expect(await current(f.order.id)).toEqual(f.order);
+      expect(state.movements).toEqual([]);
+      const beforeRetry = await persistedState();
+      for (const root of [firstRoot, secondRoot])
+        expect((await api().command(root)).idempotent).toBe(true);
+      expect(await persistedState()).toEqual(beforeRetry);
+      await unchangedLegacy();
     });
 
     it("persists canonical 125 grams instead of fake 999, one pending Rosso stage, profile and immutable history/times", async () => {
@@ -616,6 +783,7 @@ describe.skipIf(!isolated)(
     it("rolls back master/batch/stage/events when the stage document or stage event fails after partial persistence", async () => {
       const f = await setup();
       const batch = (await f.start()).records![0];
+      const root = command("batch.finishAndSend", finishData(), batch);
       const before = await persistedState();
       for (const kind of ["document", "event"] as const) {
         const injected = fault(
@@ -627,7 +795,7 @@ describe.skipIf(!isolated)(
         );
         await expect(
           runOperationsCommand(
-            command("batch.finishAndSend", finishData(), batch),
+            root,
             director,
             injected.database,
           ),
@@ -658,10 +826,16 @@ describe.skipIf(!isolated)(
         expect(await persistedState()).toEqual(before);
         expect(await current(batch.id)).toEqual(batch);
       }
-      expect(
-        (await run("batch.finishAndSend", finishData(), batch.id, director))
-          .record?.status,
-      ).toBe("sent");
+      expect((await api().command(root)).record).toMatchObject({
+        status: "sent", data: { plannedPairs: 12, productionAllocationVersion: 1 },
+      });
+      const committed = await persistedState();
+      expect((await api().command(root)).idempotent).toBe(true);
+      expect(await persistedState()).toEqual(committed);
+      const state = await snapshot();
+      expect(state.records.filter((row) => row.kind === "stage")).toHaveLength(1);
+      expect(state.events.filter((event) => event.key === root.key)).toHaveLength(1);
+      expect(productionOrderUnallocatedPairs(state.records, f.order)).toBe(0);
     });
 
     it("allows only one concurrent finish on the same batch even with different root nonces", async () => {
@@ -932,6 +1106,10 @@ describe.skipIf(!isolated)(
     it("preserves the separate legacy finish/send flow with explicitly supplied legacy yarn usage", async () => {
       const f = await setup();
       const batch = (await f.start()).records![0];
+      // Persist a pre-allocation batch explicitly; reads must not assign it a quota.
+      delete batch.data.plannedPairs;
+      delete batch.data.productionAllocationVersion;
+      await pool.query("UPDATE op_documents SET document=? WHERE id=?", [JSON.stringify(batch), batch.id]);
       const finished = await run(
         "batch.finish",
         { ...finishData(), yarnUsedGrams: 500 },

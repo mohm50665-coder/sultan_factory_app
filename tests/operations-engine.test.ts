@@ -109,7 +109,7 @@ function setupBatch(
 ) {
   const machine = h.run("machine.save", { name: "M1" }),
     shift = h.run("shift.save", { name: "وردية 1" });
-  const order = h.run("order.save", orderData(type), undefined, production);
+  const order = h.run("order.save", orderData(type, first + second), undefined, production);
   h.run(
     "order.send",
     { signature, assigneeId: production.id },
@@ -692,12 +692,12 @@ describe("operations engine", () => {
   it("limits only concurrently running products for a machine/shift and releases completed capacity", () => {
     const h = harness(),
       machine = h.run("machine.save", { name: "M" }),
-      shift = h.run("shift.save", { name: "S" }),
-      order = h.run("order.save", orderData());
-    h.run("order.send", { signature, assigneeId: admin.id }, order);
-    h.run("order.receive", { signature }, order);
-    const start = () =>
-      h.run("batch.start", {
+      shift = h.run("shift.save", { name: "S" });
+    const start = () => {
+      const order = h.run("order.save", orderData("رياضي", 1));
+      h.run("order.send", { signature, assigneeId: admin.id }, order);
+      h.run("order.receive", { signature }, order);
+      return h.run("batch.start", {
         machineId: machine.id,
         shiftId: shift.id,
         orderId: order.id,
@@ -709,6 +709,7 @@ describe("operations engine", () => {
         barcode: "fake",
         signature,
       });
+    };
     const running = Array.from({ length: 5 }, start);
     expect(() => start()).toThrow();
     expect(running[0].data.startedAt).toBe(now.toISOString());
@@ -741,7 +742,7 @@ describe("operations engine", () => {
       shift = h.run("shift.save", { name: "S" });
     let sixth: OpRecord | undefined;
     for (let i = 0; i < 6; i++) {
-      const order = h.run("order.save", { ...orderData(), name: `منتج-${i}` });
+      const order = h.run("order.save", { ...orderData("رياضي", 1), name: `منتج-${i}` });
       h.run("order.send", { signature, assigneeId: admin.id }, order);
       h.run("order.receive", { signature }, order);
       if (i === 5) {
@@ -797,7 +798,7 @@ describe("operations engine", () => {
     const h = harness(),
       machine = h.run("machine.save", { name: "M" }),
       shift = h.run("shift.save", { name: "S" }),
-      order = h.run("order.save", orderData());
+      order = h.run("order.save", orderData("رياضي", 10));
     h.run("order.send", { signature, assigneeId: admin.id }, order);
     h.run("order.receive", { signature }, order);
     const batch = h.run("batch.start", {
@@ -1654,7 +1655,7 @@ describe("confirmed correction and identity acceptance", () => {
   });
   it("safely amends future order/yarn quantities while preserving old production, issued and received effects", () => {
     const h = harness(),
-      batch = setupBatch(h),
+      batch = setupBatch(h, "رياضي", 994, 6),
       order = h.state.records.find((r) => r.id === batch.data.orderId)!;
     const correction = h.run(
       "record.correct",

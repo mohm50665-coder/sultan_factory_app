@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { applyCommand, visibleState } from "../shared/operations-engine";
 import { EMPTY_OP_STATE, type OpActor, type OpCommand, type OpData, type OpRecord, type OpState } from "../shared/operations-model";
 import { orderReceiptIsCurrent } from "../shared/operations-order-receipt";
+import { orderLifecycleStatusLabel } from "../shared/operations-order-timeline";
 import { operationsCommandSchema } from "../server/operations-router";
 
 const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
@@ -201,5 +202,40 @@ describe("production order review contract and pure reducer", () => {
   it("lets the admin file the returned order without claiming to be its assigned director", () => {
     const h = harness(); h.returnOrder();
     expect(h.run("order.file", { reason: "تعذر التنفيذ", signature }, h.order.id, admin).data.filedBy).toBe(admin.id);
+  });
+
+  it("shows the assigned recipient's actual decision to the sender without renaming stored workflow states", () => {
+    const h = harness();
+    const senderLabel = () => {
+      const row = visibleState(h.state, owner).records.find(item => item.id === h.order.id)!;
+      return orderLifecycleStatusLabel(row.status, row.data);
+    };
+    expect(senderLabel()).toBe("مرسل — بانتظار الاستلام والموافقة");
+    h.run("order.receive", { signature, notes: "مناسب وتمت الموافقة" }, h.order.id, director);
+    expect(senderLabel()).toBe("تم الاستلام والحفظ");
+    expect(h.current(h.order.id).status).toBe("sent");
+    const acceptedHistory = structuredClone(h.state.events);
+    h.returnOrder({ reason: "يلزم تعديل التصميم", notes: "راجع موضع الشعار" });
+    expect(senderLabel()).toBe("تم الحفظ بدون تنفيذ");
+    expect(h.current(h.order.id).status).toBe("returned");
+    expect(h.current(h.order.id).data).toMatchObject({ returnPending: true, returnReason: "يلزم تعديل التصميم", returnNotes: "راجع موضع الشعار", returnedTo: owner.id });
+    expect(() => h.start()).toThrow();
+    expect(h.state.events.slice(0, acceptedHistory.length)).toEqual(acceptedHistory);
+    expect(h.state.movements).toEqual([]);
+    h.run("order.send", { signature: newSignature, resolutionNotes: "تعديل موضع الشعار" }, h.order.id);
+    expect(senderLabel()).toBe("مرسل — بانتظار الاستلام والموافقة");
+    h.run("order.receive", { signature: newSignature }, h.order.id, director);
+    expect(senderLabel()).toBe("تم الاستلام والحفظ");
+  });
+
+  it("never labels a prior dispatch receipt as acceptance of a new dispatch", () => {
+    const h = harness();
+    const accepted = h.run("order.receive", { signature }, h.order.id, director);
+    const oldData = { ...accepted.data, sendCount: accepted.data.sendCount + 1 };
+    expect(orderLifecycleStatusLabel("sent", oldData)).toBe("مرسل — بانتظار الاستلام والموافقة");
+    expect(orderLifecycleStatusLabel("sent")).toBe("مرسل — بانتظار الاستلام والموافقة");
+    expect(orderLifecycleStatusLabel("returned", accepted.data)).toBe("تم الحفظ بدون تنفيذ");
+    expect(orderLifecycleStatusLabel("filed", accepted.data)).toBe("محفوظ دون تنفيذ");
+    expect(orderLifecycleStatusLabel("completed", accepted.data)).toBe("منتهي");
   });
 });

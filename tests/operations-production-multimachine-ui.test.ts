@@ -17,6 +17,8 @@ import * as products from "../shared/operations-products";
 import * as calculations from "../shared/operations-production-calculations";
 import * as orderQuantity from "../shared/operations-order-quantity";
 import * as custody from "../shared/operations-yarn-custody";
+import * as orderMedia from "../shared/operations-order-media";
+import * as allocation from "../shared/operations-production-allocation";
 import type {
   OpActor,
   OpCommand,
@@ -176,6 +178,8 @@ function harness(actor: OpActor = admin) {
     "../../shared/operations-production-calculations": calculations,
     "../../shared/operations-order-quantity": orderQuantity,
     "../../shared/operations-yarn-custody": custody,
+    "../../shared/operations-order-media": orderMedia,
+    "../../shared/operations-production-allocation": allocation,
     "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
     "../operations-ui": { ...controls, printRecords: vi.fn() },
@@ -301,7 +305,15 @@ function startForm(extra: OpRecord[] = [], actor = admin) {
         make(
           `${machineId}:${product.orderId}`,
           "batch",
-          { ...product, machineId, shiftId: command.data.shiftId },
+          {
+            ...product,
+            machineId,
+            shiftId: command.data.shiftId,
+            productionAllocationVersion: 1,
+            plannedPairs: command.data.machineAllocations.find(
+              (row: any) => row.machineId === machineId,
+            ).plannedPairs,
+          },
           "running",
         ),
       ),
@@ -339,16 +351,30 @@ function startForm(extra: OpRecord[] = [], actor = admin) {
   };
   const select = (...names: string[]) =>
     names.forEach((name) => checkbox(render(), name).props.onPress());
-  const submit = async () => {
+  const review = async () => {
     button(render(), "بدء المنتجات المحددة الآن").props.onPress();
     await tick();
   };
-  const ready = () => {
+  const submit = async () => {
+    const title = render().some(
+      (element) => element.props.title === "تأكيد بدء المكائن بالحصص المحددة",
+    )
+      ? "تأكيد بدء المكائن بالحصص المحددة"
+      : "بدء المنتجات المحددة الآن";
+    button(render(), title).props.onPress();
+    await tick();
+  };
+  const ready = async () => {
     select("RS2", "RS10", "RB1");
     change("Select", "الوردية", shift.id);
-    change("Signature", undefined, "signed");
+    ["RS2", "RS10", "RB1"].forEach((name) =>
+      change("Field", `حصة الماكينة ${name} (زوج)`, "40"),
+    );
+    await review();
+    if (render().some((element) => element.type === "Signature"))
+      change("Signature", undefined, "signed");
   };
-  return { ui, run, props, render, change, select, submit, ready };
+  return { ui, run, props, render, change, select, review, submit, ready };
 }
 function finishForm(current = running(), extra: OpRecord[] = []) {
   const ui = harness();
@@ -461,7 +487,7 @@ describe("registered machine helper and multi-machine actual UI", () => {
     expect(sorted[6]).toBe(rows[7]);
     expect(rows).toEqual(original);
   });
-  it("renders registered-only horizontal wrapped RTL checkboxes with LTR codes, selects three, and starts the entire 3x2 matrix in one API call", async () => {
+  it("renders registered-only horizontal wrapped RTL checkboxes with LTR codes and starts one order on all three machines in one API call", async () => {
     const form = startForm([order("order-2", "منتج ثان")]);
     expect(
       form
@@ -499,10 +525,26 @@ describe("registered machine helper and multi-machine actual UI", () => {
     ).toBe("ltr");
     expect(checkbox(form.render(), "RS2").props["aria-checked"]).toBe(false);
     expect(checkbox(form.render(), "RS2").props["aria-disabled"]).toBe(false);
-    form.ready();
+    await form.ready();
     expect(checkbox(form.render(), "RS2").props["aria-checked"]).toBe(true);
-    button(form.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
-    form.change("Select", "أمر الإنتاج", "order-2", 1);
+    expect(
+      form
+        .render()
+        .some((element) => element.props.title === "إضافة منتج للتشغيل نفسه"),
+    ).toBe(false);
+    expect(
+      form
+        .render()
+        .filter(
+          (element) =>
+            element.type === "Select" && element.props.label === "أمر الإنتاج",
+        ),
+    ).toHaveLength(1);
+    form.change("Select", "أمر الإنتاج", "order-2");
+    ["RS2", "RS10", "RB1"].forEach((name) =>
+      form.change("Field", `حصة الماكينة ${name} (زوج)`, "40"),
+    );
+    await form.review();
     form.change("Signature", undefined, "signed-last");
     const before = form.render();
     expect(
@@ -514,7 +556,7 @@ describe("registered machine helper and multi-machine actual UI", () => {
       before.findIndex(
         (element) =>
           element.type === "Button" &&
-          element.props.title === "بدء المنتجات المحددة الآن",
+          element.props.title === "تأكيد بدء المكائن بالحصص المحددة",
       ),
     ).toBeGreaterThan(
       before.findIndex((element) => element.type === "Signature"),
@@ -528,20 +570,22 @@ describe("registered machine helper and multi-machine actual UI", () => {
       data: {
         machineIds: ["machine-RS2", "machine-RS10", "machine-RB1"],
         shiftId: shift.id,
-        products: [{ orderId: "order-1" }, { orderId: "order-2" }],
+        products: [{ orderId: "order-2" }],
         signature: "signed-last",
         attachments: [],
       },
     });
     expect(form.run.mock.calls[0][0].data).not.toHaveProperty("pairs");
-    expect(control(form.render(), "Signature").props.value).toBe("");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
     expect(control(form.render(), "Select", "أمر الإنتاج").props.value).toBe(
       "",
     );
   });
   it("allows one order across three machines without multiplying the requested quantity", async () => {
     const form = startForm();
-    form.ready();
+    await form.ready();
     await form.submit();
     expect(form.run).toHaveBeenCalledOnce();
     expect(form.run.mock.calls[0][0].data.products).toEqual([
@@ -567,7 +611,7 @@ describe("registered machine helper and multi-machine actual UI", () => {
       ),
     );
     const form = startForm(active);
-    form.ready();
+    await form.ready();
     await form.submit();
     expect(form.run).not.toHaveBeenCalled();
     expect(notices(form.render())).toContain(
@@ -576,10 +620,10 @@ describe("registered machine helper and multi-machine actual UI", () => {
     expect(control(form.render(), "Select", "أمر الإنتاج").props.value).toBe(
       "order-1",
     );
-    expect(control(form.render(), "Signature").props.value).toBe("signed");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
     const other = startForm();
-    for (let i = 1; i < 5; i++)
-      button(other.render(), "إضافة منتج للتشغيل نفسه").props.onPress();
     expect(
       other
         .render()
@@ -587,16 +631,18 @@ describe("registered machine helper and multi-machine actual UI", () => {
           (element) =>
             element.type === "Select" && element.props.label === "أمر الإنتاج",
         ),
-    ).toHaveLength(5);
+    ).toHaveLength(1);
     expect(
-      button(other.render(), "إضافة منتج للتشغيل نفسه").props.disabled,
-    ).toBe(true);
+      other
+        .render()
+        .some((element) => element.props.title === "إضافة منتج للتشغيل نفسه"),
+    ).toBe(false);
   });
   it.each([undefined, {}, { record: running() }, { records: [running()] }])(
     "retains all fields and signature on incomplete group response %j",
     async (response) => {
       const form = startForm();
-      form.ready();
+      await form.ready();
       form.run.mockImplementation(async () => response);
       await form.submit();
       expect(form.run).toHaveBeenCalledOnce();
@@ -612,7 +658,7 @@ describe("registered machine helper and multi-machine actual UI", () => {
   );
   it("retains inputs on a thrown group failure and locks rapid double presses through actual useAction", async () => {
     const form = startForm();
-    form.ready();
+    await form.ready();
     let release!: () => void;
     form.run.mockImplementation(async () => {
       await new Promise<void>((resolve) => {
@@ -620,8 +666,8 @@ describe("registered machine helper and multi-machine actual UI", () => {
       });
       throw new Error("تعذر البدء الذري");
     });
-    const press = button(form.render(), "بدء المنتجات المحددة الآن").props
-      .onPress;
+    const press = button(form.render(), "تأكيد بدء المكائن بالحصص المحددة")
+      .props.onPress;
     press();
     press();
     expect(form.run).toHaveBeenCalledOnce();
@@ -671,8 +717,10 @@ describe("registered machine helper and multi-machine actual UI", () => {
         "عهدة خيوط مستلمة مرتبطة",
       ).props.options.map((option: any) => option.value),
     ).toEqual(["", "raw-received", "legacy-received"]);
-    form.ready();
+    await form.ready();
     form.change("Select", "عهدة خيوط مستلمة مرتبطة", "raw-received");
+    await form.review();
+    form.change("Signature", undefined, "signed");
     await form.submit();
     expect(form.run.mock.calls[0][0].data.products[0]).toEqual({
       orderId: "order-1",
@@ -1277,7 +1325,7 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
       attachments: [expect.anything(), actualImage],
     });
   });
-  it("reuses an authorized order raster image without a second upload and never substitutes its PDF", async () => {
+  it("shows the original separately and requires an execution upload instead of selecting the order attachment", async () => {
     const form = finishForm(running({ image: "", attachments: [] }));
     const currentOrder = form.props.snapshot.records.find(
       (item) => item.kind === "production_order",
@@ -1289,7 +1337,13 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     expect(
       control(form.render(), "Select", "صورة المنتج الفعلية من المرفقات الخاصة")
         .props.value,
-    ).toBe(actualImage.key);
+    ).toBe("");
+    expect(text(form.render())).toContain("صورة أمر الإنتاج الأصلية");
+    expect(control(form.render(), "Attachments").props.value).toEqual([]);
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("صورة المنتج الفعلية مطلوبة");
+    form.change("Attachments", undefined, [actualImage]);
     await form.open();
     form.change("Select", "موظف الروسو المستلم", "8");
     form.sign();
@@ -1459,6 +1513,14 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     ];
     form.select(...machines.APPROVED_MACHINE_NAMES, "خاص29");
     form.change("Select", "الوردية", shift.id);
+    [...machines.APPROVED_MACHINE_NAMES, "خاص29"].forEach((name, index) =>
+      form.change(
+        "Field",
+        `حصة الماكينة ${name} (زوج)`,
+        index === 0 ? "92" : "1",
+      ),
+    );
+    await form.review();
     form.change("Signature", undefined, "signed");
     expect(text(form.render())).toContain("عدد المكائن المختارة: 29");
     expect(form.run).not.toHaveBeenCalled();
@@ -1532,5 +1594,345 @@ describe("full accounting snapshot versus filtered production work lists", () =>
       props.snapshot.records.some((item) => item.id === hiddenExecuted.id),
     ).toBe(false);
     expect(form.run).not.toHaveBeenCalled();
+  });
+});
+
+// This suite expands the existing VM renderer: BatchStart/BatchCard, useAction and
+// the imported allocation module all execute their real implementation. Only the
+// transport boundary returns acknowledgements, as in the preceding UI suites.
+describe("documented machine allocations in the actual React UI", () => {
+  const allocatedStart = (previous: OpRecord[] = []) => {
+    const form = startForm();
+    const currentOrder = order();
+    currentOrder.data.pairs = 36;
+    form.props.snapshot.records = [
+      currentOrder,
+      machine("RS1"),
+      machine("RS2"),
+      shift,
+      ...previous,
+    ];
+    return form;
+  };
+  const box = (elements: Elements, label: string) => {
+    const found = elements.find(
+      (element) =>
+        element.type === "View" && element.props.accessibilityLabel === label,
+    );
+    expect(found, label).toBeDefined();
+    return flatten(found!.props.children);
+  };
+  const allocate = (form: ReturnType<typeof allocatedStart>, first = "14", second = "22") => {
+    form.select("RS1", "RS2");
+    form.change("Select", "الوردية", shift.id);
+    form.change("Field", "حصة الماكينة RS1 (زوج)", first);
+    form.change("Field", "حصة الماكينة RS2 (زوج)", second);
+  };
+  const fixedBatch = (data: Record<string, any> = {}, status = "running") =>
+    running({ productionAllocationVersion: 1, plannedPairs: 14, ...data }, status);
+
+  it("reviews 14/22 for 36 without any API, requires a signature, then starts exactly those shares once", async () => {
+    const form = allocatedStart();
+    allocate(form);
+    expect(box(form.render(), "المطلوب للأمر (زوج)")).toContain("36");
+    expect(box(form.render(), "إجمالي الموزع (زوج)")).toContain("36");
+    expect(box(form.render(), "الفرق: الموزع − المتبقي (زوج)")).toContain("0");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    await form.review();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("RS1: 14 زوج، RS2: 22 زوج");
+    const reviewed = form.render();
+    expect(reviewed.findIndex((element) => element.type === "Signature")).toBeGreaterThan(
+      reviewed.findIndex((element) => element.type === "Attachments"),
+    );
+    await form.submit();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("التوقيع مطلوب");
+    form.change("Signature", undefined, "signed-allocation");
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      action: "batch.startGroup",
+      data: {
+        machineIds: ["machine-RS1", "machine-RS2"],
+        machineAllocations: [
+          { machineId: "machine-RS1", plannedPairs: 14 },
+          { machineId: "machine-RS2", plannedPairs: 22 },
+        ],
+        products: [{ orderId: "order-1" }],
+        signature: "signed-allocation",
+      },
+    });
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("pairs");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+  });
+
+  it.each([
+    ["14", "21", "35", "-1"],
+    ["14", "23", "37", "1"],
+    ["14", "", "غير صالح أو غير مكتمل", "غير محسوب"],
+    ["0", "36", "غير صالح أو غير مكتمل", "غير محسوب"],
+    ["-1", "37", "غير صالح أو غير مكتمل", "غير محسوب"],
+    ["14.5", "21.5", "غير صالح أو غير مكتمل", "غير محسوب"],
+  ])("blocks invalid shares %s/%s before review, signature or API and preserves input", async (first, second, total, difference) => {
+    const form = allocatedStart();
+    allocate(form, first, second);
+    await form.review();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe(first);
+    expect(control(form.render(), "Field", "حصة الماكينة RS2 (زوج)").props.value).toBe(second);
+    expect(notices(form.render())).toContain(`إجمالي الموزع ${total}`);
+    expect(notices(form.render())).toContain(`الفرق (الموزع − المطلوب) ${difference}`);
+  });
+
+  it("uses 13 = 1.1 in both share inputs and rejects dozen remainder 12 before review", async () => {
+    const form = allocatedStart();
+    allocate(form, "13", "23");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (درزن)").props.value).toBe("1.1");
+    expect(control(form.render(), "Field", "حصة الماكينة RS2 (درزن)").props.value).toBe("1.11");
+    form.change("Field", "حصة الماكينة RS1 (درزن)", "1.2");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("14");
+    form.change("Field", "حصة الماكينة RS2 (درزن)", "1.10");
+    expect(control(form.render(), "Field", "حصة الماكينة RS2 (زوج)").props.value).toBe("22");
+    await form.review();
+    expect(form.run).not.toHaveBeenCalled();
+    control(form.render(), "Signature");
+    form.change("Field", "حصة الماكينة RS1 (درزن)", "1.12");
+    await form.review();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (درزن)").props.value).toBe("1.12");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+  });
+
+  it("automatically fills only one machine with the documented remainder, counting a previous reservation once", async () => {
+    const previous = { ...fixedBatch({ firstPairs: 14 }, "sent"), id: "previous-allocation" };
+    const form = allocatedStart([previous]);
+    form.select("RS1");
+    form.change("Select", "الوردية", shift.id);
+    expect(box(form.render(), "المحجوز / المنفذ (زوج)")).toContain("14");
+    expect(box(form.render(), "المتبقي للتوزيع (زوج)")).toContain("22");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("22");
+    form.select("RS2");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("");
+    expect(control(form.render(), "Field", "حصة الماكينة RS2 (زوج)").props.value).toBe("");
+    form.select("RS2");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("22");
+    await form.review();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Signature", undefined, "signed-remainder");
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.machineAllocations).toEqual([
+      { machineId: "machine-RS1", plannedPairs: 22 },
+    ]);
+  });
+
+  it("includes hidden disabled reservations from the full accounting snapshot, without mutating the history", () => {
+    const form = allocatedStart();
+    const previous = { ...fixedBatch({ adminDisabled: true, firstPairs: 14 }, "sent"), id: "hidden-allocation" };
+    const before = JSON.stringify(previous);
+    const props = form.props as typeof form.props & { accountingSnapshot?: OpSnapshot };
+    props.accountingSnapshot = snapshot([...form.props.snapshot.records, previous]);
+    form.select("RS1");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("22");
+    expect(box(form.render(), "المتبقي للتوزيع (زوج)")).toContain("22");
+    expect(JSON.stringify(previous)).toBe(before);
+    expect(form.run).not.toHaveBeenCalled();
+  });
+
+  it("cannot create duplicate machine shares by repeated selection and the real helper rejects duplicate ids", async () => {
+    expect(() => allocation.validateMachineAllocations(
+      ["machine-RS1", "machine-RS1"],
+      [
+        { machineId: "machine-RS1", plannedPairs: 14 },
+        { machineId: "machine-RS1", plannedPairs: 22 },
+      ],
+      36,
+    )).toThrow();
+    const form = allocatedStart();
+    form.select("RS1", "RS1");
+    form.change("Select", "الوردية", shift.id);
+    await form.review();
+    expect(notices(form.render())).toContain("اختر ماكينة واحدة على الأقل");
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    form.select("RS1");
+    await form.review();
+    form.change("Signature", undefined, "signed-unique");
+    await form.submit();
+    expect(form.run.mock.calls[0][0].data.machineIds).toEqual(["machine-RS1"]);
+    expect(form.run.mock.calls[0][0].data.machineAllocations).toEqual([
+      { machineId: "machine-RS1", plannedPairs: 36 },
+    ]);
+  });
+
+  it("invalidates review and signature on share edits even if the manager restores the original 14/22 split", async () => {
+    const form = allocatedStart();
+    allocate(form);
+    await form.review();
+    form.change("Signature", undefined, "old-signature");
+    const staleConfirm = button(form.render(), "تأكيد بدء المكائن بالحصص المحددة").props.onPress;
+    form.change("Field", "حصة الماكينة RS1 (زوج)", "13");
+    form.change("Field", "حصة الماكينة RS2 (زوج)", "23");
+    form.render();
+    staleConfirm();
+    await tick();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    expect(notices(form.render())).toContain("ألغيت صلاحية المراجعة والتوقيع السابقين");
+    form.change("Field", "حصة الماكينة RS1 (زوج)", "14");
+    form.change("Field", "حصة الماكينة RS2 (زوج)", "22");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    await form.review();
+    expect(control(form.render(), "Signature").props.value).toBe("");
+    await form.submit();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Signature", undefined, "new-signature");
+    await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data.signature).toBe("new-signature");
+  });
+
+  it.each(["order", "machine", "accounting"])("invalidates a signed start when %s changes", async (kind) => {
+    const form = allocatedStart();
+    allocate(form);
+    await form.review();
+    form.change("Signature", undefined, "stale");
+    const staleConfirm = button(form.render(), "تأكيد بدء المكائن بالحصص المحددة").props.onPress;
+    if (kind === "order") form.props.snapshot.records[0].version++;
+    if (kind === "machine") form.select("RS2");
+    if (kind === "accounting") form.props.snapshot.records.push({ ...fixedBatch(), id: "concurrent-allocation" });
+    form.render();
+    staleConfirm();
+    await tick();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+  });
+
+  it("leaves unknown legacy reservations unallocated rather than inventing a remainder or changing old batches", async () => {
+    const previous = { ...running(), id: "legacy-running" };
+    const before = JSON.stringify(previous);
+    const form = allocatedStart([previous]);
+    form.select("RS1");
+    form.change("Select", "الوردية", shift.id);
+    expect(box(form.render(), "المتبقي للتوزيع (زوج)")).toContain("غير محسوب");
+    expect(control(form.render(), "Field", "حصة الماكينة RS1 (زوج)").props.value).toBe("");
+    form.change("Field", "حصة الماكينة RS1 (زوج)", "36");
+    await form.review();
+    expect(notices(form.render())).toContain("المتبقي للتوزيع غير محسوب");
+    expect(form.run).not.toHaveBeenCalled();
+    expect(JSON.stringify(previous)).toBe(before);
+  });
+
+  it.each([[11, 2, 13, -1], [13, 2, 15, 1]])("blocks grade totals %s+%s against the fixed 14-share before review or Rosso", async (first, second, actual, difference) => {
+    const current = fixedBatch({ firstPairs: first, secondPairs: second });
+    const form = finishForm(current);
+    expect(box(form.render(), "حصة الماكينة (زوج) — للقراءة فقط")).toContain("14");
+    expect(form.render().some((element) => element.type === "Field" && /حصة/.test(element.props.label))).toBe(false);
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain(`المطلوب 14 زوج، الفعلي ${actual}`);
+    expect(notices(form.render())).toContain(`الفرق (الفعلي − المطلوب) ${difference}`);
+    expect(control(form.render(), "Field", "زوج", 0).props.value).toBe(String(first));
+    expect(control(form.render(), "Field", "زوج", 1).props.value).toBe(String(second));
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    expect(current.data.plannedPairs).toBe(14);
+  });
+
+  it("sends a correct 12+2 machine independently of an unfinished 22-share sibling, displaying weight and waste before saving", async () => {
+    const sibling = { ...fixedBatch({ plannedPairs: 22, machineId: "machine-RS1", firstPairs: 0 }), id: "sibling-running" };
+    const form = finishForm(fixedBatch({ firstPairs: 12, secondPairs: 2 }), [sibling]);
+    const siblingBefore = JSON.stringify(sibling);
+    expect(text(form.render())).toContain("محسوبة آليًا: 146");
+    expect(text(form.render())).toContain("4.11%");
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0]).toMatchObject({
+      action: "batch.finishAndSend",
+      data: { firstPairs: 12, secondPairs: 2, yarnUsedGrams: 146, wasteGrams: 6, receiverId: 8 },
+    });
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("plannedPairs");
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("machineAllocations");
+    expect(JSON.stringify(sibling)).toBe(siblingBefore);
+    expect(sibling.status).toBe("running");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+  });
+
+  it("invalidates finish signature when the server allocation changes, and never sends a share override", async () => {
+    const current = fixedBatch({ firstPairs: 12, secondPairs: 2 });
+    const form = finishForm(current);
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    const staleConfirm = button(form.render(), "تأكيد إنهاء التشغيل والتحويل إلى الروسو").props.onPress;
+    current.data.plannedPairs = 15;
+    form.render();
+    staleConfirm();
+    await tick();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("المطلوب 15 زوج، الفعلي 14");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    form.change("Quantity", "النخب الثاني", 3);
+    await form.open();
+    expect(control(form.render(), "Signature").props.value).toBe("");
+    await form.confirm();
+    expect(form.run).not.toHaveBeenCalled();
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("plannedPairs");
+  });
+
+  it.each([13, 15])("blocks historical separate Rosso send if a documented 14-share has saved actual %s", async (actual) => {
+    const form = finishForm(fixedBatch({ firstPairs: actual, secondPairs: 0 }, "finished"));
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    button(form.render(), "إرسال الإنتاج إلى الروسو").props.onPress();
+    await tick();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain(`المطلوب 14 زوج، الفعلي ${actual}`);
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+  });
+
+  it.each([undefined, null, 0, 2, "1"])("rejects allocation metadata version %j even when the actual total matches its share", async (version) => {
+    const current = fixedBatch({ productionAllocationVersion: version, firstPairs: 12, secondPairs: 2 });
+    const before = JSON.stringify(current);
+    const form = finishForm(current);
+    await form.open();
+    expect(form.run).not.toHaveBeenCalled();
+    expect(notices(form.render())).toContain("نسخة توزيع حصة الماكينة غير معتمدة");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(false);
+    expect(control(form.render(), "Field", "زوج", 0).props.value).toBe("12");
+    expect(control(form.render(), "Field", "زوج", 1).props.value).toBe("2");
+    expect(JSON.stringify(current)).toBe(before);
+    const finished = finishForm(fixedBatch({ productionAllocationVersion: version, firstPairs: 12, secondPairs: 2 }, "finished"));
+    finished.change("Select", "موظف الروسو المستلم", "8");
+    finished.sign();
+    button(finished.render(), "إرسال الإنتاج إلى الروسو").props.onPress();
+    await tick();
+    expect(finished.run).not.toHaveBeenCalled();
+    expect(notices(finished.render())).toContain("نسخة توزيع حصة الماكينة غير معتمدة");
+  });
+
+  it("does not fabricate a historical missing share or impose a new finish lock on it", async () => {
+    const current = running({ firstPairs: 13, secondPairs: 2 });
+    const before = JSON.stringify(current);
+    const form = finishForm(current);
+    expect(box(form.render(), "حصة الماكينة (زوج) — للقراءة فقط")).toContain("غير مسجلة — دفعة تاريخية");
+    expect(JSON.stringify(current)).toBe(before);
+    expect(form.run).not.toHaveBeenCalled();
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("plannedPairs");
+    expect(current.data.plannedPairs).toBeUndefined();
+    expect(JSON.stringify(current)).toBe(before);
   });
 });

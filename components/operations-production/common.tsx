@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Image, StyleSheet, Text, View } from "react-native";
+import { Image, Linking, StyleSheet, Text, View } from "react-native";
 import type {
   OpCommand,
   OpData,
@@ -34,6 +34,11 @@ import {
 import { operationDepartment } from "../../shared/operations-engine";
 import { Button, Notice, Row, printHtml, printRecords } from "../operations-ui";
 import { openOperationsFile } from "../../lib/operations-client";
+import { useAuth } from "../../lib/auth-context";
+import {
+  imageReference,
+  orderMediaForRecord,
+} from "../../shared/operations-order-media";
 
 export interface PanelProps {
   snapshot: OpSnapshot;
@@ -75,6 +80,24 @@ export const styles = StyleSheet.create({
     direction: "rtl",
     flexWrap: "wrap",
     gap: 12,
+  },
+  orderActions: {
+    direction: "rtl",
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "stretch",
+    gap: 8,
+    width: "100%",
+    minWidth: 0,
+  },
+  orderAction: {
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 120,
+    minWidth: 0,
+    maxWidth: "100%",
+    minHeight: 44,
+    justifyContent: "center",
   },
 });
 export const number = (value: unknown) =>
@@ -249,52 +272,293 @@ export function OrderEventSignature({ signature }: { signature?: string }) {
     </View>
   );
 }
-export function ProductImage({ value }: { value?: string }) {
-  const [uri, setUri] = useState("");
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  useEffect(() => {
-    setUri("");
-    setError("");
-  }, [value]);
-  if (!value) return null;
+function mediaAccount(user: ReturnType<typeof useAuth>["user"]) {
+  return JSON.stringify([
+    user?.id,
+    user?.isActive,
+    user?.role,
+    user?.department,
+    user?.allowedSections,
+    user?.toolPermissions,
+  ]);
+}
+
+/** Raster only. Signed URLs are obtained here, never trusted from record data. */
+export function ProductImage({
+  value,
+  attachments,
+  scopeKey = "",
+  label = "صورة المنتج",
+}: {
+  value?: unknown;
+  attachments?: readonly unknown[];
+  scopeKey?: string;
+  label?: string;
+}) {
+  const { user } = useAuth();
+  const file = imageReference(value, attachments);
+  const inline = isOrderSignatureImage(value) ? value : "";
+  const source = file?.key ?? inline;
+  const identity = JSON.stringify([mediaAccount(user), scopeKey, source]);
+  const current = useRef({ identity, request: 0 });
+  // A different account/record/key must hide the prior image during render, not after paint.
+  if (current.current.identity !== identity)
+    current.current = { identity, request: current.current.request + 1 };
+  const [result, setResult] = useState({
+    identity: "",
+    uri: "",
+    error: "",
+    loading: false,
+  });
+  const displayed = result.identity === identity ? result : null;
+  const permitted = Boolean(user && user.isActive !== 0);
   const open = async () => {
-    setLoading(true);
-    setError("");
+    if (!source || !permitted) return;
+    const request = ++current.current.request;
+    const valid = () =>
+      current.current.identity === identity &&
+      current.current.request === request;
+    setResult({ identity, uri: "", error: "", loading: true });
     try {
-      if (value.startsWith("private/operations/"))
-        setUri(await openOperationsFile(value));
-      else if (/^data:image\/(png|jpe?g|webp);base64,/.test(value))
-        setUri(value);
-      else
-        throw new Error(
-          "الصورة تحتاج مفتاح مرفق خاص معتمد؛ لا تُفتح مسارات تخزين خام",
-        );
+      const uri = inline || (await openOperationsFile(source));
+      if (!inline && !/^https?:\/\//i.test(uri))
+        throw new Error("رابط الصورة الخاصة غير صالح");
+      if (valid()) setResult({ identity, uri, error: "", loading: false });
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "تعذر فتح الصورة الخاصة",
-      );
-    } finally {
-      setLoading(false);
+      if (valid())
+        setResult({
+          identity,
+          uri: "",
+          error:
+            cause instanceof Error ? cause.message : "تعذر فتح الصورة الخاصة",
+          loading: false,
+        });
     }
   };
+  useEffect(() => {
+    setResult({ identity, uri: "", error: "", loading: false });
+    void open();
+    return () => {
+      current.current.request++;
+    };
+  }, [identity]);
+  if (!value || !permitted) return null;
   return (
-    <View style={{ gap: 6 }}>
-      <Button
-        title={uri ? "تحديث رابط صورة المنتج" : "عرض صورة المنتج الخاصة"}
-        secondary
-        disabled={loading}
-        onPress={open}
-      />
-      {uri ? (
+    <View style={{ gap: 6, minWidth: 0, width: "100%" }}>
+      {displayed?.uri ? (
         <Image
-          source={{ uri }}
-          style={{ width: 120, height: 120, alignSelf: "flex-end" }}
+          key={identity}
+          source={{ uri: displayed.uri }}
+          accessibilityLabel={label}
+          style={{
+            width: "100%",
+            height: 210,
+            maxWidth: 640,
+            alignSelf: "center",
+            backgroundColor: "#F1F6F3",
+            borderRadius: 10,
+          }}
           resizeMode="contain"
-          onError={() => setError("تعذر تحميل الصورة؛ حدّث الرابط الخاص")}
+          onError={() => {
+            if (current.current.identity !== identity) return;
+            current.current.request++;
+            setResult({
+              identity,
+              uri: "",
+              error: "تعذر تحميل الصورة؛ أعد المحاولة لتجديد الرابط الخاص",
+              loading: false,
+            });
+          }}
         />
+      ) : displayed?.loading || (source && !displayed) ? (
+        <Text accessibilityLiveRegion="polite" style={styles.muted}>
+          جارٍ تحميل الصورة الخاصة…
+        </Text>
       ) : null}
-      {error ? <Notice text={error} tone="error" /> : null}
+      {!source ? (
+        <Text style={styles.muted}>
+          لا توجد صورة قابلة للعرض؛ يلزم مرفق صورة خاص معتمد.
+        </Text>
+      ) : (
+        <Row>
+          <Button
+            title={
+              displayed?.uri
+                ? "تحديث رابط صورة المنتج"
+                : "إعادة محاولة تحميل الصورة"
+            }
+            secondary
+            disabled={displayed?.loading}
+            onPress={() => void open()}
+          />
+        </Row>
+      )}
+      {displayed?.error ? <Notice text={displayed.error} tone="error" /> : null}
+    </View>
+  );
+}
+
+/** Shows only the copied original and execution image, never customer data or all attachments. */
+export function OrderMediaGallery({
+  record,
+  snapshot,
+  executionImage = record.data.image,
+  executionAttachments = record.data.attachments,
+  showExecution = true,
+}: {
+  record: OpRecord;
+  snapshot: OpSnapshot;
+  executionImage?: unknown;
+  executionAttachments?: readonly unknown[];
+  showExecution?: boolean;
+}) {
+  const { user } = useAuth();
+  const media = orderMediaForRecord(snapshot.records, record);
+  const scope = `${record.id}:${record.version}`;
+  const identity = JSON.stringify([
+    mediaAccount(user),
+    scope,
+    media?.document?.key,
+  ]);
+  const current = useRef({ identity, request: 0 });
+  if (current.current.identity !== identity)
+    current.current = { identity, request: current.current.request + 1 };
+  const [documentState, setDocumentState] = useState({
+    identity: "",
+    error: "",
+    loading: false,
+  });
+  useEffect(
+    () => () => {
+      current.current.request++;
+    },
+    [identity],
+  );
+  const openDocument = async () => {
+    const file = media?.document;
+    if (
+      !user ||
+      user.isActive === 0 ||
+      !file ||
+      !/^private\/operations\/[A-Za-z0-9/_-]+\.pdf$/i.test(file.key)
+    )
+      return;
+    const request = ++current.current.request;
+    const valid = () =>
+      current.current.identity === identity &&
+      current.current.request === request;
+    setDocumentState({ identity, error: "", loading: true });
+    try {
+      const url = await openOperationsFile(file.key);
+      if (!valid()) return;
+      if (!/^https?:\/\//i.test(url))
+        throw new Error("رابط المرفق الأصلي غير صالح");
+      await Linking.openURL(url);
+      if (valid()) setDocumentState({ identity, error: "", loading: false });
+    } catch (cause) {
+      if (valid())
+        setDocumentState({
+          identity,
+          error:
+            cause instanceof Error ? cause.message : "تعذر فتح المرفق الأصلي",
+          loading: false,
+        });
+    }
+  };
+  const actual =
+    imageReference(executionImage, executionAttachments) ||
+    isOrderSignatureImage(executionImage);
+  return (
+    <View
+      style={{
+        direction: "rtl",
+        flexDirection: "row",
+        flexWrap: "wrap",
+        gap: 10,
+        minWidth: 0,
+        width: "100%",
+      }}
+    >
+      <View
+        style={{
+          flexGrow: 1,
+          flexBasis: 300,
+          minWidth: 0,
+          maxWidth: "100%",
+          gap: 6,
+          padding: 10,
+          borderWidth: 1,
+          borderColor: "#DDE5DF",
+          borderRadius: 10,
+          backgroundColor: "#F8FAF9",
+        }}
+      >
+        <Text style={styles.title}>صورة أمر الإنتاج الأصلية</Text>
+        {media?.image ? (
+          <ProductImage
+            value={media.image}
+            scopeKey={scope}
+            label="صورة أمر الإنتاج الأصلية"
+          />
+        ) : (
+          <>
+            <Text style={styles.muted}>لا توجد صورة أصلية</Text>
+            {media?.document ? (
+              <Row>
+                <Button
+                  title="فتح المرفق الأصلي (PDF)"
+                  secondary
+                  disabled={
+                    documentState.identity === identity && documentState.loading
+                  }
+                  onPress={() => void openDocument()}
+                />
+              </Row>
+            ) : null}
+          </>
+        )}
+        <Text style={styles.muted}>
+          مرجع الأمر للقراءة فقط؛ لا يستبدله تصوير التنفيذ.
+        </Text>
+        {documentState.identity === identity && documentState.error ? (
+          <Notice text={documentState.error} tone="error" />
+        ) : null}
+      </View>
+      {showExecution ? (
+        <View
+          style={{
+            flexGrow: 1,
+            flexBasis: 300,
+            minWidth: 0,
+            maxWidth: "100%",
+            gap: 6,
+            padding: 10,
+            borderWidth: 1,
+            borderColor: "#DDE5DF",
+            borderRadius: 10,
+            backgroundColor: "#FFFFFF",
+          }}
+        >
+          <Text style={styles.title}>صورة التنفيذ الفعلية</Text>
+          {actual ? (
+            <ProductImage
+              value={executionImage}
+              attachments={executionAttachments}
+              scopeKey={scope}
+              label="صورة التنفيذ الفعلية"
+            />
+          ) : (
+            <Text style={styles.muted}>
+              لم تُرفق صورة تنفيذ؛ تضاف من الجهاز أو الكاميرا عند إنهاء التشغيل.
+            </Text>
+          )}
+          {actual && record.data.productionEntryVersion !== 3 ? (
+            <Text style={styles.muted}>
+              صورة محفوظة بالسجل؛ لا يثبت هذا المرفق وحده تاريخ تصوير التنفيذ.
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -314,8 +578,8 @@ export function Header({
     sent: "مرسل",
     received: "مستلم",
     warehouse_received: "استلمه المستودع — قيد التجهيز",
-    returned: orderLifecycleStatusLabel("returned"),
-    filed: orderLifecycleStatusLabel("filed"),
+    returned: "معاد إلى منشئه للمعالجة",
+    filed: "محفوظ دون تنفيذ",
     issued: "مصروف",
     partial: "جزئي",
     running: "قيد الإنتاج",
@@ -342,7 +606,11 @@ export function Header({
         </>
       ) : null}
       <Text style={styles.muted}>
-        الحالة: {states[record.status] ?? record.status} · المسؤول:{" "}
+        الحالة:{" "}
+        {record.kind === "production_order"
+          ? orderLifecycleStatusLabel(record.status, record.data)
+          : (states[record.status] ?? record.status)}{" "}
+        · المسؤول:{" "}
         {responsible?.name ??
           (record.assigneeId ? `#${record.assigneeId}` : "صاحب السجل")}{" "}
         · الإصدار {record.version}
@@ -371,11 +639,17 @@ export function orderPrintHtml(
   rows: OpData[],
   signatures: (string | undefined)[],
   images: (string | undefined)[] = [],
+  executionMedia?: {
+    original?: string;
+    execution?: string;
+    document?: string;
+    legacy: boolean;
+  }[],
 ): string {
   return `<h1>${printEscape(title)}</h1><p>الأهداف وإجراءات التنفيذ والمراقبة · جميع الأحداث المتاحة ضمن الصلاحيات · الأوقات الفعلية بتوقيت الرياض</p>${rows
     .map(
       (row, index) =>
-        `<section>${images[index] ? `<img alt="صورة منتج أمر الإنتاج" src="${printEscape(images[index])}" style="width:120px;height:120px;object-fit:contain" />` : ""}<table>${Object.entries(
+        `<section>${executionMedia?.[index] ? executionMediaPrintHtml(executionMedia[index]) : images[index] ? `<img alt="صورة منتج أمر الإنتاج" src="${printEscape(images[index])}" style="width:120px;height:120px;object-fit:contain" />` : ""}<table>${Object.entries(
           row,
         )
           .map(
@@ -389,17 +663,29 @@ export function orderPrintHtml(
     .join("")}`;
 }
 
+function executionMediaPrintHtml(media: {
+  original?: string;
+  execution?: string;
+  document?: string;
+  legacy: boolean;
+}) {
+  const image = (label: string, uri: string) =>
+    `<h3>${label}</h3><img alt="${label}" src="${printEscape(uri)}" style="width:100%;max-width:360px;height:210px;object-fit:contain" />`;
+  return `<div>${media.original ? image("صورة أمر الإنتاج الأصلية", media.original) : `<h3>صورة أمر الإنتاج الأصلية</h3><p>لا توجد صورة أصلية${media.document ? ` · المرفق الأصلي (PDF): ${printEscape(media.document)}` : ""}</p>`}${media.execution ? image("صورة التنفيذ الفعلية", media.execution) + (media.legacy ? "<p>صورة محفوظة بالسجل؛ لا يثبت هذا المرفق وحده تاريخ تصوير التنفيذ.</p>" : "") : "<h3>صورة التنفيذ الفعلية</h3><p>غير مسجلة في هذه النسخة</p>"}</div>`;
+}
+
 /** Only a raster or a private raster key reaches the existing authorized file opener. */
 export async function resolveExecutionPrintImage(
   value: unknown,
 ): Promise<string | undefined> {
   if (isOrderSignatureImage(value)) return value;
+  const file = imageReference(value);
   if (
-    typeof value !== "string" ||
-    !/^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(value)
+    !file ||
+    !/^private\/operations\/[A-Za-z0-9/_-]+\.(png|jpe?g|webp)$/i.test(file.key)
   )
     return undefined;
-  const resolved = await openOperationsFile(value);
+  const resolved = await openOperationsFile(file.key);
   if (!/^https?:\/\//.test(resolved))
     throw new Error("رابط صورة المنتج الخاصة غير صالح");
   return resolved;
@@ -640,10 +926,13 @@ export function RecordPrint({
   record,
   snapshot,
   disabled = false,
+  renderActions,
 }: {
   record: OpRecord;
   snapshot: OpSnapshot;
   disabled?: boolean;
+  /** Keep print state/notices here while composing one order action bar. */
+  renderActions?: (actions: React.ReactNode) => React.ReactNode;
 }) {
   const action = useAction(async () => undefined, disabled);
   const isMaterials = ["yarn_request", "purchase_request"].includes(
@@ -801,7 +1090,7 @@ export function RecordPrint({
         record.kind === "purchase_request"
           ? "نموذج نواقص قيد المتابعة — ليس اعتماد مشتريات"
           : record.kind === "production_order"
-            ? orderLifecycleStatusLabel(record.status)
+            ? orderLifecycleStatusLabel(record.status, record.data)
             : record.status === "completed"
               ? "مكتمل"
               : record.status,
@@ -944,20 +1233,41 @@ export function RecordPrint({
       ),
     );
   };
-  const printBatch = async (includeCurrent: boolean) => {
+  const printExecution = async (includeCurrent: boolean) => {
     const events = snapshot.events.filter(
       (event) => event.recordId === record.id,
     );
-    const dataRows = includeCurrent
-      ? [record.data, ...events.map((event) => event.snapshot)]
-      : events.map((event) => event.snapshot);
+    const eventRecords = events.map((event) => ({
+      ...record,
+      version: event.version,
+      data: event.snapshot,
+    }));
+    const records = includeCurrent ? [record, ...eventRecords] : eventRecords;
     const cache = new Map<string, string | undefined>();
-    const images: (string | undefined)[] = [];
-    for (const data of dataRows) {
-      const image = typeof data.image === "string" ? data.image : "";
-      if (!cache.has(image))
-        cache.set(image, await resolveExecutionPrintImage(image));
-      images.push(cache.get(image));
+    const resolve = async (value: unknown) => {
+      const key = isOrderSignatureImage(value)
+        ? value
+        : imageReference(value)?.key;
+      if (!key) return undefined;
+      if (!cache.has(key))
+        cache.set(key, await resolveExecutionPrintImage(value));
+      return cache.get(key);
+    };
+    const media = [];
+    for (const [index, source] of records.entries()) {
+      // An event's original comes only from that event's copied media, never today's order.
+      const saved = orderMediaForRecord(
+        includeCurrent && index === 0 ? snapshot.records : [],
+        source,
+      );
+      media.push({
+        original: await resolve(saved?.image),
+        execution: await resolve(source.data.image),
+        document:
+          saved?.document?.name ??
+          (saved?.document ? "مرفق PDF محفوظ" : undefined),
+        legacy: source.data.productionEntryVersion !== 3,
+      });
     }
     await printHtml(
       orderPrintHtml(
@@ -966,14 +1276,14 @@ export function RecordPrint({
         includeCurrent
           ? [undefined, ...events.map((event) => event.signature)]
           : events.map((event) => event.signature),
-        images,
+        [],
+        media,
       ),
     );
   };
-  return (
+  const actions = (
     <>
-      {action.notices}
-      <Row>
+      <View style={renderActions ? styles.orderAction : undefined}>
         <Button
           title="طباعة التفاصيل"
           secondary
@@ -983,8 +1293,8 @@ export function RecordPrint({
               () =>
                 isMaterials
                   ? printMaterials(true)
-                  : record.kind === "batch"
-                    ? printBatch(true)
+                  : ["batch", "stage"].includes(record.kind)
+                    ? printExecution(true)
                     : Promise.resolve(
                         record.kind === "production_order"
                           ? printHtml(
@@ -1003,6 +1313,8 @@ export function RecordPrint({
             )
           }
         />
+      </View>
+      <View style={renderActions ? styles.orderAction : undefined}>
         <Button
           title="طباعة سجل الإجراءات"
           secondary
@@ -1012,8 +1324,8 @@ export function RecordPrint({
               () =>
                 isMaterials
                   ? printMaterials(false)
-                  : record.kind === "batch"
-                    ? printBatch(false)
+                  : ["batch", "stage"].includes(record.kind)
+                    ? printExecution(false)
                     : Promise.resolve(
                         record.kind === "production_order"
                           ? printHtml(
@@ -1032,7 +1344,13 @@ export function RecordPrint({
             )
           }
         />
-      </Row>
+      </View>
+    </>
+  );
+  return (
+    <>
+      {action.notices}
+      {renderActions ? renderActions(actions) : <Row>{actions}</Row>}
     </>
   );
 }

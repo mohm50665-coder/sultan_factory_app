@@ -21,6 +21,15 @@ import {
 import { canManageProducts } from "../../shared/operations-products";
 import { calculateProductionYarnUsage } from "../../shared/operations-production-calculations";
 import { getYarnCustodyBalance } from "../../shared/operations-yarn-custody";
+import {
+  productionOrderUnallocatedPairs,
+  validateMachineAllocations,
+} from "../../shared/operations-production-allocation";
+import {
+  orderDozensText,
+  parseOrderDozens,
+  parseOrderPairs,
+} from "../../shared/operations-order-quantity";
 import { useAuth } from "../../lib/auth-context";
 import {
   Attachments,
@@ -36,8 +45,8 @@ import {
 import {
   integer,
   number,
+  OrderMediaGallery,
   PanelProps,
-  ProductImage,
   RecordPrint,
   requireSignature,
   requireText,
@@ -226,6 +235,88 @@ const rtl = {
   minWidth: 0,
   maxWidth: "100%" as const,
 };
+function MachineAllocationQuantity({
+  name,
+  value,
+  onChange,
+}: {
+  name: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  const display = (pairs: number) => ({
+    value: pairs,
+    pairs: Number.isSafeInteger(pairs) && pairs >= 0 ? String(pairs) : "",
+    dozens:
+      Number.isSafeInteger(pairs) && pairs >= 0 ? orderDozensText(pairs) : "",
+    error: "",
+  });
+  const [draft, setDraft] = useState(() => display(value));
+  const current = Object.is(draft.value, value) ? draft : display(value);
+  const change = (field: "pairs" | "dozens", input: string) => {
+    try {
+      const pairs =
+        field === "pairs" ? parseOrderPairs(input) : parseOrderDozens(input);
+      setDraft({ ...display(pairs), [field]: input });
+      onChange(pairs);
+    } catch (error) {
+      setDraft({
+        value: NaN,
+        pairs: field === "pairs" ? input : "",
+        dozens: field === "dozens" ? input : "",
+        error: error instanceof Error ? error.message : "أدخل حصة صحيحة",
+      });
+      onChange(NaN);
+    }
+  };
+  return (
+    <View
+      style={{ ...rtl, flexGrow: 1, flexBasis: 280, minWidth: 160 }}
+      accessibilityLabel={`حصة الماكينة ${name}`}
+    >
+      <Text style={styles.title}>حصة الماكينة {name}</Text>
+      <Row>
+        <Field
+          label={`حصة الماكينة ${name} (زوج)`}
+          value={current.pairs}
+          onChange={(input) => change("pairs", input)}
+          keyboardType="number-pad"
+        />
+        <Field
+          label={`حصة الماكينة ${name} (درزن)`}
+          value={current.dozens}
+          onChange={(input) => change("dozens", input)}
+          keyboardType="decimal-pad"
+        />
+      </Row>
+      {current.error ? <Notice tone="error" text={current.error} /> : null}
+    </View>
+  );
+}
+function machineAllocationError(
+  record: OpRecord,
+  first: number,
+  second: number,
+) {
+  if (
+    record.data.plannedPairs == null &&
+    record.data.productionAllocationVersion == null
+  )
+    return null;
+  if (record.data.productionAllocationVersion !== 1)
+    return "نسخة توزيع حصة الماكينة غير معتمدة؛ راجع بيانات الحصة قبل الحفظ أو التحويل إلى الروسو. احتُفظ بالكميات دون تغيير.";
+  const planned = record.data.plannedPairs;
+  const valid =
+    Number.isSafeInteger(first) &&
+    first >= 0 &&
+    Number.isSafeInteger(second) &&
+    second >= 0 &&
+    Number.isSafeInteger(first + second);
+  const actual = valid ? first + second : null;
+  if (!Number.isSafeInteger(planned) || planned <= 0 || actual !== planned)
+    return `إنتاج الماكينة يجب أن يطابق حصتها دون زيادة أو نقص: المطلوب ${Number.isSafeInteger(planned) && planned > 0 ? planned : "حصة غير صالحة"} زوج، الفعلي ${actual ?? "غير صالح"}، الفرق (الفعلي − المطلوب) ${actual !== null && Number.isSafeInteger(planned) ? actual - planned : "غير محسوب"}. احتُفظ بالكميات؛ لا حفظ ولا تحويل إلى الروسو قبل المطابقة.`;
+  return null;
+}
 function MachineCompletion(props: PanelProps) {
   const { user } = useAuth();
   const action = useBatchAction(props);
@@ -334,18 +425,17 @@ function existingRaster(value: unknown, attachments: any[]) {
     /^data:image\/(png|jpe?g|webp);base64,/.test(value)
   );
 }
-function initialBatchImage(record: OpRecord, order?: OpRecord) {
-  for (const source of [record, order]) {
-    if (!source) continue;
-    const attachments = Array.isArray(source.data.attachments)
-      ? source.data.attachments
-      : [];
-    if (existingRaster(source.data.image, attachments))
-      return String(source.data.image);
-    const image = attachments.find(rasterAttachment);
-    if (image) return image.key;
-  }
-  return "";
+function initialBatchImage(record: OpRecord) {
+  // An order reference is never evidence of the manager's actual execution image.
+  // Preserve an explicit historical image only; do not auto-select any attachment.
+  const value =
+    typeof record.data.image === "string"
+      ? record.data.image
+      : record.data.image?.key;
+  const attachments = Array.isArray(record.data.attachments)
+    ? record.data.attachments
+    : [];
+  return existingRaster(value, attachments) ? String(value) : "";
 }
 function receivedYarn(record: OpRecord, orderId: string) {
   return (
@@ -432,6 +522,9 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   });
   const [signature, setSignature] = useState("");
   const [attachments, setAttachments] = useState<any[]>([]);
+  const [allocations, setAllocations] = useState<Record<string, number>>({});
+  const [startReview, setStartReview] = useState<string | null>(null);
+  const [signedStart, setSignedStart] = useState("");
   const action = useBatchAction(props);
   const orders = snapshot.records.filter(
     (record) =>
@@ -450,6 +543,47 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   const machines = sortMachines(
     snapshot.records.filter((record) => record.kind === "machine"),
   );
+  // This snapshot is still permission-scoped, but includes accounting records hidden
+  // from the active work list (for example disabled executed batches).
+  const allocationRecords = (props.accountingSnapshot ?? snapshot).records;
+  const selectedOrder = orders.find(
+    (record) => record.id === products[0]?.orderId,
+  );
+  const requiredPairs = selectedOrder
+    ? productionOrderUnallocatedPairs(allocationRecords, selectedOrder)
+    : null;
+  const plannedRows = machineIds.map((machineId) => ({
+    machineId,
+    plannedPairs: allocations[machineId],
+  }));
+  const validAllocationTotal = plannedRows.every(
+    (row) => Number.isSafeInteger(row.plannedPairs) && row.plannedPairs > 0,
+  );
+  const allocatedTotal =
+    validAllocationTotal && plannedRows.length
+      ? plannedRows.reduce((sum, row) => sum + row.plannedPairs, 0)
+      : null;
+  const startKey = JSON.stringify([
+    machineIds,
+    shiftId,
+    products,
+    attachments,
+    plannedRows,
+    selectedOrder?.version,
+    requiredPairs,
+    allocationRecords.filter(
+      (record) =>
+        record.kind === "batch" && record.data.orderId === selectedOrder?.id,
+    ),
+  ]);
+  const liveStartKey = useRef(startKey);
+  liveStartKey.current = startKey;
+  const reviewingStart = startReview === startKey;
+  const invalidateStart = () => {
+    setSignature("");
+    setSignedStart("");
+    if (startReview !== null) setStartReview("invalidated");
+  };
   const activeVariants = (machineId: string) =>
     new Set(
       snapshot.records
@@ -463,7 +597,20 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         )
         .map((record) => variant(record.data)),
     );
-  const update = (index: number, field: string, value: string) =>
+  const update = (index: number, field: string, value: string) => {
+    invalidateStart();
+    if (field === "orderId") {
+      setAttachments([]);
+      const nextOrder = orders.find((record) => record.id === value);
+      const remaining = nextOrder
+        ? productionOrderUnallocatedPairs(allocationRecords, nextOrder)
+        : null;
+      setAllocations(
+        machineIds.length === 1 && remaining !== null && remaining > 0
+          ? { [machineIds[0]]: remaining }
+          : {},
+      );
+    }
     setProducts((previous) =>
       previous.map((product, i) =>
         i === index
@@ -472,6 +619,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
               [field]: value,
               ...(field === "orderId"
                 ? {
+                    image: "",
                     yarnRequestId: (() => {
                       const candidates = snapshot.records.filter(
                         (record) =>
@@ -486,70 +634,106 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           : product,
       ),
     );
-  const start = () =>
-    action.perform(async () => {
-      if (!machineIds.length) throw new Error("اختر ماكينة واحدة على الأقل");
+  };
+  const validateStart = () => {
+    if (!machineIds.length) throw new Error("اختر ماكينة واحدة على الأقل");
+    if (
+      new Set(machineIds).size !== machineIds.length ||
+      machineIds.some((id) => !machines.some((machine) => machine.id === id))
+    )
+      throw new Error(
+        "اختر مكائن مسجلة حاليًا فقط؛ لا يمكن استعمال اسم أو معرّف افتراضي",
+      );
+    requireText(shiftId, "الوردية");
+    if (
+      !snapshot.records.some(
+        (record) => record.kind === "shift" && record.id === shiftId,
+      )
+    )
+      throw new Error("اختر وردية مسجلة");
+    if (products.length !== 1)
+      throw new Error(
+        "اختر أمر إنتاج واحدًا؛ منتجه يأتي تلقائيًا من الأمر المستلم",
+      );
+    const selected = products.map((product, index) => {
+      const order = orders.find((record) => record.id === product.orderId);
+      if (!order)
+        throw new Error(
+          `استلام أمر الإنتاج مطلوب قبل بدء المنتج ${index + 1}؛ اختر أمرًا مرسلًا تم استلام إرساله الحالي من صندوق أوامر الإنتاج`,
+        );
       if (
-        new Set(machineIds).size !== machineIds.length ||
-        machineIds.some((id) => !machines.some((machine) => machine.id === id))
+        product.yarnRequestId &&
+        !snapshot.records.some(
+          (record) =>
+            record.id === product.yarnRequestId &&
+            receivedYarn(record, order.id),
+        )
       )
         throw new Error(
-          "اختر مكائن مسجلة حاليًا فقط؛ لا يمكن استعمال اسم أو معرّف افتراضي",
+          `عهدة المنتج ${index + 1} غير مستلمة بإقرار أو غير مرتبطة بأمره`,
         );
-      requireText(shiftId, "الوردية");
       if (
-        !snapshot.records.some(
-          (record) => record.kind === "shift" && record.id === shiftId,
+        product.image &&
+        !attachments.some(
+          (item) => item.key === product.image && rasterAttachment(item),
         )
       )
-        throw new Error("اختر وردية مسجلة");
-      if (!products.length || products.length > 5)
-        throw new Error("اختر من منتج واحد إلى خمسة منتجات");
-      const selected = products.map((product, index) => {
-        const order = orders.find((record) => record.id === product.orderId);
-        if (!order)
-          throw new Error(
-            `استلام أمر الإنتاج مطلوب قبل بدء المنتج ${index + 1}؛ اختر أمرًا مرسلًا تم استلام إرساله الحالي من صندوق أوامر الإنتاج`,
-          );
-        if (
-          product.yarnRequestId &&
-          !snapshot.records.some(
-            (record) =>
-              record.id === product.yarnRequestId &&
-              receivedYarn(record, order.id),
-          )
-        )
-          throw new Error(
-            `عهدة المنتج ${index + 1} غير مستلمة بإقرار أو غير مرتبطة بأمره`,
-          );
-        if (
-          product.image &&
-          !attachments.some(
-            (item) => item.key === product.image && rasterAttachment(item),
-          )
-        )
-          throw new Error("صورة المنتج يجب أن تكون من المرفقات الخاصة الحالية");
-        return { product, order };
-      });
+        throw new Error("صورة المنتج يجب أن تكون من المرفقات الخاصة الحالية");
+      return { product, order };
+    });
+    if (new Set(selected.map(({ order }) => order.id)).size !== selected.length)
+      throw new Error("لا تكرر أمر الإنتاج في المنتجات المحددة");
+    for (const machineId of machineIds) {
       if (
-        new Set(selected.map(({ order }) => order.id)).size !== selected.length
+        new Set([
+          ...activeVariants(machineId),
+          ...selected.map(({ order }) => variant(order.data)),
+        ]).size > 5
       )
-        throw new Error("لا تكرر أمر الإنتاج في المنتجات المحددة");
-      for (const machineId of machineIds) {
-        if (
-          new Set([
-            ...activeVariants(machineId),
-            ...selected.map(({ order }) => variant(order.data)),
-          ]).size > 5
-        )
-          throw new Error(
-            `الحد خمسة أنواع منتجات على الماكينة ${machines.find((machine) => machine.id === machineId)?.data.name} والوردية خلال يوم التشغيل بتوقيت الرياض؛ الخادم هو المرجع النهائي`,
-          );
-      }
+        throw new Error(
+          `الحد خمسة أنواع منتجات على الماكينة ${machines.find((machine) => machine.id === machineId)?.data.name} والوردية خلال يوم التشغيل بتوقيت الرياض؛ الخادم هو المرجع النهائي`,
+        );
+    }
+    if (requiredPairs === null)
+      throw new Error(
+        "المتبقي للتوزيع غير محسوب؛ توجد بيانات تاريخية غير موثقة أو كمية غير صالحة. لا تُفترض حصة حتى المراجعة الخادمية الصريحة.",
+      );
+    if (requiredPairs <= 0)
+      throw new Error(
+        "لا توجد كمية متبقية للتوزيع لهذا الأمر؛ الكمية محجوزة أو منفذة بالفعل.",
+      );
+    if (allocatedTotal !== requiredPairs)
+      throw new Error(
+        `يلزم تطابق حصص المكائن مع المتبقي للتوزيع: المطلوب ${requiredPairs} زوج، إجمالي الموزع ${allocatedTotal ?? "غير صالح أو غير مكتمل"}، الفرق (الموزع − المطلوب) ${allocatedTotal === null ? "غير محسوب" : allocatedTotal - requiredPairs}. لا حفظ حتى التطابق.`,
+      );
+    const machineAllocations = validateMachineAllocations(
+      machineIds,
+      plannedRows,
+      requiredPairs,
+    );
+    return { selected, machineAllocations };
+  };
+  const reviewStart = () =>
+    action.perform(async () => {
+      validateStart();
+      setStartReview(startKey);
+      setSignature("");
+      setSignedStart("");
+    }, "راجع حصص جميع المكائن ثم وقّع وأكد البدء أخيرًا. لم تُحفظ أي دفعة بعد.");
+  const start = () =>
+    action.perform(async () => {
+      const { selected, machineAllocations } = validateStart();
+      if (!reviewingStart || liveStartKey.current !== startKey)
+        throw new Error(
+          "تغير الأمر أو المكائن أو الحصص؛ راجع التوزيع ووقّع مجددًا قبل البدء.",
+        );
       requireSignature(signature);
+      if (signedStart !== startKey)
+        throw new Error("تغير توزيع المكائن بعد التوقيع؛ راجع ووقّع مجددًا.");
       const result = await action.issue("batch.startGroup", {
         productionEntryVersion: 3,
         machineIds,
+        machineAllocations,
         shiftId,
         products: selected.map(({ product, order }) => ({
           orderId: order.id,
@@ -578,7 +762,12 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 record.status === "running" &&
                 record.data?.machineId === combination.machineId &&
                 record.data?.orderId === combination.orderId &&
-                record.data?.shiftId === shiftId,
+                record.data?.shiftId === shiftId &&
+                record.data?.productionAllocationVersion === 1 &&
+                record.data?.plannedPairs ===
+                  machineAllocations.find(
+                    (row) => row.machineId === combination.machineId,
+                  )?.plannedPairs,
             ).length === 1,
         )
       )
@@ -588,9 +777,12 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
       setProducts([{ orderId: "", yarnRequestId: "", image: "" }]);
       setSignature("");
       setAttachments([]);
+      setAllocations({});
+      setSignedStart("");
+      setStartReview(null);
     }, "بدأت جميع تركيبات المكائن والمنتجات ذريًا؛ أوقات البداية والباركود من الخادم.");
   return (
-    <Card title="بدء تشغيل — حتى خمسة منتجات">
+    <Card title="بدء تنفيذ أمر الإنتاج">
       {action.notices}
       {requiresInitialReceipt ? (
         <Notice
@@ -639,10 +831,19 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             disabled={action.disabled}
             onPress={() => {
               if (action.disabled) return;
-              setMachineIds((previous) =>
-                previous.includes(machine.id)
-                  ? previous.filter((id) => id !== machine.id)
-                  : [...previous, machine.id],
+              invalidateStart();
+              const nextIds = machineIds.includes(machine.id)
+                ? machineIds.filter((id) => id !== machine.id)
+                : [...machineIds, machine.id];
+              setMachineIds(nextIds);
+              // Only one selected machine can safely inherit the documented remainder.
+              // Multiple machines always require the manager's explicit distribution.
+              setAllocations(
+                nextIds.length === 1 &&
+                  requiredPairs !== null &&
+                  requiredPairs > 0
+                  ? { [nextIds[0]]: requiredPairs }
+                  : {},
               );
             }}
             style={{
@@ -683,7 +884,10 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         <Select
           label="الوردية"
           value={shiftId}
-          onChange={setShiftId}
+          onChange={(value) => {
+            invalidateStart();
+            setShiftId(value);
+          }}
           options={[
             { label: "اختر وردية", value: "" },
             ...snapshot.records
@@ -713,10 +917,74 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           </Text>
         ))}
       <Text style={styles.muted}>
-        كل منتج مختار ينفذ على جميع المكائن المحددة في الوردية نفسها، بدفعة
+        منتج الأمر المختار ينفذ على جميع المكائن المحددة في الوردية نفسها، بدفعة
         مستقلة لكل تركيبة. لا تتضاعف كمية أمر الإنتاج بعدد المكائن؛ الخادم يراجع
         إجمالي الإنتاج الفعلي. أوقات التشغيل من الخادم.
       </Text>
+      {selectedOrder ? (
+        <View style={rtl}>
+          <Text style={styles.title}>توزيع حصص المكائن قبل البدء</Text>
+          <ProductionFields
+            fields={[
+              { label: "المطلوب للأمر (زوج)", value: selectedOrder.data.pairs },
+              {
+                label: "المحجوز / المنفذ (زوج)",
+                value:
+                  requiredPairs === null
+                    ? "غير محسوب"
+                    : Number(selectedOrder.data.pairs) - requiredPairs,
+              },
+              {
+                label: "المتبقي للتوزيع (زوج)",
+                value: requiredPairs ?? "غير محسوب",
+              },
+              {
+                label: "إجمالي الموزع (زوج)",
+                value: allocatedTotal ?? "غير مكتمل",
+              },
+              {
+                label: "الفرق: الموزع − المتبقي (زوج)",
+                value:
+                  allocatedTotal !== null && requiredPairs !== null
+                    ? allocatedTotal - requiredPairs
+                    : "غير محسوب",
+              },
+            ]}
+          />
+          {requiredPairs === null ? (
+            <Notice
+              tone="warning"
+              text="المتبقي غير محسوب؛ التاريخ غير مكتمل، لا نفترض حصة أو نعيد توزيع إنتاج سابق."
+            />
+          ) : null}
+          <View
+            style={{ ...rtl, flexDirection: "row", flexWrap: "wrap" }}
+            accessibilityLabel="حقول حصص المكائن المختارة"
+          >
+            {machines
+              .filter((machine) => machineIds.includes(machine.id))
+              .map((machine) => (
+                <MachineAllocationQuantity
+                  key={`${selectedOrder.id}:${machine.id}`}
+                  name={machine.data.name}
+                  value={allocations[machine.id] ?? NaN}
+                  onChange={(value) => {
+                    invalidateStart();
+                    setAllocations((previous) => ({
+                      ...previous,
+                      [machine.id]: value,
+                    }));
+                  }}
+                />
+              ))}
+          </View>
+          <Text style={styles.muted}>
+            أدخل حصة موجبة لكل ماكينة؛ مجموع الحصص يساوي المتبقي فقط، وليس كامل
+            الأمر لكل ماكينة. الدرزن 1.1 = 13 زوجًا، وما بعد النقطة باقي أزواج
+            من 0 إلى 11. لا توزيع آلي لعدة مكائن.
+          </Text>
+        </View>
+      ) : null}
       {products.map((product, index) => {
         const order = orders.find((record) => record.id === product.orderId);
         const yarns = snapshot.records.filter((record) =>
@@ -724,7 +992,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         );
         return (
           <View key={index} style={styles.group}>
-            <Text style={styles.title}>منتج {index + 1}</Text>
+            <Text style={styles.title}>منتج الأمر المستلم — يظهر تلقائيًا</Text>
             <Row>
               <Select
                 label="أمر الإنتاج"
@@ -756,70 +1024,57 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                   })),
                 ]}
               />
-              <Select
-                label="صورة المنتج من المرفقات الخاصة"
-                value={product.image}
-                onChange={(value) => update(index, "image", value)}
-                options={[
-                  { label: "بدون صورة", value: "" },
-                  ...attachments
-                    .filter((item) => rasterAttachment(item))
-                    .map((item) => ({
-                      label: item.name || "صورة مرفوعة",
-                      value: item.key,
-                    })),
-                ]}
-              />
-              {products.length > 1 ? (
-                <Button
-                  title="إزالة المنتج"
-                  secondary
-                  danger
-                  disabled={action.disabled}
-                  onPress={() =>
-                    setProducts((previous) =>
-                      previous.filter((_, i) => i !== index),
-                    )
-                  }
-                />
-              ) : null}
             </Row>
             {order ? (
-              <ProductionOrderFields
-                record={order}
-                snapshot={snapshot}
-                machineNames={
-                  machines
-                    .filter((machine) => machineIds.includes(machine.id))
-                    .map((machine) => machine.data.name)
-                    .join("، ") || "لم تُحدد"
-                }
-                shiftName={
-                  snapshot.records.find(
-                    (item) => item.kind === "shift" && item.id === shiftId,
-                  )?.data.name ?? "لم تُحدد"
-                }
-              />
+              <>
+                <OrderMediaGallery
+                  record={order}
+                  snapshot={snapshot}
+                  executionImage={product.image}
+                  executionAttachments={attachments}
+                />
+                <Select
+                  label="صورة التنفيذ من المرفقات الخاصة — منفصلة عن الأصل"
+                  value={product.image}
+                  onChange={(value) => update(index, "image", value)}
+                  options={[
+                    { label: "تضاف عند إنهاء التشغيل", value: "" },
+                    ...attachments
+                      .filter((item) => rasterAttachment(item))
+                      .map((item) => ({
+                        label: item.name || "صورة مرفوعة",
+                        value: item.key,
+                      })),
+                  ]}
+                />
+                <ProductionOrderFields
+                  record={order}
+                  snapshot={snapshot}
+                  machineNames={
+                    machines
+                      .filter((machine) => machineIds.includes(machine.id))
+                      .map((machine) => machine.data.name)
+                      .join("، ") || "لم تُحدد"
+                  }
+                  shiftName={
+                    snapshot.records.find(
+                      (item) => item.kind === "shift" && item.id === shiftId,
+                    )?.data.name ?? "لم تُحدد"
+                  }
+                />
+              </>
             ) : null}
           </View>
         );
       })}
-      <Row>
-        <Button
-          title="إضافة منتج للتشغيل نفسه"
-          secondary
-          disabled={action.disabled || products.length >= 5 || !orders.length}
-          onPress={() =>
-            setProducts((previous) => [
-              ...previous,
-              { orderId: "", yarnRequestId: "", image: "" },
-            ])
-          }
-        />
-      </Row>
+      <Text style={styles.muted}>
+        مرفقات التنفيذ منفصلة عن أصل الأمر؛ الرفع من الجهاز والكاميرا متاح هنا
+        وعند الإنهاء.
+      </Text>
       <Attachments
         value={attachments}
         onChange={(values) => {
+          invalidateStart();
           setAttachments(values);
           const image = values.find((item) => rasterAttachment(item));
           if (image?.key)
@@ -833,7 +1088,6 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         }}
       />
       <Notice text="يحفظ البدء جميع المكائن والمنتجات في معاملة واحدة أو لا يحفظ شيئًا؛ تبقى المدخلات والتوقيع عند الخطأ أو الرد الناقص. راجع البيانات ثم وقّع وأكد البدء أخيرًا." />
-      <Signature value={signature} onChange={setSignature} />
       <Row>
         <Button
           title="بدء المنتجات المحددة الآن"
@@ -845,9 +1099,47 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 !orders.some((order) => order.id === product.orderId),
             )
           }
-          onPress={() => void start()}
+          onPress={() => void reviewStart()}
         />
       </Row>
+      {startReview !== null && !reviewingStart ? (
+        <Notice
+          tone="warning"
+          text="تغير الأمر أو المكائن أو الحصص؛ ألغيت صلاحية المراجعة والتوقيع السابقين. راجع التوزيع مجددًا دون فقد مدخلاتك."
+        />
+      ) : null}
+      {reviewingStart ? (
+        <View style={styles.group}>
+          <Notice
+            tone="warning"
+            text={`مراجعة حصص الأمر ${selectedOrder?.reference}: ${plannedRows.map((row) => `${machines.find((machine) => machine.id === row.machineId)?.data.name}: ${row.plannedPairs} زوج`).join("، ")}. الإجمالي ${allocatedTotal} زوج. لا حفظ قبل التأكيد الأخير.`}
+          />
+          <Signature
+            value={signedStart === startKey ? signature : ""}
+            onChange={(value) => {
+              setSignature(value);
+              setSignedStart(startKey);
+            }}
+          />
+          <Row>
+            <Button
+              title="تأكيد بدء المكائن بالحصص المحددة"
+              disabled={action.disabled}
+              onPress={() => void start()}
+            />
+            <Button
+              title="إلغاء مراجعة بدء المكائن"
+              secondary
+              disabled={action.disabled}
+              onPress={() => {
+                setStartReview(null);
+                setSignature("");
+                setSignedStart("");
+              }}
+            />
+          </Row>
+        </View>
+      ) : null}
     </Card>
   );
 }
@@ -911,21 +1203,10 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   const [needlesUsed, setNeedlesUsedDraft] = useState(
     String(record.data.needlesUsed ?? ""),
   );
-  const [image, setImageDraft] = useState(() =>
-    initialBatchImage(record, order),
+  const [image, setImageDraft] = useState(() => initialBatchImage(record));
+  const [attachments, setAttachmentsDraft] = useState<any[]>(() =>
+    Array.isArray(record.data.attachments) ? [...record.data.attachments] : [],
   );
-  const [attachments, setAttachmentsDraft] = useState<any[]>(() => {
-    const saved = Array.isArray(record.data.attachments)
-      ? [...record.data.attachments]
-      : [];
-    const selected = initialBatchImage(record, order);
-    const inherited = order?.data.attachments?.find(
-      (item: any) => item.key === selected && rasterAttachment(item),
-    );
-    if (inherited && !saved.some((item: any) => item.key === selected))
-      saved.push(inherited);
-    return saved;
-  });
   const [waste, setWasteDraft] = useState(String(record.data.wasteGrams ?? ""));
   const [receiver, setReceiver] = useState("");
   const [signature, setSignature] = useState("");
@@ -1004,6 +1285,8 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   );
   const draftKey = JSON.stringify([
     record.version,
+    record.data.productionAllocationVersion,
+    record.data.plannedPairs,
     currentMaster?.version,
     reviewedTechnicalProductVersion,
     components,
@@ -1079,6 +1362,12 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     setSignedDraft(signatureKey);
   };
   const validateFinish = () => {
+    const allocationError = machineAllocationError(
+      record,
+      firstPairs,
+      secondPairs,
+    );
+    if (allocationError) throw new Error(allocationError);
     if (
       ![firstPairs, secondPairs, needles].every(integer) ||
       firstPairs + secondPairs <= 0
@@ -1102,7 +1391,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
       (!attachments.some(
         (item) => item.key === image && rasterAttachment(item),
       ) &&
-        image !== initialBatchImage(record, order))
+        image !== initialBatchImage(record))
     )
       throw new Error(
         "صورة المنتج الفعلية مطلوبة؛ ارفع صورة PNG أو JPEG أو WebP من المرفقات الخاصة وحددها، ولا يكفي PDF",
@@ -1301,6 +1590,12 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     }, "حُفظت كميات الإنتاج ونتائج الملف الفني تلقائيًا؛ الدفعة الجارية تُنهى وتُحوّل إلى الروسو في معاملة واحدة، وتعديل المنتهية القديمة يبقى قبل الإرسال.");
   const send = () =>
     action.perform(async () => {
+      const allocationError = machineAllocationError(
+        record,
+        record.data.firstPairs,
+        record.data.secondPairs,
+      );
+      if (allocationError) throw new Error(allocationError);
       if (!rossoWorkers.some((worker) => worker.id === Number(receiver)))
         throw new Error("اختر موظفًا من الروسو");
       requireSignature(signature);
@@ -1326,6 +1621,16 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     <Card title={`إنتاج ${record.reference}`}>
       <View style={rtl}>
         <ProductionOrderFields record={record} snapshot={snapshot} />
+        <OrderMediaGallery
+          record={record}
+          snapshot={snapshot}
+          executionImage={
+            record.status === "running" || editingFinished
+              ? image
+              : record.data.image
+          }
+          executionAttachments={attachments}
+        />
         {action.notices}
         {custody ? (
           <View style={styles.group}>
@@ -1375,6 +1680,40 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         ) : (
           <Notice text="إنتاج مباشر — لا عهدة مرتبطة للخصم" />
         )}
+        <ProductionFields
+          fields={[
+            {
+              label: "حصة الماكينة (زوج) — للقراءة فقط",
+              value:
+                record.data.plannedPairs == null
+                  ? "غير مسجلة — دفعة تاريخية؛ لا تُختلق حصة عند العرض"
+                  : record.data.plannedPairs,
+            },
+            ...(record.data.plannedPairs != null
+              ? [
+                  {
+                    label: "الفرق عن حصة الماكينة: الفعلي − المطلوب (زوج)",
+                    value:
+                      Number.isSafeInteger(firstPairs) &&
+                      firstPairs >= 0 &&
+                      Number.isSafeInteger(secondPairs) &&
+                      secondPairs >= 0 &&
+                      Number.isSafeInteger(record.data.plannedPairs)
+                        ? firstPairs + secondPairs - record.data.plannedPairs
+                        : "غير محسوب",
+                  },
+                ]
+              : []),
+          ]}
+        />
+        {record.status === "running" || editingFinished ? (
+          machineAllocationError(record, firstPairs, secondPairs) ? (
+            <Notice
+              tone="warning"
+              text={machineAllocationError(record, firstPairs, secondPairs)!}
+            />
+          ) : null
+        ) : null}
         <Text style={styles.title}>بيان كميات الإنتاج</Text>
         {record.status === "running" || editingFinished ? (
           <>
@@ -1508,7 +1847,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         {record.status === "running" || editingFinished ? (
           <View style={styles.group}>
             <Text style={styles.title}>صورة المنتج الفعلية — مطلوبة للحفظ</Text>
-            <Notice text="ارفع الصورة من الجهاز أو الكاميرا عبر المرفقات الخاصة ثم حددها. PDF ليس صورة منتج؛ لا يلزم إعادة رفع صورة حالية صالحة." />
+            <Notice text="ارفع صورة التنفيذ من الجهاز أو الكاميرا ثم حددها؛ تظهر منفصلة عن أصل الأمر ولا يستوفي الأصل شرط تصوير التنفيذ. PDF ليس صورة منتج. تبقى الصورة المسجلة سابقًا دون استبدال تلقائي." />
             <Attachments value={attachments} onChange={setAttachments} />
             <Select
               label="صورة المنتج الفعلية من المرفقات الخاصة"
@@ -1527,11 +1866,8 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
                   : []),
               ]}
             />
-            <ProductImage value={image} />
           </View>
-        ) : (
-          <ProductImage value={record.data.image} />
-        )}
+        ) : null}
         <Text style={styles.muted}>
           {hasSavedComponents
             ? "المكونات محفوظة في هذه الدفعة؛ لا تُستبدل بتحديثات دليل المنتجات. الملف الفني المحفوظ يظهر بالأوزان والأسعار الفعلية."
@@ -1836,7 +2172,9 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     </Card>
   );
 }
-export function BatchPanel(props: PanelProps) {
+export function BatchPanel(
+  props: PanelProps & { headerActions?: React.ReactNode },
+) {
   const params = useLocalSearchParams<{ orderId?: string }>();
   const initialOrderId =
     typeof params.orderId === "string" ? params.orderId : "";
@@ -1866,6 +2204,7 @@ export function BatchPanel(props: PanelProps) {
   return (
     <View style={[styles.panel, { direction: "rtl" }]}>
       <Row>
+        {props.headerActions}
         <Button
           title={open ? "إخفاء البدء" : "بدء إنتاج جديد"}
           disabled={props.busy}
