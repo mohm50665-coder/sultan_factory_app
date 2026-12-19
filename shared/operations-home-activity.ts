@@ -1,5 +1,5 @@
 import type { OpEvent, OpRecord, OpSnapshot } from "./operations-model";
-import { pairsText, riyadhDate, STAGE_NAMES } from "./operations-model";
+import { pairsText, riyadhDate, riyadhTime, STAGE_NAMES } from "./operations-model";
 import {
   isOrderSignatureImage,
   MATERIALS_ACTION_NAMES,
@@ -49,6 +49,11 @@ const ACTION_NAMES: Record<string, string> = {
   "return.reject": "رفض المرتجع",
   "goal.save": "حفظ الهدف",
   "goal.signManager": "اعتماد المدير للهدف",
+  "goal.approve": "اعتماد المدير العام للهدف الشهري",
+  "goal.return": "إعادة الهدف الشهري للمعدّ مع الملاحظات",
+  "goal.dispute": "رفع ملاحظات التسويق للمدير العام لحسم الهدف",
+  "goal.resolve": "حسم المدير العام ملاحظات الهدف الشهري",
+  "goal.receive": "استلام مسؤول التنفيذ وحفظ الهدف الشهري نهائيًا",
   "record.correct": "تصحيح موثق للسجل",
 };
 const readable = (value: unknown): value is string =>
@@ -132,6 +137,31 @@ export function dailyActivityEntries(
           number(`سعر ${component.name}`, component.unitPricePerKg, "ريال / كجم");
         }
       }
+      if (event.recordKind === "goal" && data.goalWorkflowVersion === 2) {
+        text("نوع الهدف الشهري", ({ production: "إنتاج", custom: "تصنيع خاص", sales: "مبيعات", collection: "تحصيل" } as Record<string, string>)[data.goalType]);
+        for (const [key, label] of [["startAt", "بداية تحقيق الهدف"], ["endAt", "نهاية تحقيق الهدف"]])
+          if (readable(data[key]) && Number.isFinite(Date.parse(data[key]))) text(label, riyadhTime(data[key]));
+        text("معدّ الهدف", data.preparerName);
+        text("المدير العام", data.generalManagerName);
+        text("مسؤول التنفيذ", data.executionName ?? data.executionContact?.name);
+        text("جوال مسؤول التنفيذ", data.executionContact?.phone);
+        text("منصب مسؤول التنفيذ", data.executionContact?.position);
+        number("نسخة محتوى الهدف", data.contentVersion, "");
+        if (Number.isSafeInteger(data.targetPairs) && data.targetPairs >= 0)
+          fields.push({ label: "كمية المبيعات المستهدفة", value: `${data.targetPairs} زوج · ${pairsText(data.targetPairs)}` });
+        for (const [key, label] of [["targetSalesAmount", "قيمة المبيعات المستهدفة"], ["cashSalesAmount", "مبيعات نقدية مستهدفة"], ["creditSalesAmount", "مبيعات آجلة مستهدفة"], ["targetCollectionAmount", "مبلغ التحصيل المستهدف"], ["cashCollectionAmount", "تحصيل نقدي مستهدف"], ["transferCollectionAmount", "تحصيل تحويل مستهدف"]])
+          number(label, data[key], "ريال");
+        for (const [index, line] of (Array.isArray(data.lines) ? data.lines : []).entries()) {
+          if (!line || typeof line !== "object") continue;
+          text(`الصنف ${index + 1}`, line.name);
+          text(`نوع الصنف ${index + 1}`, line.type);
+          text(`مقاس الصنف ${index + 1}`, line.size);
+          text(`لون الصنف ${index + 1}`, line.color);
+          text(`رقم لون الصنف ${index + 1}`, line.kind === "custom" || data.goalType === "custom" ? "بدون رقم" : line.colorNumber);
+          if (Number.isSafeInteger(line.pairs) && line.pairs >= 0)
+            fields.push({ label: `كمية الصنف ${index + 1}`, value: `${line.pairs} زوج · ${pairsText(line.pairs)}` });
+        }
+      }
       for (const [field, label] of [
         ["notes", "الملاحظات"],
         ["actions", "الإجراءات المتخذة"],
@@ -140,6 +170,9 @@ export function dailyActivityEntries(
         ["returnReason", "سبب الإعادة"],
         ["returnNotes", "ملاحظات الإعادة"],
         ["resolutionNotes", "بيان المعالجة"],
+        ["generalApprovalNotes", "رأي المدير العام في الهدف"],
+        ["disputeNotes", "ملاحظات اعتراض التسويق"],
+        ["correctionReason", "سبب تعديل الهدف"],
         ["filingReason", "سبب الحفظ دون تنفيذ"],
         ["instructions", "تعليمات التنفيذ"],
       ])
@@ -217,6 +250,8 @@ export function dailyActivityEntries(
             ? "إرسال أمر الإنتاج إلى التسويق والمبيعات للتعميد"
             : event.action === "sales.deliver" && data.commercialWorkflowVersion === 2
               ? "تسليم المستودع الفعلي دون إنشاء فاتورة مالية"
+              : event.action === "goal.save" && data.goalWorkflowVersion === 2
+                ? "إعداد الهدف الشهري وإرساله للمدير العام"
               : event.action === "sales.approve" && data.commercialWorkflowVersion === 2
                 ? "اعتماد طلب العميل وإعادته للمندوب للإرسال"
             : (ACTION_NAMES[event.action] ?? "إجراء موثق على السجل"),

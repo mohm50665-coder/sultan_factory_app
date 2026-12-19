@@ -38,6 +38,8 @@ import {
   type ReportSection,
   type ReportDetail,
   type ReportSource,
+  type GoalProgressMetric,
+  type GoalProgress,
 } from "../shared/operations-reports";
 import {
   Button,
@@ -92,7 +94,7 @@ const kindNames: Record<string, string> = {
   invoice: "فاتورة",
   collection: "تحصيل",
   return: "مرتجع",
-  goal: "هدف",
+  goal: "هدف شهري",
   machine: "ماكينة",
   shift: "وردية",
   label: "ملصق",
@@ -127,7 +129,13 @@ const actionNames: Record<string, string> = {
   "return.send": "إرسال المرتجع",
   "return.receive": "استلام المرتجع",
   "return.reject": "رفض المرتجع",
-  "goal.save": "حفظ الهدف",
+  "goal.save": "إعداد الهدف الشهري وإرساله للمدير العام",
+  "goal.approve": "اعتماد المدير العام للهدف الشهري",
+  "goal.receive": "استلام مسؤول التنفيذ والحفظ النهائي",
+  "goal.return": "إعادة الهدف إلى المعدّ بالملاحظات",
+  "goal.dispute": "اعتراض مدير التسويق والمبيعات ورفعه للحسم",
+  "goal.resolve": "حسم المدير العام للاعتراض",
+  "goal.signManager": "توقيع المدير للهدف السابق",
   "label.create": "إنشاء ملصق",
   "label.print": "طباعة ملصق",
   "machine.save": "حفظ ماكينة",
@@ -165,6 +173,30 @@ const fieldNames: Record<string, string> = {
   target: "المستهدف",
   startDate: "بداية الهدف",
   endDate: "نهاية الهدف",
+  startAt: "بداية الهدف — التاريخ والوقت بتوقيت الرياض",
+  endAt: "نهاية الهدف — التاريخ والوقت بتوقيت الرياض",
+  goalType: "نوع الهدف الشهري",
+  goalWorkflowVersion: "إصدار دورة الهدف",
+  contentVersion: "إصدار محتوى الهدف",
+  preparerId: "معرّف المعدّ الفعلي",
+  generalManagerId: "معرّف المدير العام المعين",
+  executorId: "معرّف مسؤول التنفيذ",
+  executionName: "اسم مسؤول التنفيذ",
+  targetPairs: "كمية المبيعات المستهدفة (زوج)",
+  targetSalesAmount: "قيمة المبيعات المستهدفة (ريال)",
+  cashSalesAmount: "مستهدف المبيعات المدفوعة فورًا (نقدي / تحويل) — ريال",
+  creditSalesAmount: "مستهدف المبيعات الآجلة (ريال)",
+  targetCollectionAmount: "إجمالي التحصيل المستهدف (ريال)",
+  cashCollectionAmount: "التحصيل النقدي المستهدف (ريال)",
+  transferCollectionAmount: "التحصيل بالتحويل المستهدف (ريال)",
+  generalApprovedAt: "وقت اعتماد المدير العام",
+  generalApprovedContentVersion: "نسخة المحتوى المعتمدة من المدير العام",
+  receiptContentVersion: "نسخة المحتوى المستلمة للتنفيذ",
+  finalSavedAt: "وقت الحفظ النهائي بعد الاستلام",
+  returnNotes: "ملاحظات الإعادة إلى المعدّ",
+  disputeNotes: "ملاحظات الاعتراض",
+  resolutionNotes: "توجيهات الحسم",
+  resolutionDecision: "قرار الحسم",
   receivedGrams: "الخيوط المستلمة (جم)",
   issuedAt: "الصرف",
   originalId: "معرّف المستند الأصلي",
@@ -175,6 +207,14 @@ const fieldNames: Record<string, string> = {
   correctedAt: "وقت التصحيح",
   correctedBy: "منفذ التصحيح",
   replacementId: "معرّف المستند البديل",
+};
+const goalTimestampFields = new Set(["startAt", "endAt", "generalApprovedAt", "receivedAt", "finalSavedAt"]);
+const sourceFieldDisplay = (key: string, value: unknown, kind?: string): string => {
+  if (kind === "goal" && goalTimestampFields.has(key) && typeof value === "string" && value.includes("T") && Number.isFinite(Date.parse(value)))
+    return new Intl.DateTimeFormat("ar-SA", { timeZone: "Asia/Riyadh", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).format(new Date(value)) + " — بتوقيت الرياض";
+  if (key === "goalType") return ({ production: "إنتاج", custom: "تصنيع خاص", sales: "مبيعات", collection: "تحصيل" } as Record<string, string>)[String(value)] ?? "نوع غير مسجل";
+  if (key === "resolutionDecision") return value === "execute" ? "إرسال للتنفيذ ثم الاستلام" : value === "revise" ? "إعادة للمعالجة" : "غير مسجل";
+  return String(value);
 };
 const movementNames: Record<string, string> = {
   in: "وارد",
@@ -349,7 +389,7 @@ function Sources({
       </Text>
     </Pressable>
   ) : (
-    <Text style={styles.muted}>لا مصدر نشاط مسجل.</Text>
+    <Text style={styles.muted}>لا تفاصيل مصدر مسجلة أو مخوّلة للعرض.</Text>
   );
 }
 function ReportDetailView({
@@ -482,7 +522,7 @@ function SectionView({
       ) : null}
       {section.details?.length ? (
         <View style={styles.stack}>
-          <Text style={styles.heading}>ملخص كل ماكينة وتفاصيل التشغيل</Text>
+          <Text style={styles.heading}>{section.id === "plansQuality" ? "تفاصيل الأهداف الشهرية" : "ملخص كل ماكينة وتفاصيل التشغيل"}</Text>
           <Text style={styles.muted}>
             افتح تشغيلات الماكينة ثم المنتج لرؤية مكونات الخيوط. النواقص تظهر
             صراحة؛ المدة من الوقت المسجل وليست قياس حركة لحظيًا، واتحاد المدة
@@ -769,7 +809,7 @@ function SourceModal({
                       .map(([k, label]) => (
                         <Text key={k} style={styles.text}>
                           {label}:{" "}
-                          {String((event?.snapshot ?? record?.data)?.[k])}
+                          {sourceFieldDisplay(k, (event?.snapshot ?? record?.data)?.[k], record?.kind)}
                         </Text>
                       ))}
                     {record?.kind === "correction" &&
@@ -812,6 +852,30 @@ function SourceModal({
     </Modal>
   );
 }
+function GoalMetricCard({ metric, open }: { metric: GoalProgressMetric; open: (sources: ReportSource[]) => void }) {
+  const quantity = (n: number) => metric.unit === "زوج" ? `${numeric(n)} زوج (${numeric(Math.floor(Math.abs(n) / 12))} درزن و${numeric(Math.abs(n) % 12)} زوج${n < 0 ? " — سالب" : ""})` : `${numeric(n)} ${metric.unit}`;
+  return <View style={styles.metric}>
+    <Text style={styles.heading}>{metric.label}</Text>
+    <Text style={styles.text}>المستهدف: {quantity(metric.target)}</Text>
+    <Text style={styles.text}>المتحقق الفعلي: {quantity(metric.achieved)}</Text>
+    <Text style={styles.text}>المتبقي: {quantity(metric.remaining)}</Text>
+    <Text style={styles.text}>الفرق (المتحقق − المستهدف): {quantity(metric.difference)}</Text>
+    <Text style={styles.text}>التجاوز: {quantity(metric.excess)} • نسبة التجاوز: {display(metric.excessPercent)}%</Text>
+    <Text style={styles.heading}>التحقيق: {display(metric.percent)}% — دون قص ما فوق ١٠٠٪</Text>
+    <Sources sources={metric.sources} open={open} />
+  </View>;
+}
+function GoalMetricsView({ progress, open }: { progress: GoalProgress; open: (sources: ReportSource[]) => void }) {
+  return <View style={styles.stack}>
+    <Row>{progress.metrics?.map(metric => <GoalMetricCard key={metric.key} metric={metric} open={open} />)}</Row>
+    {progress.items?.map(item => <View key={item.id} style={styles.listItem}>
+      <Text style={styles.text}>{item.name} • {item.kind === "custom" ? "تصنيع خاص مجمل" : "منتج محفوظ"} • {item.type} • {item.size} • {item.color} • {item.colorNumber || "بدون رقم"}</Text>
+      <GoalMetricCard metric={item} open={open} />
+    </View>)}
+    {progress.notes.map((note, index) => <Text key={index} style={styles.muted}>{note}</Text>)}
+  </View>;
+}
+
 function MetricCards({
   report,
   open,
@@ -990,22 +1054,23 @@ function ReportsWorkspace({
           </Card>
           {kpis ? (
             <Card title="تقدم الأهداف من مصادر الفترة المختارة">
-              <Notice text="المتحقق هنا في تقاطع فترة الهدف مع الفترة المختارة فقط. لا يوزع المستهدف تخمينيًا، والنسبة لا تحسب لفترة هدف جزئية." />
+              <Notice text="المتحقق من أحداث تقاطع فترة الهدف والاختيار. في الأهداف الجديدة يقارن بكامل المستهدف دون توزيع نسبي مع إظهار النقص والتجاوز. النسبة قد تزيد على ١٠٠٪ ولا تمنح إذنًا بتجاوز حصة أمر الإنتاج. تبقى سياسة النسبة للأهداف السابقة كما هي." />
               {report.sections
                 .find((s) => s.id === "plansQuality")!
                 .rows.filter(
                   (r) =>
-                    !["جودة التشغيل", "تصحيح موثق"].includes(
+                    !["جودة التشغيل", "تصحيح موثق", "بند هدف شهري", "إجراء هدف شهري"].includes(
                       String(r.values["النوع"]),
                     ),
                 )
                 .map((r) => (
                   <View key={r.id} style={styles.listItem}>
-                    {Object.entries(r.values).map(([label, value]) => (
+                    {Object.entries(r.values).filter(([label]) => !r.goalProgress || !label.includes(" — ") || ["وقت الإجراء — الرياض"].includes(label)).map(([label, value]) => (
                       <Text key={label} style={styles.text}>
                         {label}: {display(value)}
                       </Text>
                     ))}
+                    {r.goalProgress?.metrics?.length ? <GoalMetricsView progress={r.goalProgress} open={setSources} /> : null}
                     <Sources sources={r.sources} open={setSources} />
                   </View>
                 ))}
@@ -1013,7 +1078,7 @@ function ReportsWorkspace({
                 .find((s) => s.id === "plansQuality")!
                 .rows.some(
                   (r) =>
-                    !["جودة التشغيل", "تصحيح موثق"].includes(
+                    !["جودة التشغيل", "تصحيح موثق", "بند هدف شهري", "إجراء هدف شهري"].includes(
                       String(r.values["النوع"]),
                     ),
                 ) ? (

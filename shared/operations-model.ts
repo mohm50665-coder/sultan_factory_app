@@ -56,6 +56,7 @@ export interface OpActor {
   role: string;
   department?: string | null;
   position?: string | null;
+  phone?: string | null;
   allowedSections?: unknown;
   toolPermissions?: unknown;
   isActive?: number;
@@ -164,12 +165,24 @@ export interface OpSnapshot extends OpState {
     department?: string | null;
     role: string;
     position?: string | null;
+    phone?: string | null;
     isActive?: number;
     allowedSections?: unknown;
     toolPermissions?: unknown;
   }[];
   /** Authoritative active approvers, including their current operations permission claims. */
   orderApprovalManagers?: OpSnapshot["staff"];
+  /** Derived planning read access; never a grant of write privileges. */
+  goalWorkflowAccess?: { readPlanning: boolean; canPrepare: boolean };
+  /** Authorized goal totals, computed before unrelated operational rows are redacted. */
+  goalProgressById?: Record<string, {
+    version: number;
+    contentVersion: number;
+    startAt: string;
+    endAt: string;
+    asOf: string;
+    progress: import("./operations-reports").GoalProgress;
+  }>;
   permissions: OpModule[];
   serverTime: string;
 }

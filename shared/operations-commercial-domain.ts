@@ -13,6 +13,7 @@ import {
   adminLifecycleState,
 } from "./operations-admin-lifecycle";
 import type { OrderMediaFile } from "./operations-order-media";
+import { monthlyFinancialGoalMatches } from "./operations-goals";
 
 export const COMMERCIAL_DOCUMENT_TYPES = [
   "commercialRegistration",
@@ -227,20 +228,7 @@ export function applyCommercialCommand(ctx: CommercialContext): {
     businessDay: string,
     salespersonId = actor.id,
   ) => {
-    const month = riyadhDate(at).slice(0, 7);
-    const match = (goal: OpRecord) =>
-      goal.kind === "goal" &&
-      goal.status === "active" &&
-      active(goal) &&
-      operationalBlockers(state.records, goal).length === 0 &&
-      goal.assigneeId === salespersonId &&
-      goal.data.goalType === type &&
-      /^\d{4}-\d{2}-\d{2}$/.test(goal.data.startDate) &&
-      /^\d{4}-\d{2}-\d{2}$/.test(goal.data.endDate) &&
-      goal.data.startDate.slice(0, 7) === month &&
-      goal.data.endDate.slice(0, 7) === month &&
-      goal.data.startDate <= businessDay &&
-      goal.data.endDate >= businessDay;
+    const match = (goal: OpRecord) => monthlyFinancialGoalMatches(goal, type, businessDay, at, salespersonId, state.records);
     if (
       data.planId !== undefined &&
       data.planId !== null &&
@@ -250,7 +238,7 @@ export function applyCommercialCommand(ctx: CommercialContext): {
       require(goal &&
         match(
           goal,
-        ), "الهدف المرتبط يجب أن يكون هدف الشهر الحالي النشط والمسنَد للبائع وبنوع وفترة مطابقين", "BAD_REQUEST");
+        ), "الهدف المرتبط يجب أن يكون معتمدًا ومستلمًا للمسؤول وبنوع وفترة مطابقين؛ الهدف السابق يلزم أن يكون نشطًا في الشهر الحالي", "BAD_REQUEST");
       return goal!.id;
     }
     const goals = state.records.filter(match);

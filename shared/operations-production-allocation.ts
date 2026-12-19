@@ -1,5 +1,5 @@
 import type { OpRecord } from "./operations-model";
-import { batchUsesProductionSource } from "./operations-production-source";
+import { batchUsesProductionSource, productionPlanLineRecord } from "./operations-production-source";
 
 export interface MachineProductionAllocation {
   machineId: string;
@@ -66,7 +66,11 @@ export function productionOrderUnallocatedPairs(
 export function productionSourceUnallocatedPairs(
   records: readonly OpRecord[],
   source: OpRecord,
+  planLineId?: string,
 ): number | null {
+  if (source.kind === "goal") {
+    try { source = productionPlanLineRecord(source, planLineId); } catch { return null; }
+  }
   const total = source.kind === "production_order" ? source.data.pairs : source.data.target;
   if (!(source.kind === "production_order" || (source.kind === "goal" && source.data.goalType === "production")) ||
       !pairCount(total) || total <= 0)

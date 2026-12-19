@@ -2071,3 +2071,77 @@ describe("documented machine allocations in the actual React UI", () => {
     expect(JSON.stringify(current)).toBe(before);
   });
 });
+
+
+describe("monthly goal line selection in the actual production UI", () => {
+  const signed = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
+  function monthlyPlan() {
+    const lines = [24, 12].map((pairs, index) => {
+      const basics = { name: `صنف الهدف ${index + 1}`, size: "M", color: index ? "أسود" : "أبيض", colorNumber: `00${index + 1}`, type: "رياضي", yarnComposition: [{ name: "قطن ممشط", percentage: 100 }] };
+      return { id: `line-${index + 1}`, kind: "regular", pairs, ...basics, productId: `product-goal-${index + 1}`, productVersion: 1,
+        productSnapshot: { ...basics, id: `product-goal-${index + 1}`, reference: `P-${index + 1}`, version: 1 } };
+    });
+    return make("monthly-plan", "goal", { goalWorkflowVersion: 2, goalType: "production", name: "هدف متعدد الأصناف", target: 36, lines,
+      preparerId: 20, signatureActorId: 20, preparerSignature: signed, preparedAt: now,
+      preparedContentVersion: 1, generalManagerId: 21, generalManagerSignatureActorId: 21, generalManagerSignature: signed, generalApprovedAt: now,
+      executorId: admin.id, assigneeId: admin.id, contentVersion: 1, generalApprovedContentVersion: 1,
+      receiptContentVersion: 1, receiptActorId: admin.id, receiptSignature: signed, receivedAt: now, finalSavedAt: now }, "received");
+  }
+  function formWithPlan(plan = monthlyPlan(), extra: OpRecord[] = []) {
+    plan.ownerId = 20;
+    const form = startForm([plan, ...extra]);
+    button(form.render(), "خطة إنتاج معتمدة").props.onPress();
+    return { ...form, plan };
+  }
+  const planSelect = (elements: Elements) => control(elements, "Select", "خطة الإنتاج المعتمدة — اختر البند");
+  it("offers distinct explicit line identities and never multiplies the whole goal target per product", () => {
+    const form = formWithPlan();
+    const options = planSelect(form.render()).props.options.filter((option: any) => option.value);
+    expect(options.map((option: any) => option.value)).toEqual(["monthly-plan::line-1", "monthly-plan::line-2"]);
+    form.change("Select", "خطة الإنتاج المعتمدة — اختر البند", "monthly-plan::line-2");
+    form.select("RS2");
+    expect(control(form.render(), "Field", "حصة الماكينة RS2 (زوج)").props.value).toBe("12");
+    expect(text(form.render())).toContain("صنف الهدف 2");
+    expect(form.plan.data.target).toBe(36);
+    expect(form.plan.id).toBe("monthly-plan");
+  });
+  it.each(["pending_general_approval", "pending_executor_receipt"])("does not offer goal lines before final receipt: %s", status => {
+    const plan = monthlyPlan(); plan.status = status;
+    const form = formWithPlan(plan);
+    expect(planSelect(form.render()).props.options.filter((option: any) => option.value)).toEqual([]);
+    expect(form.run).not.toHaveBeenCalled();
+  });
+  it("keeps the second line independent of the first line reservation and sends the real plan plus explicit line", async () => {
+    const previous = make("first-line-running", "batch", { sourceKind: "plan", planId: "monthly-plan", planLineId: "line-1", productionAllocationVersion: 1, plannedPairs: 24 }, "running");
+    const form = formWithPlan(monthlyPlan(), [previous]);
+    form.run.mockImplementation(async (command: OpCommand) => {
+      const records = command.data.machineIds.map((machineId: string) => make(`created-${machineId}`, "batch", {
+        ...command.data.products[0], sourceKind: "plan", machineId, shiftId: command.data.shiftId,
+        productionAllocationVersion: 1, plannedPairs: command.data.machineAllocations.find((row: any) => row.machineId === machineId).plannedPairs,
+      }, "running"));
+      return { record: records[0], records };
+    });
+    form.change("Select", "خطة الإنتاج المعتمدة — اختر البند", "monthly-plan::line-2");
+    form.select("RS2"); form.change("Select", "الوردية", shift.id);
+    await form.review(); form.change("Signature", undefined, "signed"); await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).toMatchObject({ sourceKind: "plan", products: [{ planId: "monthly-plan", planLineId: "line-2" }], machineAllocations: [{ machineId: "machine-RS2", plannedPairs: 12 }] });
+    expect(form.run.mock.calls[0][0].data.products[0]).not.toHaveProperty("orderId");
+    expect(planSelect(form.render()).props.value).toBe("");
+    expect(previous.data.plannedPairs).toBe(24);
+  });
+  it("preserves signed input instead of reporting success for another returned plan line", async () => {
+    const form = formWithPlan();
+    form.run.mockImplementation(async (command: OpCommand) => {
+      const record = make("wrong-line-batch", "batch", { sourceKind: "plan", planId: "monthly-plan", planLineId: "line-1", machineId: "machine-RS2", shiftId: shift.id, productionAllocationVersion: 1, plannedPairs: 12 }, "running");
+      return { record, records: [record] };
+    });
+    form.change("Select", "خطة الإنتاج المعتمدة — اختر البند", "monthly-plan::line-2");
+    form.select("RS2"); form.change("Select", "الوردية", shift.id);
+    await form.review(); form.change("Signature", undefined, "signed"); await form.submit();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(notices(form.render())).toContain("رد البدء الجماعي غير مكتمل");
+    expect(planSelect(form.render()).props.value).toBe("monthly-plan::line-2");
+    expect(control(form.render(), "Signature").props.value).toBe("signed");
+  });
+});

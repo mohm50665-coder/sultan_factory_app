@@ -12,7 +12,7 @@ import type {
 import { riyadhTime } from "@/shared/operations-model";
 import { operationDepartment } from "@/shared/operations-engine";
 import { operationsBusinessDate } from "@/shared/operations-reports";
-import { productCostProfileMatches } from "@/shared/operations-commercial-response";
+import { productCostProfileMatches, monthlyGoalReceiptMatches } from "@/shared/operations-commercial-response";
 import {
   Button,
   Field,
@@ -142,6 +142,10 @@ export const statusText = (status: string) =>
     received: "تم الاستلام",
     rejected: "مرفوض",
     active: "قيد التنفيذ",
+    pending_general_approval: "بانتظار اطلاع واعتماد المدير العام",
+    pending_executor_receipt: "معتمد — بانتظار استلام مسؤول التنفيذ",
+    returned_to_preparer: "معاد للمعدّ مع ملاحظات التنفيذ",
+    pending_general_resolution: "اعتراض مرفوع للمدير العام للحسم",
   })[status] || status;
 
 export function stockVariants(snapshot: OpSnapshot): Variant[] {
@@ -280,6 +284,10 @@ export function confirmedCommercialResponse(result: any, action: string, data: O
       !saved.data.costUpdatedAt || saved.data.costSignature !== data.signature) return false;
     if (!productCostProfileMatches(saved.data.technicalProfile, data)) return false;
   }
+  if (action.startsWith("goal.") && (data.goalWorkflowVersion === 2 || record?.data.goalWorkflowVersion === 2 ||
+      ["goal.approve", "goal.return", "goal.dispute", "goal.resolve", "goal.receive"].includes(action))) {
+    if (saved.kind !== "goal" || saved.data.goalWorkflowVersion !== 2 || !monthlyGoalReceiptMatches(result, action, data, record)) return false;
+  }
   return true;
 }
 
@@ -331,7 +339,10 @@ export function useCommands(run: PanelProps["run"], busy: boolean, scopeKey = ""
           "تعذر تأكيد الإجراء؛ احتُفظ بالنموذج والتوقيع لإعادة المحاولة.",
         );
       done?.(result);
-      setConfirmation(`${action.includes("send") ? "تم الإرسال" : "تم الحفظ"} — ${result.record.reference}${result.idempotent ? " (تم تنفيذه مسبقًا دون تكرار)" : ""}`);
+      const monthly = result.record?.kind === "goal" && result.record.data?.goalWorkflowVersion === 2;
+      const confirmationTitle = monthly && action === "goal.receive" ? "تم الاستلام والحفظ النهائي" :
+        action.includes("send") || (monthly && action !== "goal.receive") ? "تم الإرسال" : "تم الحفظ";
+      setConfirmation(`${confirmationTitle} — ${result.record.reference}${result.idempotent ? " (تم تنفيذه مسبقًا دون تكرار)" : ""}`);
     } catch (err) {
       if (!valid()) return;
       // run has already received the rejection; a local notice also covers callers that rethrow.
@@ -628,6 +639,27 @@ export function ModulePrint({ title, rows }: { title: string; rows: any[] }) {
           الإصدار: row.version,
           التوقيع: d.signature ? "موثق" : "غير مسجل",
         };
+        if (row.kind === "goal" && d.goalWorkflowVersion === 2) {
+          const clipped = (!!from && from > d.startDate) || (!!to && to < d.endDate);
+          const complete = !!row.progress && row.progress.evidenceComplete !== false && !clipped;
+          const value = (metric: any, key: string) => complete && metric?.[key] != null ? metric[key] : "غير محسوب";
+          const metrics = (metric: any) => ({ المستهدف: metric?.target ?? d.target,
+            المتحقق: value(metric, "achieved"), المتبقي: value(metric, "remaining"),
+            "الفرق (المتحقق − المستهدف)": value(metric, "difference"), التجاوز: value(metric, "excess"),
+            "الإنجاز %": value(metric, "percent"), "التجاوز %": value(metric, "excessPercent"), الوحدة: metric?.unit || "—" });
+          Object.assign(base, { "نوع الهدف": ({ production: "إنتاج", custom: "تصنيع خاص", sales: "مبيعات", collection: "تحصيل" } as Record<string, string>)[d.goalType],
+            "اسم الهدف": d.name, "بداية الهدف — الرياض": dateTime(d.startAt), "نهاية الهدف — الرياض": dateTime(d.endAt),
+            "معد الهدف": d.preparerName || d.preparerId, "المدير العام": d.generalManagerName || d.generalManagerId,
+            "مسؤول التنفيذ": d.executionName || d.executorId, الجوال: d.executionContact?.phone, المنصب: d.executionContact?.position,
+            "نسخة المحتوى": d.contentVersion, "اعتماد المدير العام": dateTime(d.generalApprovedAt), "رأي المدير العام": d.generalApprovalNotes || "—",
+            "الاستلام والحفظ النهائي": dateTime(d.finalSavedAt), "ملاحظات الإعادة": d.returnNotes || "—", الاعتراض: d.disputeNotes || "—",
+            الحسم: d.resolutionNotes || "—", "سبب التعديل": d.correctionReason || "—",
+            ...(complete ? {} : { "ملاحظة الحساب": clipped ? "لم يعرض إجمالي الهدف الكامل كإنجاز للفترة الجزئية؛ راجع تقرير الأهداف للفترة المحددة." : "أدلة الإنجاز غير مكتملة؛ لم يفترض صفر." }) });
+          return [{ ...base, التفصيل: "ملخص الهدف", ...metrics(row.progress) },
+            ...(row.progress?.metrics ?? []).map((metric: any) => ({ ...base, التفصيل: metric.label, ...metrics(metric) })),
+            ...(row.progress?.items ?? []).map((item: any) => ({ ...base, التفصيل: "بند الهدف", "اسم الصنف": item.name,
+              "نوع الصنف": item.type, المقاس: item.size, اللون: item.color, "رقم اللون": item.colorNumber || "بدون رقم", ...metrics(item) }))];
+        }
         if (row.kind === "goal")
           Object.assign(base, {
             "نوع الهدف": d.goalType,

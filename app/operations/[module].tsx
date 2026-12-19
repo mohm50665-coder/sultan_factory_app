@@ -77,6 +77,12 @@ export default function OperationsModuleScreen() {
     "customer.importBatch",
     "stock.receive",
     "collection.save",
+    "goal.save",
+    "goal.approve",
+    "goal.return",
+    "goal.dispute",
+    "goal.resolve",
+    "goal.receive",
   ].includes(lastAction.current);
   const valid = OP_MODULES.includes(module);
   const Panel = valid ? panels[module] : null;

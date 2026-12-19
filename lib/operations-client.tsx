@@ -5,7 +5,7 @@ import type { OpCommand, OpSnapshot } from "@/shared/operations-model";
 import { readApiJson } from "@/lib/api-response";
 import { validateProductionOrderDeletionResponse } from "@/shared/operations-order-cascade-response";
 import { validateStageDeliveryResponse } from "@/shared/operations-stage-delivery-response";
-import { isCommercialCommand, validateCommercialResponse } from "@/shared/operations-commercial-response";
+import { isCommercialCommand, validateCommercialResponse, isMonthlyGoalCommand, validateMonthlyGoalResponse } from "@/shared/operations-commercial-response";
 
 export async function operationsCall<T>(
   endpoint: string,
@@ -124,6 +124,10 @@ export function useOperations() {
         if (isCommercialCommand(command.action)) {
           if (!snapshot) throw new Error("حدّث البيانات قبل تأكيد الإجراء التجاري");
           validateCommercialResponse(result, { ...command, key }, snapshot);
+        }
+        if (isMonthlyGoalCommand(command, snapshot ?? undefined)) {
+          if (!snapshot) throw new Error("حدّث البيانات قبل تأكيد إجراء الهدف الشهري");
+          validateMonthlyGoalResponse(result, { ...command, key }, snapshot);
         }
         if (command.action === "stage.deliver") {
           if (!snapshot || !result?.snapshot)

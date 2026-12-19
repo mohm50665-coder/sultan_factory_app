@@ -12,6 +12,7 @@ import * as commercialReports from "../shared/operations-commercial-reports";
 import * as commercialResponse from "../shared/operations-commercial-response";
 import * as products from "../shared/operations-products";
 import * as orderApproval from "../shared/operations-order-approval";
+import * as goals from "../shared/operations-goals";
 import type { OpActor, OpCommand, OpRecord, OpSnapshot } from "../shared/operations-model";
 
 const require = createRequire(import.meta.url);
@@ -62,6 +63,7 @@ function harness(actor: OpActor = seller) {
     "../../shared/operations-products": products,
     "@/shared/operations-commercial-response": commercialResponse,
     "@/shared/operations-order-approval": orderApproval,
+    "@/shared/operations-goals": goals,
     "../operations-production/order-composition": { OrderComposition: "OrderComposition" },
     "@/shared/operations-commercial-reports": commercialReports,
     "@/shared/operations-engine": { operationDepartment: (person: OpActor) => person.department || "" },
@@ -92,7 +94,7 @@ function harness(actor: OpActor = seller) {
     effects.forEach(effect => effect());
     return elements;
   }
-  return { load, render, report, openFile, setActor: (value: OpActor) => { actor = value; }, setSession: (value: string | null) => { session = value; } };
+  return { load, render, report, openFile, printed: deps["../operations-ui"].printRecords, setActor: (value: OpActor) => { actor = value; }, setSession: (value: string | null) => { session = value; } };
 }
 function find(elements: React.ReactElement<any>[], type: string, label?: string, index = 0) {
   const matches = elements.filter(element => element.type === type && (!label || element.props.label === label || element.props.title === label));
@@ -265,6 +267,38 @@ describe("actual manager provenance, owner forwarding, filing and warehouse disp
 });
 
 describe("actual independent invoice and collection forms", () => {
+  it.each(["sales", "collection"] as const)("offers received %s goals explicitly, rejects ambiguity and invalidates a changed goal version", async type => {
+    const signature = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1 L20 20"/></svg>')}`;
+    const makeGoal = (id: string): OpRecord => ({ ...record("goal", id, {
+      goalWorkflowVersion: 2, name: id, goalType: type, contentVersion: 1,
+      preparerId: manager.id, signatureActorId: manager.id, preparerSignature: signature,
+      preparedContentVersion: 1, preparedAt: "2026-12-18T08:00:00Z", generalManagerId: 9,
+      generalManagerSignatureActorId: 9, generalManagerSignature: signature, generalApprovedAt: "2026-12-18T08:05:00Z",
+      generalApprovedContentVersion: 1, executorId: seller.id, assigneeId: seller.id, receiptActorId: seller.id,
+      receiptSignature: signature, receiptContentVersion: 1, receivedAt: "2026-12-18T08:10:00Z", finalSavedAt: "2026-12-18T08:10:00Z",
+      startAt: "2026-12-18T00:00:00Z", endAt: "2026-12-31T20:59:59Z",
+    }, "received"), ownerId: manager.id, assigneeId: seller.id });
+    const first = makeGoal("goal-one"), second = makeGoal("goal-two");
+    const pending = { ...makeGoal("pending"), status: "pending_executor_receipt" };
+    const other = { ...makeGoal("other-person"), assigneeId: 99 };
+    const ui = fixture(type === "sales" ? "invoice-form" : "collection", type === "sales" ? "InvoiceForm" : "Collections", { snapshot: snapshot([first, second, pending, other]) });
+    if (type === "sales") { fillInvoice(ui); ui.change("Attachments", undefined, [pdf]); }
+    else {
+      ui.change("Select", "العميل من الدليل المعتمد", customer.id); ui.change("Field", "المبلغ المحصل (ريال)", "100");
+      ui.change("Field", "رقم سند التحصيل", "RC-GOAL"); ui.change("Field", "تاريخ سند التحصيل", "2026-12-19"); ui.change("Attachments", undefined, [image]);
+    }
+    const label = type === "sales" ? "الهدف الشهري للمبيعات" : "الهدف الشهري للتحصيل";
+    const save = type === "sales" ? "حفظ الفاتورة الفعلية" : "حفظ التحصيل";
+    expect(find(ui.render(), "Select", label).props.options.map((item: any) => item.value)).toEqual(["", first.id, second.id]);
+    ui.change("Signature", undefined, "signed-before-selection"); await ui.press(save); expect(ui.run).not.toHaveBeenCalled();
+    ui.change("Select", label, second.id); expect(find(ui.render(), "Signature").props.value).toBe("");
+    ui.change("Signature", undefined, "signed-selected-goal"); await ui.press(save);
+    expect(ui.run.mock.calls[0][0]).toMatchObject({ action: type === "sales" ? "invoice.save" : "collection.save", data: { planId: second.id, signature: "signed-selected-goal" } });
+    ui.change("Select", label, first.id); ui.change("Signature", undefined, "signed-current-version");
+    ui.props.snapshot = snapshot([{ ...first, version: first.version + 1 }, second, pending, other]);
+    expect(find(ui.render(), "Button", save).props.disabled).toBe(true);
+    const count = ui.run.mock.calls.length; await ui.press(save); expect(ui.run.mock.calls).toHaveLength(count);
+  });
   it("requires actual evidence, credit due date and fresh signature; submits exact dozen/pair total", async () => {
     const ui = fixture("invoice-form", "InvoiceForm"); fillInvoice(ui); ui.change("Select", "طريقة سداد الفاتورة", "credit"); ui.change("Signature", undefined, "signed"); await ui.press("حفظ الفاتورة الفعلية"); expect(ui.run).not.toHaveBeenCalled();
     ui.change("Field", "تاريخ استحقاق الفاتورة الآجلة", "2027-01-19"); ui.change("Attachments", undefined, [pdf]); expect(find(ui.render(), "Signature").props.value).toBe(""); ui.change("Signature", undefined, "signed-last"); await ui.press("حفظ الفاتورة الفعلية");
@@ -308,6 +342,21 @@ describe("actual independent invoice and collection forms", () => {
 
 
 describe("correction-aware summary and legacy compatibility", () => {
+  it("prints monthly goal metrics and item details without showing a full-period total for a clipped period", async () => {
+    const goal = record("goal", "monthly-print", { goalWorkflowVersion: 2, goalType: "production", name: "هدف الطباعة", target: 12,
+      startDate: "2026-12-01", endDate: "2026-12-31", startAt: "2026-11-30T21:00:00Z", endAt: "2026-12-31T20:59:59Z",
+      executionName: "مدير الإنتاج", executionContact: { phone: "0500000001", position: "مدير" }, contentVersion: 1 }, "received");
+    const metric = { target: 12, achieved: 15, remaining: 0, difference: 3, excess: 3, percent: 125, excessPercent: 25, unit: "زوج" };
+    const ui = fixture("common", "ModulePrint", { title: "أهداف شهرية", rows: [{ ...goal, progress: { ...metric,
+      metrics: [{ ...metric, label: "الإنتاج الفعلي" }], items: [{ ...metric, name: "منتج", type: "رياضي", size: "M", color: "أبيض", colorNumber: "0031" }] } }] });
+    await ui.press("طباعة السجلات");
+    const full = ui.printed.mock.calls[0][1];
+    expect(full.find((row: any) => row.التفصيل === "الإنتاج الفعلي")).toMatchObject({ المتحقق: 15, التجاوز: 3, "الإنجاز %": 125 });
+    expect(full.find((row: any) => row.التفصيل === "بند الهدف")).toMatchObject({ "اسم الصنف": "منتج", "رقم اللون": "0031", المقاس: "M" });
+    ui.change("Field", "طباعة من (اختياري)", "2026-12-19"); ui.change("Field", "إلى (اختياري)", "2026-12-19");
+    await ui.press("طباعة السجلات");
+    expect(ui.printed.mock.calls[1][1].every((row: any) => row.المتحقق === "غير محسوب" && row["الإنجاز %"] === "غير محسوب")).toBe(true);
+  });
   it("uses authoritative financial correction deltas in the top summary and restores canceled invoice capacity", () => {
     const current = sale("partial"); current.data.lines[0].deliveredPairs = 24;
     const invoice = record("invoice", "actual", { commercialWorkflowVersion: 2, invoiceNumber: "ACT-1", invoiceDate: "2026-12-19", saleId: current.id, customerId: customer.id, pairs: 12, amount: 200 }, "issued");

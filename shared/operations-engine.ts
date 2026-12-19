@@ -1,3 +1,4 @@
+import { isGoalV2, monthlyGoalCanRead, monthlyGoalTransition, MonthlyGoalError, MONTHLY_GOAL_ACTIONS } from "./operations-goals";
 import {
   applyCommercialCommand,
   isCommercialV2,
@@ -16,7 +17,7 @@ import {
 } from "./operations-production-commands";
 import { calculateProductionYarnUsage } from "./operations-production-calculations";
 import { productionOrderUnallocatedPairs, productionSourceUnallocatedPairs } from "./operations-production-allocation";
-import { resolveProductionSource, productionPlanIsAvailable, productionPlanHasEffects, productionPlanProductBinding, productionSourceIdentity, batchUsesProductionSource } from "./operations-production-source";
+import { resolveProductionSource, productionPlanIsAvailable, productionPlanHasEffects, productionPlanProductBinding, productionSourceIdentity, batchUsesProductionSource, productionPlanLineRecord } from "./operations-production-source";
 import {
   canonicalBatchYarnUsage,
   getYarnCustodyBalance,
@@ -92,7 +93,7 @@ import {
   type RecordKind,
 } from "./operations-model";
 
-const PRODUCTION_SOURCE_FIELDS = ["sourceKind", "productionSourceId", "sourceReference", "sourceDate", "sourceVersion", "sourcePairs", "planId", "planApprovedVersion", "planApprovalSnapshot", "sourceMediaSnapshot"];
+const PRODUCTION_SOURCE_FIELDS = ["sourceKind", "productionSourceId", "sourceReference", "sourceDate", "sourceVersion", "sourcePairs", "planId", "planReference", "planDate", "planLineId", "planLineSnapshot", "planContentVersion", "planReceiptContentVersion", "planApprovedVersion", "planApprovalSnapshot", "sourceMediaSnapshot"];
 
 /** This module has no I/O. IDs, signatures, timestamps and every quantity effect are server-owned. */
 export class OperationsError extends Error {
@@ -269,6 +270,7 @@ const modules: Record<RecordKind, OpModule> = {
 function canSee(r: OpRecord, a: OpActor): boolean {
   if (a.isActive === 0) return false;
   if (admin(a)) return true;
+  if (isGoalV2(r)) return adminLifecycleState(r) !== "deleted" && monthlyGoalCanRead(r, a);
   if (adminLifecycleState(r) === "deleted") return false;
   if (
     boardReader(a) &&
@@ -887,6 +889,11 @@ const actionKinds: Record<string, RecordKind> = {
   "return.reject": "return",
   "goal.save": "goal",
   "goal.signManager": "goal",
+  "goal.approve": "goal",
+  "goal.return": "goal",
+  "goal.dispute": "goal",
+  "goal.resolve": "goal",
+  "goal.receive": "goal",
   "record.correct": "correction",
   "record.delete": "correction",
   "record.disable": "correction",
@@ -898,6 +905,7 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "الحساب غير مفعّل",
     "FORBIDDEN",
   );
+  if ((r && isGoalV2(r) && action.startsWith("goal.")) || (MONTHLY_GOAL_ACTIONS as readonly string[]).includes(action)) return;
   if (isRecordLifecycleAction(action) || action === "order.deleteCascade") {
     check(
       admin(a) && a.isActive === 1,
@@ -1151,6 +1159,8 @@ export function applyCommand(
       (/^[A-Za-z0-9._:-]{1,128}$/.test(command.key) || internalKey),
     "مفتاح الإجراء غير صالح",
   );
+  if (command.action === "goal.save" && command.data?.goalWorkflowVersion !== undefined)
+    check(command.data.goalWorkflowVersion === 2, "إصدار دورة الأهداف غير صالح");
   const kind = actionKinds[command.action];
   check(kind, "إجراء غير معروف");
   check(
@@ -1491,6 +1501,13 @@ export function applyCommand(
         "الخطة غير مخوّلة",
         "FORBIDDEN",
       );
+      if (isGoalV2(plan) && ["production", "custom"].includes(plan.data.goalType)) {
+        const lines = plan.data.lines;
+        check(Array.isArray(lines) && lines.length > 0, "الهدف المرتبط لا يحتوي بنودًا");
+        const lineId = data.planLineId ?? (lines.length === 1 ? lines[0].id : undefined);
+        check(typeof lineId === "string" && lines.some((line: OpData) => line.id === lineId), "اختر بند الهدف المرتبط صراحة");
+        data.planLineId = lineId;
+      }
     }
   };
   const save = (k: RecordKind, data: OpData): OpRecord => {
@@ -1853,6 +1870,7 @@ export function applyCommand(
         ),
         ...fields(batch.data, PRODUCTION_SOURCE_FIELDS),
         planId: batch.data.planId,
+        planLineId: batch.data.planLineId,
         firstPairs: first,
         secondPairs: second,
         deliveredFirstPairs: 0,
@@ -2351,6 +2369,7 @@ export function applyCommand(
         "signature",
         "attachments",
         "planId",
+        "planLineId",
         "orderKind",
         "instructions",
       ]),
@@ -3245,7 +3264,7 @@ export function applyCommand(
         ...(d.productionEntryVersion === 3
           ? { productionEntryVersion: 3 }
           : {}),
-        ...productionSourceIdentity(order),
+        ...productionSourceIdentity(order, state.records),
         ...(!isPlan ? productionOrderIdentity(state.records, order) : {}),
         ...(!isPlan ? { orderKind: order.data.orderKind ?? "product" } : {}),
         instructions: order.data.instructions ?? "",
@@ -3265,6 +3284,7 @@ export function applyCommand(
           "targetIdentity",
         ]),
         planId: isPlan ? order.id : order.data.planId,
+        planLineId: order.data.planLineId,
         yarnRequestId: d.yarnRequestId,
         name: order.data.name,
         size: order.data.size,
@@ -3372,7 +3392,12 @@ export function applyCommand(
       );
     }
     const planSource = record!.data.sourceKind === "plan";
-    const order = get(planSource ? record!.data.planId : record!.data.orderId, planSource ? "goal" : "production_order");
+    const rawSource = get(planSource ? record!.data.planId : record!.data.orderId, planSource ? "goal" : "production_order");
+    let order = rawSource;
+    if (planSource) {
+      try { order = productionPlanLineRecord(rawSource, record!.data.planLineId); }
+      catch (error) { fail(error instanceof Error ? error.message : "بند الخطة غير صالح"); }
+    }
     if (linkedCustody) {
       check(!planSource, "عهدة مواد الأمر لا تستخدم لخطة مستقلة");
       const request = get(record!.data.yarnRequestId, "yarn_request");
@@ -4119,6 +4144,7 @@ export function applyCommand(
           "grade",
         ]),
         planId: record!.data.planId,
+        planLineId: record!.data.planLineId,
       },
       "pending_approval",
     );
@@ -4597,6 +4623,18 @@ export function applyCommand(
         ...(replacement ? { replacementRecordId: replacement.id } : {}),
       });
     record = correction;
+  } else if (a.startsWith("goal.") && (isGoalV2(record) || d.goalWorkflowVersion === 2 || (MONTHLY_GOAL_ACTIONS as readonly string[]).includes(a))) {
+    check(a !== "goal.signManager", "الهدف الشهري يتطلب اعتماد المدير العام ثم قبول مسؤول التنفيذ");
+    check(d.goalWorkflowVersion === undefined || d.goalWorkflowVersion === 2, "لا يمكن تغيير إصدار دورة الهدف");
+    try {
+      const next = monthlyGoalTransition(a, record, d, actor, at, options.staff ?? [], productCatalog(), record ? productionPlanHasEffects(state, record) : false);
+      record = save("goal", next.data);
+      record.status = next.status;
+      record.assigneeId = next.assigneeId;
+    } catch (error) {
+      if (error instanceof MonthlyGoalError) fail(error.message, error.code);
+      fail(error instanceof Error ? error.message : "بيانات الهدف الشهري غير صالحة");
+    }
   } else if (a === "goal.signManager") {
     signed();
     check(record!.status === "active", "الهدف غير نشط");

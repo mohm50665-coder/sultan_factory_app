@@ -1,5 +1,6 @@
 import type { OpCommand, OpRecord, OpSnapshot } from "./operations-model";
 import { normalizeTechnicalProfile } from "./operations-products";
+export { isMonthlyGoalCommand, validateMonthlyGoalResponse, monthlyGoalReceiptMatches } from "./operations-goal-response";
 
 const ACTIONS = new Set([
   "customer.save", "customer.importBatch", "stock.receive", "invoice.save",

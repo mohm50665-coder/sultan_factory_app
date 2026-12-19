@@ -923,3 +923,42 @@ describe("commercial v2 real reducer", () => {
     ).toHaveLength(1);
   });
 });
+
+
+describe("received monthly goal financial binding", () => {
+  function monthly(type = "sales", patch: OpData = {}, status = "received"): OpRecord {
+    return { ...goal(`monthly-${type}`, type), status, version: 3, data: {
+      goalWorkflowVersion: 2, goalType: type, name: "هدف مالي معتمد", startDate: "2026-12-19", endDate: "2026-12-19",
+      startAt: "2026-12-19T08:00:00Z", endAt: "2026-12-19T10:00:00Z", contentVersion: 1,
+      preparerId: manager.id, signatureActorId: manager.id, preparerSignature: signature, preparedAt: "2026-12-19T07:00:00Z", preparedContentVersion: 1,
+      generalManagerId: admin.id, generalManagerSignatureActorId: admin.id, generalManagerSignature: signature, generalApprovedAt: "2026-12-19T07:10:00Z", generalApprovedContentVersion: 1,
+      executorId: seller.id, assigneeId: seller.id, receiptActorId: seller.id, receiptSignature: signature, receivedAt: "2026-12-19T07:20:00Z", finalSavedAt: "2026-12-19T07:20:00Z", receiptContentVersion: 1,
+      ...patch,
+    } };
+  }
+  const receipt = (customerId: string, planId?: string) => ({ customerId, amount: 80, method: "cash", receiptNumber: "MONTHLY-R-1", receiptDate: "2026-12-19", receiptAttachments: [image], signature, ...(planId ? { planId } : {}) });
+  it("auto-links actual issued invoice and actual collection to received v2 goals without stock writes", () => {
+    const state = EMPTY_OP_STATE(); state.records.push(monthly(), monthly("collection"));
+    const h = harness(state), customer = h.customer();
+    expect(h.invoice(undefined, customer).data.planId).toBe("monthly-sales");
+    expect(h.run("collection.save", receipt(customer.id)).data.planId).toBe("monthly-collection");
+    expect(h.state.movements).toEqual([]);
+  });
+  it.each([
+    ["pending", {}, "pending_executor_receipt"],
+    ["stale", { receiptContentVersion: 0 }, "received"],
+    ["too early", { startAt: "2026-12-19T09:01:00Z" }, "received"],
+    ["too late", { endAt: "2026-12-19T08:59:00Z" }, "received"],
+    ["not yet received", { receivedAt: "2026-12-19T09:01:00Z", finalSavedAt: "2026-12-19T09:01:00Z" }, "received"],
+  ])("rejects explicit %s goal binding atomically", (_label, patch, status) => {
+    const state = EMPTY_OP_STATE(); state.records.push(monthly("collection", patch as OpData, String(status)));
+    const h = harness(state), customer = h.customer(), before = structuredClone(h.state);
+    expect(() => h.run("collection.save", receipt(customer.id, "monthly-collection"))).toThrow("الهدف المرتبط");
+    expect(h.state).toEqual(before);
+  });
+  it("accepts a precise period crossing month boundaries, not only a current-month day-only legacy plan", () => {
+    const state = EMPTY_OP_STATE(); state.records.push(monthly("collection", { startAt: "2026-11-30T08:00:00Z", endAt: "2027-01-02T10:00:00Z" }));
+    const h = harness(state), customer = h.customer();
+    expect(h.run("collection.save", receipt(customer.id, "monthly-collection")).data.planId).toBe("monthly-collection");
+  });
+});

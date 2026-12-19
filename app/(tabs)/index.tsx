@@ -34,9 +34,9 @@ export const MODULE_DETAILS: Record<
   { label: string; icon: string; description: string }
 > = {
   planning: {
-    label: "التخطيط",
+    label: "الأهداف الشهرية",
     icon: "flag",
-    description: "الأهداف والمستهدف والمتحقق والوقت المتبقي",
+    description: "إعداد الأهداف واعتماد المدير العام والاستلام والإنجاز",
   },
   orders: {
     label: "أمر إنتاج",

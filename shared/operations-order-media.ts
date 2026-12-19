@@ -241,7 +241,7 @@ export function sharedExecutionImageForRecord(
       return (
         row.kind === "batch" &&
         row.id !== record.id &&
-        (planId ? data.sourceKind === "plan" && data.planId === planId && !data.orderId && data.planApprovedVersion === batch?.data.planApprovedVersion : data.sourceKind !== "plan" && data.orderId === orderId) &&
+        (planId ? data.sourceKind === "plan" && data.planId === planId && !data.orderId && data.planApprovedVersion === batch?.data.planApprovedVersion && data.planLineId === batch?.data.planLineId && data.productId === batch?.data.productId : data.sourceKind !== "plan" && data.orderId === orderId) &&
         data.productionEntryVersion === 3 &&
         (data.productionOrderId === undefined ||
           data.productionOrderId === orderId) &&

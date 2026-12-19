@@ -117,3 +117,58 @@ describe("home daily activity: authorized immutable event details", () => {
     }
   });
 });
+
+
+describe("monthly goal actions in daily activity", () => {
+  const monthly = (action = "goal.save") => {
+    const goal = { ...record(), kind: "goal" as const, reference: "GOAL-000001", data: { name: "نسخة لاحقة", lines: [{ name: "اسم لاحق" }] } };
+    const saved = { ...event(), recordKind: "goal" as const, action, snapshot: {
+      goalWorkflowVersion: 2, goalType: "production", startAt: "2026-12-19T07:00:00Z", endAt: "2026-12-31T16:00:00Z",
+      preparerName: "معدّ الخطة", generalManagerName: "المدير العام", executionContact: { name: "مسؤول التنفيذ", phone: "0500000000", position: "مدير الإنتاج" },
+      lines: [{ name: "منتج الحدث", type: "رياضي", size: "M", color: "أبيض", colorNumber: "001-A", pairs: 13 }],
+      notes: "توجيه موثق", _command: { key: "private-command-key", data: { neverExpose: "hidden" } },
+    } };
+    return { goal, saved };
+  };
+  it("shows the historical line identity, explicit period and assigned contact without reading a newer goal", () => {
+    const { goal, saved } = monthly();
+    const [entry] = dailyActivityEntries(snapshot([saved], [goal]), "2026-12-19");
+    expect(entry.title).toBe("إعداد الهدف الشهري وإرساله للمدير العام");
+    expect(entry.fields).toContainEqual({ label: "الصنف 1", value: "منتج الحدث" });
+    expect(entry.fields).toContainEqual({ label: "رقم لون الصنف 1", value: "001-A" });
+    expect(entry.fields).toContainEqual({ label: "كمية الصنف 1", value: "13 زوج · 1 درزن و1 زوج" });
+    expect(entry.fields).toContainEqual({ label: "جوال مسؤول التنفيذ", value: "0500000000" });
+    expect(entry.fields.filter(field => field.label.includes("تحقيق الهدف"))).toHaveLength(2);
+    expect(JSON.stringify(entry.fields)).not.toMatch(/اسم لاحق|private-command-key|neverExpose|hidden/);
+  });
+  it.each([
+    ["goal.approve", "اعتماد المدير العام"], ["goal.return", "إعادة الهدف الشهري"],
+    ["goal.dispute", "رفع ملاحظات التسويق"], ["goal.resolve", "حسم المدير العام"], ["goal.receive", "الحفظ"],
+  ])("names the signed %s decision", (action, title) => {
+    const { goal, saved } = monthly(action);
+    const [entry] = dailyActivityEntries(snapshot([saved], [goal]), "2026-12-19");
+    expect(entry.title).not.toBe("إجراء موثق على السجل");
+    if (action === "goal.receive") expect(entry.title).toContain("حفظ الهدف");
+    else expect(entry.title).toContain(title);
+    expect(entry.fields).toContainEqual({ label: "الملاحظات", value: "توجيه موثق" });
+  });
+  it("preserves zero-valued payment splits and explicit custom planning placeholders", () => {
+    const { goal, saved } = monthly();
+    const data: any = { ...saved.snapshot, goalType: "custom", targetCollectionAmount: 100, cashCollectionAmount: 0, transferCollectionAmount: 100,
+      lines: [{ name: "تصنيع مخصص", type: "تصنيع خاص", size: "مقاسات مختلفة", color: "ألوان مختلفة", colorNumber: "", pairs: 24 }] };
+    const [entry] = dailyActivityEntries(snapshot([{ ...saved, snapshot: data }], [goal]), "2026-12-19");
+    expect(entry.fields).toContainEqual({ label: "رقم لون الصنف 1", value: "بدون رقم" });
+    expect(entry.fields).toContainEqual({ label: "تحصيل نقدي مستهدف", value: "0 ريال" });
+  });
+  it("uses authoritative executionName and decision metadata rather than later directory values", () => {
+    const { goal, saved } = monthly("goal.resolve");
+    const data = { ...saved.snapshot, executionName: "المنفذ المسجل عند الإجراء", contentVersion: 2, targetPairs: 24,
+      generalApprovalNotes: "رأي المدير الفعلي", disputeNotes: "اعتراض التسويق الفعلي", correctionReason: "معالجة الفترة" };
+    const [entry] = dailyActivityEntries(snapshot([{ ...saved, snapshot: data }], [goal]), "2026-12-19");
+    expect(entry.fields).toContainEqual({ label: "مسؤول التنفيذ", value: "المنفذ المسجل عند الإجراء" });
+    expect(entry.fields).toContainEqual({ label: "نسخة محتوى الهدف", value: "2" });
+    expect(entry.fields).toContainEqual({ label: "كمية المبيعات المستهدفة", value: "24 زوج · 2 درزن و0 زوج" });
+    expect(entry.fields).toContainEqual({ label: "رأي المدير العام في الهدف", value: "رأي المدير الفعلي" });
+    expect(entry.fields).toContainEqual({ label: "ملاحظات اعتراض التسويق", value: "اعتراض التسويق الفعلي" });
+  });
+});

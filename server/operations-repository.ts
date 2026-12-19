@@ -1,3 +1,5 @@
+import { isGoalV2, monthlyGoalWriter } from "../shared/operations-goals";
+import { calculateGoalProgress, type ReportSource } from "../shared/operations-reports";
 import {
   canUseCommercialImport,
   readAuthorizedCommercialImportFile,
@@ -503,7 +505,7 @@ async function activeStaff(tx: OperationsDatabase): Promise<OpActor[]> {
   // Intentionally explicit columns: passwords, emails, openIds and tokens are never selected.
   return rows(
     await tx.execute(
-      sql`SELECT id,name,role,department,position,isActive,allowedSections,toolPermissions FROM users WHERE isActive=1 ORDER BY id`,
+      sql`SELECT id,name,role,department,position,phone,isActive,allowedSections,toolPermissions FROM users WHERE isActive=1 ORDER BY id`,
     ),
   ).map((row) => ({
     id: Number(row.id),
@@ -511,6 +513,7 @@ async function activeStaff(tx: OperationsDatabase): Promise<OpActor[]> {
     role: String(row.role),
     department: row.department,
     position: row.position,
+    phone: row.phone,
     isActive: Number(row.isActive),
     allowedSections: row.allowedSections,
     toolPermissions: row.toolPermissions,
@@ -529,20 +532,44 @@ function snapshot(
   productCatalog?: OpRecord[],
   customerCatalog?: OpRecord[],
 ): OpSnapshot {
+  const visible = visibleState(state, actor);
+  const permissions = permissionsFor(actor);
+  const readPlanning = visible.records.some(isGoalV2);
+  if (readPlanning && !permissions.includes("planning")) permissions.push("planning");
+  const serverTime = new Date().toISOString();
+  const visibleRecordIds = new Set(visible.records.map(row => row.id));
+  const visibleEventIds = new Set(visible.events.map(row => row.id));
+  const visibleMovementIds = new Set(visible.movements.map(row => row.id));
+  const scopeSources = <T extends { sources: ReportSource[]; sourceIds: string[] }>(value: T): T => {
+    const sources = value.sources.filter(item => visibleRecordIds.has(item.recordId) &&
+      (!item.eventId || visibleEventIds.has(item.eventId)) && (!item.movementId || visibleMovementIds.has(item.movementId)));
+    return { ...value, sources, sourceIds: [...new Set(sources.map(item => item.recordId))] };
+  };
+  const goalProgressById = Object.fromEntries(visible.records.filter(isGoalV2).map(goal => {
+    const progress = calculateGoalProgress(goal, state, new Date(serverTime));
+    return [goal.id, { version: goal.version, contentVersion: goal.data.contentVersion,
+      startAt: goal.data.startAt, endAt: goal.data.endAt, asOf: serverTime,
+      progress: { ...scopeSources(progress), metrics: progress.metrics?.map(scopeSources), items: progress.items?.map(scopeSources) },
+    }];
+  }));
   return {
-    ...visibleState(state, actor),
-    staff: staff.map(({ id, name, department, role, position }) => ({
+    ...visible,
+    staff: staff.map(({ id, name, department, role, position, phone, isActive }) => ({
       id,
       name,
       department,
       role,
       position,
+      phone,
+      isActive,
     })),
     orderApprovalManagers: staff
       .filter(isSalesApprovalManager)
       .map((person) => ({ ...person })),
-    permissions: permissionsFor(actor),
-    serverTime: new Date().toISOString(),
+    permissions,
+    goalWorkflowAccess: { readPlanning, canPrepare: monthlyGoalWriter(actor) },
+    goalProgressById,
+    serverTime,
     accountingCustomersStatus: "not_connected",
     ...(customerCatalog !== undefined && canReadOperationCustomerCatalog(actor)
       ? { customerCatalog }
@@ -763,7 +790,7 @@ function validateTargets(
     )
   )
     find(d.receiverId);
-  if (command.action === "goal.save") {
+  if (command.action === "goal.save" && d.goalWorkflowVersion !== 2 && !isGoalV2(record)) {
     const id = d.assigneeId ?? record?.data.assigneeId;
     const target = find(id);
     const productionPlan = (d.goalType ?? record?.data.goalType) === "production";

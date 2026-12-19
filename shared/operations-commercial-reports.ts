@@ -6,6 +6,8 @@ import type {
   OpMovement,
 } from "./operations-model";
 
+import { goalReceiptIsCurrent } from "./operations-goals";
+
 // Deliberately independent of operations-reports.ts: that module consumes these
 // structural sections. Never resolve a document outside the authorized snapshot.
 export interface CommercialSource {
@@ -60,6 +62,26 @@ export interface CommercialMonthlyGoal {
   to: string;
   sources: CommercialSource[];
   notes: string[];
+  metrics?: GoalProgressMetric[];
+  excess?: number;
+  difference?: number;
+  excessPercent?: number | null;
+}
+/** Quantity stays in pairs. Money is rounded to two decimals, never allocated by quantity. */
+export interface GoalProgressMetric {
+  key: string;
+  label: string;
+  target: number;
+  achieved: number;
+  remaining: number;
+  excess: number;
+  /** Signed achieved minus target; negative means shortage. */
+  difference: number;
+  percent: number | null;
+  excessPercent: number | null;
+  unit: string;
+  sources: CommercialSource[];
+  sourceIds: string[];
 }
 export interface CommercialReport {
   from: string;
@@ -426,6 +448,142 @@ const quantityForFact = (f: Fact, index?: number): number | null => {
     ? -amount
     : null;
 };
+/** Shared additive contract consumed by monthly reports and calculateGoalProgress. */
+export function goalProgressMetric(
+  key: string, label: string, target: number, achieved: number, unit: string,
+  sources: CommercialSource[] = [],
+): GoalProgressMetric {
+  const normalize = (n: number) => Number(n.toFixed(unit === "ريال" ? 2 : 6));
+  target = normalize(target); achieved = normalize(achieved);
+  const difference = normalize(achieved - target), excess = Math.max(0, difference);
+  const evidence = unique(sources);
+  return { key, label, target, achieved, difference, excess,
+    remaining: Math.max(0, normalize(target - achieved)),
+    percent: target > 0 ? round(achieved * 100 / target) : null,
+    excessPercent: target > 0 ? round(excess * 100 / target) : null,
+    unit, sources: evidence, sourceIds: [...new Set(evidence.map(s => s.recordId))] };
+}
+export const goalTimestamp = (value: unknown): number | null => {
+  if (typeof value !== "string" || !value.includes("T") || !commercialBusinessDate(value)) return null;
+  const n = Date.parse(value);
+  return Number.isFinite(n) ? n : null;
+};
+/** Do not credit an unapproved/unreceived semantic version, even if its status was forged. */
+export function goalV2ExecutionReady(goal: OpRecord): boolean {
+  return goalReceiptIsCurrent(goal);
+}
+/** Exact business occurrence. A date-only historical fact is included only for a whole covered day. */
+function preciseFinancialTime(f: Fact, state: OpState, lower: number, upper: number, notes: Set<string>): number | null {
+  const d = f.original.data;
+  if (f.correction && goalTimestamp(f.record.data.correctedAt) === null && goalTimestamp(f.source.at) === null) {
+    notes.add("تصحيح بلا وقت إجراء موثق؛ لم يستخدم createdAt بدل وقت التصحيح."); return null;
+  }
+  if (!f.correction && f.kind === "collection" && d.receiptDate == null && d.savedAt == null && d.collectedAt == null && !f.source.at) {
+    notes.add("تحصيل بلا تاريخ/وقت قبض فعلي موثق؛ لم يستخدم createdAt بدل القبض."); return null;
+  }
+  if (!f.correction && f.kind !== "return" && (f.kind === "invoice" ? d.invoiceDate : d.receiptDate) != null &&
+    commercialBusinessDate(f.kind === "invoice" ? d.invoiceDate : d.receiptDate) === null) {
+    notes.add("تاريخ أعمال صريح غير صالح؛ لم يستبدل بتاريخ الإنشاء أو الحدث."); return null;
+  }
+  const saved = f.correction ? f.record.data.correctedAt :
+    f.kind === "invoice" ? d.invoiceDate : f.kind === "collection" ? d.receiptDate : undefined;
+  let exact = goalTimestamp(saved);
+  if (exact === null) {
+    const actual = f.correction ? f.source.at : f.kind === "invoice" ? d.issuedAt ?? f.source.at :
+      f.kind === "collection" ? d.collectedAt ?? d.savedAt ?? f.source.at : d.receivedAt ?? f.source.at;
+    // Returns occur on receipt, never on the old invoice's date.
+    if (f.kind === "return" && !f.correction) exact = goalTimestamp(actual);
+    else if (saved == null || commercialBusinessDate(actual) === commercialBusinessDate(saved)) exact = goalTimestamp(actual);
+  }
+  if (exact !== null) return exact;
+  if (f.kind === "return" && !f.correction) {
+    notes.add("مرتجع بلا وقت استلام فعلي موثق؛ لم يستخدم تاريخ الفاتورة أو الإنشاء بدلًا عنه.");
+    return null;
+  }
+  if (!f.date) { notes.add("مصدر مالي بلا تاريخ أعمال صالح؛ لم يفترض تاريخ الإنشاء."); return null; }
+  const a = Date.parse(`${f.date}T00:00:00+03:00`), b = a + 86400000 - 1;
+  if (lower <= a && upper >= b) {
+    notes.add("مصادر تاريخية بتاريخ أعمال يومي فقط؛ احتسبت للأيام المغطاة كاملة دون اختلاق وقت دقيق.");
+    return a;
+  }
+  if (b >= lower && a <= upper) notes.add("تاريخ أعمال يومي بلا وقت موثق يتقاطع مع حد زمني جزئي؛ استبعد بدل اختلاق ساعة.");
+  return null;
+}
+export function calculateGoalFinancialMetricsV2(
+  goal: OpRecord, snapshot: OpState, fromAt: string, toAt: string,
+): { metrics: GoalProgressMetric[]; notes: string[] } {
+  const d = goal.data, sales = d.goalType === "sales", notes = new Set<string>();
+  const definitions: [string, string, number, string][] = sales ? [
+    ["salesPairs", "كمية المبيعات الفعلية", num(d.targetPairs) ?? 0, "زوج"],
+    ["salesAmount", "صافي قيمة المبيعات", num(d.targetSalesAmount) ?? 0, "ريال"],
+    ["cashSalesAmount", "مبيعات مدفوعة فورًا (نقدي / تحويل)", num(d.cashSalesAmount) ?? 0, "ريال"],
+    ["creditSalesAmount", "المبيعات الآجلة", num(d.creditSalesAmount) ?? 0, "ريال"],
+  ] : [
+    ["collectionAmount", "إجمالي التحصيل الفعلي", num(d.targetCollectionAmount) ?? 0, "ريال"],
+    ["cashCollectionAmount", "التحصيل النقدي", num(d.cashCollectionAmount) ?? 0, "ريال"],
+    ["transferCollectionAmount", "التحصيل بالتحويل", num(d.transferCollectionAmount) ?? 0, "ريال"],
+  ];
+  const sums = new Map(definitions.map(([key]) => [key, 0]));
+  const sources = new Map(definitions.map(([key]) => [key, [] as CommercialSource[]]));
+  const add = (key: string, value: number, evidence: CommercialSource) => {
+    sums.set(key, sums.get(key)! + value); sources.get(key)!.push(evidence);
+  };
+  const lower = goalTimestamp(fromAt), upper = goalTimestamp(toAt);
+  const state = { ...snapshot, records: snapshot.records.filter(safe) };
+  const { facts, originals } = financialFacts(state);
+  const responsible = Number(d.executorId ?? d.assigneeId ?? goal.assigneeId);
+  if (!goalV2ExecutionReady(goal)) notes.add("الهدف ينتظر اعتماد المدير العام واستلام مسؤول التنفيذ للنسخة الحالية؛ لا تنفيذ محتسب.");
+  else if (!responsible) notes.add("مسؤول التنفيذ غير محدد؛ لا متحقق مفترض.");
+  else if (lower !== null && upper !== null && upper >= lower) {
+    for (const f of facts) {
+      if (sales ? !["invoice", "return"].includes(f.kind) : f.kind !== "collection") continue;
+      const invoice = f.kind === "return" ? originals.find(i => i.kind === "invoice" && i.id === invoiceId(f.original)) : undefined;
+      const accountable = invoice ?? f.original;
+      if (actorId(accountable, { ...state, records: originals }) !== responsible) continue;
+      const explicit = f.original.data.goalId ?? f.original.data.planId ?? invoice?.data.goalId ?? invoice?.data.planId;
+      if (explicit && explicit !== goal.id) {
+        if (!f.correction && f.kind !== "return") continue;
+        const other = state.records.find(r => r.kind === "goal" && r.id === explicit);
+        // A historical month link does not hide a current actual correction/return.
+        const at = preciseFinancialTime(f, state, lower, upper, notes);
+        const a = goalTimestamp(other?.data.startAt), b = goalTimestamp(other?.data.endAt);
+        if (f.original.data.goalId || invoice?.data.goalId || (a !== null && b !== null && at !== null && at >= a && at <= b)) continue;
+      }
+      const at = preciseFinancialTime(f, state, lower, upper, notes);
+      if (at === null || at < lower || at > upper || at < goalTimestamp(d.receivedAt)!) continue;
+      if (!explicit) {
+        const overlapping = state.records.filter(r => r.kind === "goal" && r.data.goalWorkflowVersion === 2 &&
+          r.data.goalType === d.goalType && goalV2ExecutionReady(r) &&
+          Number(r.data.executorId ?? r.data.assigneeId ?? r.assigneeId) === responsible &&
+          (goalTimestamp(r.data.startAt) ?? Infinity) <= at && (goalTimestamp(r.data.endAt) ?? -Infinity) >= at);
+        if (overlapping.length > 1) { notes.add("أكثر من هدف لنفس المسؤول والوقت بلا goalId صريح؛ لم توزع العملية عشوائيًا."); continue; }
+      }
+      const actualTime = f.correction ? f.record.data.correctedAt : f.kind === "invoice" ? f.original.data.issuedAt ?? f.original.data.invoiceDate :
+        f.kind === "collection" ? f.original.data.collectedAt ?? f.original.data.savedAt ?? f.original.data.receiptDate : f.original.data.receivedAt;
+      const evidence = { ...f.source, date: commercialBusinessDate(new Date(at).toISOString())!,
+        ...(!f.source.at && goalTimestamp(actualTime) !== null ? { at: text(actualTime) } : {}) };
+      const sign = f.kind === "return" ? -1 : 1;
+      if (f.amount === null) notes.add(`المصدر ${f.record.reference}: مبلغ غير مسجل؛ لم يفترض مبلغ أو يوزع بقيمة الأزواج.`);
+      else {
+        add(sales ? "salesAmount" : "collectionAmount", sign * f.amount, evidence);
+        const method = sales ? accountable.data.paymentMethod : f.original.data.method;
+        const key = sales ? (["cash", "transfer"].includes(method) ? "cashSalesAmount" : method === "credit" ? "creditSalesAmount" : null) :
+          method === "cash" ? "cashCollectionAmount" : method === "transfer" ? "transferCollectionAmount" : null;
+        if (key) add(key, sign * f.amount, evidence);
+        else notes.add(`المصدر ${f.record.reference}: طريقة السداد غير مصنفة؛ يظهر في الإجمالي فقط دون اختلاق نقدي أو آجل/تحويل.`);
+      }
+      if (sales) {
+        const count = quantityForFact(f);
+        if (count !== null) add("salesPairs", sign * count, evidence);
+        else notes.add(`المصدر ${f.record.reference}: كمية غير موثقة أو تصحيح مالي جزئي؛ لم تستنتج أزواجًا من المبلغ.`);
+        if (lines(f.original).length > 1 && lines(f.original).some(l => num(l.amount) === null))
+          notes.add("فاتورة مختلطة: الإجمالي الفعلي محسوب للمسؤول فقط؛ لا توزيع مبالغ على الأصناف أو أهداف منتجات بنسبة الأزواج.");
+      }
+    }
+  }
+  return { metrics: definitions.map(([key, label, target, unit]) => goalProgressMetric(key, label, target, sums.get(key)!, unit, sources.get(key)!)), notes: [...notes] };
+}
+
 function customerName(r: OpRecord, state: OpState): string | null {
   const catalog =
     (state as OpState & { customerCatalog?: OpRecord[] }).customerCatalog ?? [];
@@ -1215,6 +1373,7 @@ export function buildCommercialReports(
   const goals = state.records.filter(
     (r) =>
       r.kind === "goal" &&
+      r.data.goalWorkflowVersion !== 2 &&
       ["sales", "collection"].includes(text(r.data.goalType)) &&
       !inactive.has(r.status) &&
       commercialBusinessDate(r.data.startDate) &&
@@ -1326,6 +1485,20 @@ export function buildCommercialReports(
       notes: goalNotes,
     };
   });
+  for (const goal of state.records.filter(r => r.kind === "goal" && r.data.goalWorkflowVersion === 2 && ["sales", "collection"].includes(r.data.goalType))) {
+    const a = goalTimestamp(goal.data.startAt), b = goalTimestamp(goal.data.endAt);
+    const monthStart = Date.parse(`${monthRange.from}T00:00:00+03:00`), monthEnd = Date.parse(`${monthRange.to}T23:59:59.999+03:00`);
+    if (a === null || b === null || a > monthEnd || b < monthStart) continue;
+    const lower = Math.max(a, monthStart), upper = Math.min(b, monthEnd, Date.parse(`${asOf}T23:59:59.999+03:00`),
+      (options.now ?? new Date((snapshot as OpState & { serverTime?: string }).serverTime ?? `${asOf}T23:59:59.999+03:00`)).getTime());
+    const fromAt = new Date(lower).toISOString(), toAt = new Date(upper).toISOString();
+    const result = calculateGoalFinancialMetricsV2(goal, state, fromAt, toAt);
+    const primary = result.metrics.find(m => m.key === (goal.data.goalType === "sales" ? "salesAmount" : "collectionAmount"))!;
+    monthlyGoals.push({ goalId: goal.id, actorId: Number(goal.data.executorId ?? goal.data.assigneeId ?? goal.assigneeId) || null,
+      month, target: primary.target, achieved: primary.achieved, remaining: primary.remaining, percent: primary.percent,
+      from: fromAt, to: toAt, metrics: result.metrics, excess: primary.excess, difference: primary.difference, excessPercent: primary.excessPercent,
+      sources: unique(result.metrics.flatMap(m => m.sources)), notes: result.notes });
+  }
   sections.push(
     section(
       "commercialMonthlyGoals",
@@ -1345,6 +1518,12 @@ export function buildCommercialReports(
             "المتحقق الفعلي (ريال)": g.achieved,
             "المتبقي (ريال)": g.remaining,
             "التقدم %": g.percent,
+            ...(g.metrics ? {
+              "الفرق (المتحقق − المستهدف)": g.difference ?? null, "التجاوز (ريال)": g.excess ?? null, "التجاوز %": g.excessPercent ?? null,
+              ...Object.fromEntries(g.metrics.flatMap(m => Object.entries({ المستهدف: m.target, المتحقق: m.achieved, المتبقي: m.remaining,
+                التجاوز: m.excess, الفرق: m.difference, "التحقيق %": m.percent, "التجاوز %": m.excessPercent })
+                .map(([label, value]) => [`${m.label} — ${label}${label.includes("%") ? "" : ` (${m.unit})`}`, value]))),
+            } : {}),
             الملاحظات:
               g.notes.join(" ؛ ") ||
               "يتغير المتحقق بالاختيار الزمني فقط؛ السجل محفوظ",

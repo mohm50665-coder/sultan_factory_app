@@ -34,6 +34,11 @@ import {
 import {
   buildCommercialReports,
   commercialReceiptDate,
+  calculateGoalFinancialMetricsV2,
+  goalProgressMetric,
+  goalTimestamp,
+  goalV2ExecutionReady,
+  type GoalProgressMetric,
 } from "./operations-commercial-reports";
 
 export type ReportFilters = {
@@ -66,6 +71,7 @@ export interface ReportRow {
   id: string;
   values: Record<string, string | number | null>;
   sources: ReportSource[];
+  goalProgress?: GoalProgress;
   /** Authorized private key or inline raster, never an arbitrary image URL. */
   image?: string;
 }
@@ -154,10 +160,17 @@ export interface OperationsReport {
   notes: string[];
 }
 export interface GoalProgress {
+  /** False means period evidence is scoped/incomplete; presentation must not label local totals as authoritative. */
+  evidenceComplete?: boolean;
   achieved: number;
   target: number;
   remaining: number;
   percent: number | null;
+  excess?: number;
+  difference?: number;
+  excessPercent?: number | null;
+  metrics?: GoalProgressMetric[];
+  items?: GoalProgressItem[];
   from: string;
   to: string;
   unit: string;
@@ -166,6 +179,29 @@ export interface GoalProgress {
   status: "notStarted" | "active" | "ended" | "invalid";
   notes: string[];
 }
+export type { GoalProgressMetric } from "./operations-commercial-reports";
+export interface GoalProgressItem extends GoalProgressMetric {
+  id: string;
+  name: string;
+  type: string;
+  kind: "regular" | "custom";
+  size: string;
+  color: string;
+  colorNumber: string;
+  productId?: string;
+}
+/** Server-derived totals for a visible goal; source arrays must be authorization-filtered by the server. */
+export interface GoalProgressEnvelope {
+  version: number;
+  contentVersion: number;
+  startAt: string;
+  endAt: string;
+  asOf: string;
+  progress: GoalProgress;
+}
+export type GoalProgressSnapshot = OpState & {
+  goalProgressById?: Record<string, GoalProgressEnvelope>;
+};
 
 const number = (value: unknown): number => {
   const n = Number(value);
@@ -261,6 +297,8 @@ const source = (
         signature: event.signature,
         version: event.version,
         action: event.action,
+        at: event.at,
+        actorName: event.actorName,
         ...(ADMIN_LIFECYCLE_ACTION_NAMES[event.action]
           ? {
               at: event.at,
@@ -539,7 +577,92 @@ function invoiceProductMatches(data: OpData, goal: OpData) {
     ? data.lines.every((line: OpData) => productMatches(line, goal))
     : productMatches(data, goal);
 }
-export function calculateGoalProgress(
+const goalLineMatches = (product: OpData, line: OpData, custom: boolean) => {
+  const id = text(product.productId ?? product.productSnapshot?.id);
+  if (line.productId && id !== text(line.productId)) return false;
+  if (!line.productId && line.name && text(product.name) !== text(line.name)) return false;
+  if (line.type && product.type !== line.type) return false;
+  if (custom) return true;
+  return ["size", "color", "colorNumber"].every(k => text(product[k]) === text(line[k]));
+};
+function calculateGoalProgressV2(goal: OpRecord, state: OpState, now: Date): GoalProgress {
+  const d = goal.data, production = ["production", "custom"].includes(d.goalType);
+  const start = goalTimestamp(d.startAt), end = goalTimestamp(d.endAt), current = now.getTime();
+  const upper = end === null ? current : Math.min(end, current);
+  const from = text(d.startAt), to = Number.isFinite(upper) ? new Date(upper).toISOString() : text(d.endAt);
+  const lines: OpData[] = production && Array.isArray(d.lines) ? d.lines : [];
+  const target = production ? sum(lines, l => nonnegative(l.pairs)) : nonnegative(d.goalType === "sales" ? d.targetSalesAmount : d.targetCollectionAmount);
+  const unit = production ? "زوج" : "ريال", notes = new Set<string>();
+  const valid = start !== null && end !== null && start <= end && Number.isFinite(current);
+  const status: GoalProgress["status"] = !valid ? "invalid" : current < start! ? "notStarted" : current > end! ? "ended" : "active";
+  let metrics: GoalProgressMetric[] = [], items: GoalProgressItem[] = [];
+  if (!valid) notes.add("فترة الهدف غير صالحة؛ يلزم تاريخ ووقت صريحان لبداية الهدف ونهايته.");
+  if (production) {
+    const counts = lines.map(() => 0), evidence = lines.map(() => [] as ReportSource[]);
+    const ready = goalV2ExecutionReady(goal);
+    if (!ready) notes.add("الهدف ينتظر اعتماد المدير العام واستلام مسؤول التنفيذ للنسخة الحالية؛ لا تنفيذ محتسب.");
+    if (valid && ready && upper >= start!) {
+      const used = new Set<string>();
+      for (const record of state.records.filter(r => r.kind === "batch")) {
+        const finishes = recordEvents(state, record.id, "batch.finish");
+        // Revisions replace this batch's saved output, never add the same batch twice.
+        const event = finishes.filter(e => (goalTimestamp(e.at) ?? Infinity) <= upper).at(-1);
+        if (!event || used.has(record.id)) continue;
+        const at = goalTimestamp(event.at);
+        const initialAt = goalTimestamp(finishes[0]?.at);
+        if (initialAt !== null && initialAt < start!) {
+          notes.add(`الدفعة ${record.reference}: إنهاؤها الأصلي خارج الفترة؛ إعادة حفظ الإنهاء ليست إنتاجًا جديدًا.`); continue;
+        }
+        if (at === null || at < start! || at > upper || at < goalTimestamp(d.receivedAt)!) continue;
+        const actual = event.snapshot;
+        const order = state.records.find(r => r.kind === "production_order" && r.id === actual.orderId);
+        const link = { ...order?.data, ...Object.fromEntries(Object.entries(actual).filter(([, value]) => value !== undefined && value !== null)) };
+        if ((actual.goalId ?? actual.planId ?? order?.data.goalId ?? order?.data.planId) !== goal.id) continue;
+        if (Number(event.actorId) !== Number(d.executorId ?? d.assigneeId ?? goal.assigneeId)) continue;
+        const semantic = link.planContentVersion ?? link.goalContentVersion ?? link.planApprovedContentVersion ?? link.planApprovalSnapshot?.generalApprovedContentVersion;
+        const approved = link.planApprovedVersion ?? link.sourceVersion;
+        if (semantic !== undefined ? semantic !== d.contentVersion : approved !== d.contentVersion) {
+          notes.add(`الدفعة ${record.reference}: نسخة ربط الهدف ناقصة أو غير مطابقة؛ لم تنسب إلى نسخة هدف أخرى.`); continue;
+        }
+        for (const product of batchProducts(actual)) {
+          const lineId = product.planLineId ?? actual.planLineId ?? order?.data.planLineId;
+          const candidates = lines.map((line, index) => ({ line, index })).filter(({ line }) =>
+            (lineId ? line.id === lineId : lines.length === 1) &&
+            goalLineMatches(product, line, (line.kind ?? (d.goalType === "custom" ? "custom" : "regular")) === "custom"));
+          if (candidates.length !== 1) { notes.add(`الدفعة ${record.reference}: بند هدف أو هوية منتج غير محسومة؛ لا مطابقة بالاسم عند وجود معرّف.`); continue; }
+          const first = savedAmount(product.firstPairs, true), second = savedAmount(product.secondPairs, true);
+          if (first === null || second === null) { notes.add(`الدفعة ${record.reference}: النخبان الفعليان غير مكتملين؛ لم يفترض إنتاج.`); continue; }
+          const { index } = candidates[0];
+          counts[index] += first + second;
+          evidence[index].push({ ...source(record, operationsBusinessDate(event.at)!, event), at: event.at });
+        }
+        used.add(record.id);
+      }
+    }
+    items = lines.map((line, index) => ({
+      ...goalProgressMetric(`line:${line.id}`, text(line.name), nonnegative(line.pairs), counts[index], "زوج", evidence[index]),
+      id: text(line.id), name: text(line.name), type: text(line.type),
+      kind: line.kind ?? (d.goalType === "custom" ? "custom" : "regular"),
+      size: text(line.size), color: text(line.color), colorNumber: text(line.colorNumber),
+      ...(line.productId ? { productId: text(line.productId) } : {}),
+    }));
+    metrics = [goalProgressMetric("productionPairs", d.goalType === "custom" ? "إنتاج التصنيع الخاص الفعلي" : "إجمالي الإنتاج الفعلي", target,
+      sum(items, item => item.achieved), "زوج", items.flatMap(item => item.sources))];
+    notes.add("المتحقق من batch.finish مرة لكل دفعة؛ البدء ونقل المراحل والتخزين لا يضافون إلى الإنتاج مرة أخرى. تجاوز الهدف الشهري لا يجيز تجاوز حصة مصدر الإنتاج.");
+  } else if (["sales", "collection"].includes(d.goalType)) {
+    const financial = calculateGoalFinancialMetricsV2(goal, state, from, to);
+    metrics = financial.metrics;
+    financial.notes.forEach(note => notes.add(note));
+  } else notes.add("نوع الهدف غير مدعوم؛ لم تختلق قيمة متحققة.");
+  const primary = metrics.find(m => m.key === (production ? "productionPairs" : d.goalType === "sales" ? "salesAmount" : "collectionAmount")) ??
+    goalProgressMetric("unknown", "نوع غير مدعوم", target, 0, unit);
+  return { achieved: primary.achieved, target, remaining: primary.remaining, percent: valid ? primary.percent : null,
+    excess: primary.excess, difference: primary.difference, excessPercent: valid ? primary.excessPercent : null,
+    from, to, unit, metrics, items, sources: primary.sources,
+    sourceIds: primary.sourceIds, status, notes: [...notes] };
+}
+
+function calculateLegacyGoalProgress(
   goal: OpRecord,
   state: OpState,
   now: Date = new Date(),
@@ -726,6 +849,30 @@ export function calculateGoalProgress(
     sourceIds: [...new Set(sources.map((s) => s.recordId))],
     status: today < from ? "notStarted" : today > end ? "ended" : "active",
   };
+}
+
+export function calculateGoalProgress(goal: OpRecord, state: OpState, now: Date = new Date()): GoalProgress {
+  const derived = (state as GoalProgressSnapshot).goalProgressById?.[goal.id];
+  if (goal.data.goalWorkflowVersion === 2 && derived &&
+    derived.version === goal.version && derived.contentVersion === goal.data.contentVersion &&
+    goalTimestamp(derived.startAt) === goalTimestamp(goal.data.startAt) &&
+    goalTimestamp(derived.endAt) === goalTimestamp(goal.data.endAt) &&
+    goalTimestamp(derived.asOf) === now.getTime() &&
+    goalTimestamp(derived.progress.from) === goalTimestamp(goal.data.startAt) &&
+    goalTimestamp(derived.progress.to) === Math.min(goalTimestamp(goal.data.endAt) ?? Infinity, now.getTime()))
+    return { ...derived.progress, notes: [...new Set([...derived.progress.notes,
+      "إجماليات الهدف مشتركة بإذن الاطلاع من دفتر العمليات الكامل؛ تفاصيل المصادر حسب الصلاحيات، ولا يمنح الإجمالي فتح مستند غير مخوّل."])] };
+  if (goal.data.goalWorkflowVersion === 2) {
+    const local = calculateGoalProgressV2(goal, reportState(state), now);
+    if (derived) return { ...local, evidenceComplete: false, notes: [...local.notes,
+      "إجمالي الهدف متاح بفترته الأصلية؛ التقرير الجزئي أو المختلف عن وقت اللقطة يتطلب أدلة الفترة كاملة، ولم يستخدم إجمالي الفترة الأصلية أو صفرًا مفترضًا."] };
+    return local;
+  }
+  const progress = calculateLegacyGoalProgress(goal, state, now);
+  const key = ["production", "custom"].includes(goal.data.goalType) ? "productionPairs" : goal.data.goalType === "sales" ? "salesAmount" : "collectionAmount";
+  const metric = goalProgressMetric(key, "تقدم الهدف السابق", progress.target, progress.achieved, progress.unit, progress.sources);
+  return { ...progress, excess: metric.excess, difference: metric.difference, excessPercent: metric.excessPercent,
+    metrics: [{ ...metric, percent: progress.percent }], items: [] };
 }
 
 export function buildOperationsReport(
@@ -2565,14 +2712,79 @@ export function buildOperationsReport(
     },
   );
   const goalRows: ReportRow[] = [];
-  for (const goal of state.records.filter(
-    (r) =>
-      r.kind === "goal" &&
-      validDay(text(r.data.startDate)) &&
-      validDay(text(r.data.endDate)) &&
-      r.data.startDate <= to &&
-      r.data.endDate >= from,
-  )) {
+  for (const goal of state.records.filter((r) => {
+    if (r.kind !== "goal") return false;
+    if (r.data.goalWorkflowVersion === 2) {
+      const a = goalTimestamp(r.data.startAt), b = goalTimestamp(r.data.endAt);
+      return a !== null && b !== null && a <= Date.parse(`${to}T23:59:59.999+03:00`) && b >= Date.parse(`${from}T00:00:00+03:00`);
+    }
+    return validDay(text(r.data.startDate)) && validDay(text(r.data.endDate)) && r.data.startDate <= to && r.data.endDate >= from;
+  })) {
+    if (goal.data.goalWorkflowVersion === 2) {
+      const lower = Math.max(goalTimestamp(goal.data.startAt)!, Date.parse(`${from}T00:00:00+03:00`));
+      const upper = Math.min(goalTimestamp(goal.data.endAt)!, Date.parse(`${to}T23:59:59.999+03:00`));
+      const clipped = { ...goal, data: { ...goal.data, startAt: new Date(lower).toISOString(), endAt: new Date(upper).toISOString() } };
+      const scopedState = filtered ? { ...state, records: state.records.filter(r => matchesRecord(r) || r.kind === "goal") } : state;
+      const serverAt = goalTimestamp((snapshot as OpState & { serverTime?: string }).serverTime);
+      const progress = calculateGoalProgress(clipped, scopedState, new Date(Math.min(upper, serverAt ?? upper)));
+      if (filtered && !progress.sources.length) continue;
+      const actions = recordEvents(state, goal.id).filter(e => inPeriod(operationsBusinessDate(e.at), from, to));
+      const statuses: Record<string, string> = {
+        pending_general_approval: "بانتظار اعتماد المدير العام", pending_executor_receipt: "بانتظار استلام مسؤول التنفيذ",
+        returned_to_preparer: "معاد إلى المعدّ", pending_general_resolution: "اعتراض ينتظر حسم المدير العام", received: "مستلم للتنفيذ",
+      };
+      const values: ReportRow["values"] = {
+        المرجع: goal.reference, النوع: ({ production: "إنتاج", custom: "تصنيع خاص", sales: "مبيعات", collection: "تحصيل" } as Record<string, string>)[goal.data.goalType],
+        المسؤول: goal.data.executionName ?? goal.data.executorId ?? goal.data.assigneeId ?? goal.assigneeId,
+        "بداية الهدف": riyadhTime(goal.data.startAt), "نهاية الهدف": riyadhTime(goal.data.endAt),
+        "بداية الحساب": riyadhTime(progress.from), "نهاية الحساب": riyadhTime(progress.to),
+        "المستهدف الأصلي": progress.target, "المتحقق بفترة التقرير": progress.achieved,
+        المتبقي: progress.remaining, التجاوز: progress.excess ?? 0, "الفرق (المتحقق − المستهدف)": progress.difference ?? 0,
+        "النسبة %": progress.percent, "نسبة التجاوز %": progress.excessPercent ?? null, الوحدة: progress.unit,
+        الحالة: statuses[goal.status] ?? goal.status,
+        "المعدّ": goal.data.preparerId ?? goal.ownerId, "المدير العام المعين": goal.data.generalManagerId ?? null,
+        "إصدار محتوى الهدف": goal.data.contentVersion ?? null,
+        "اعتماد المدير العام": goal.data.generalApprovedContentVersion === goal.data.contentVersion ? riyadhTime(goal.data.generalApprovedAt) : "لم يعتمد النسخة الحالية",
+        "استلام مسؤول التنفيذ": goal.data.receiptContentVersion === goal.data.contentVersion ? riyadhTime(goal.data.receivedAt) : "لم يستلم النسخة الحالية",
+        "نطاق الحساب": lower === goalTimestamp(goal.data.startAt) && upper === goalTimestamp(goal.data.endAt) ? "فترة الهدف كاملة" : "أحداث الفترة المختارة فقط مقابل كامل المستهدف دون توزيع نسبي",
+        الملاحظات: progress.notes.join(" ؛ "),
+      };
+      const entries = [...(progress.metrics ?? []), ...(progress.items ?? [])];
+      for (const metric of entries) {
+        const label = `${metric.label}${metric.key.startsWith("line:") ? ` — بند ${metric.key.slice(5)}` : ""}`;
+        for (const [suffix, value] of Object.entries({ "المستهدف": metric.target, "المتحقق": metric.achieved, "المتبقي": metric.remaining,
+          "التجاوز": metric.excess, "الفرق": metric.difference, "التحقيق %": metric.percent, "التجاوز %": metric.excessPercent }))
+          values[`${label} — ${suffix}${suffix.includes("%") ? "" : ` (${metric.unit})`}`] = value;
+      }
+      if (progress.evidenceComplete === false) {
+        for (const key of Object.keys(values)) if (["المتحقق بفترة التقرير", "المتبقي", "التجاوز", "الفرق (المتحقق − المستهدف)", "النسبة %", "نسبة التجاوز %"].includes(key) ||
+          (key.includes(" — ") && !key.includes("المستهدف"))) values[key] = null;
+      }
+      goalRows.push({ ...row(goal.id, values, [...actions.map(e => ({ ...source(goal, operationsBusinessDate(e.at)!, e), at: e.at })), ...progress.sources]),
+        ...(progress.evidenceComplete === false ? {} : { goalProgress: progress }) });
+      for (const item of progress.items ?? []) goalRows.push(row(`${goal.id}:line:${item.id}`, {
+        المرجع: goal.reference, النوع: "بند هدف شهري", المسؤول: values["المسؤول"], الصنف: item.name,
+        "نوع البند": item.kind === "custom" ? "تصنيع خاص مجمل" : "منتج محفوظ", "نوع المنتج": item.type,
+        المقاس: item.size, اللون: item.color, "رقم اللون": item.colorNumber || "بدون رقم", "معرّف المنتج": item.productId ?? null,
+        "المستهدف الأصلي": item.target, "المتحقق بفترة التقرير": progress.evidenceComplete === false ? null : item.achieved,
+        المتبقي: progress.evidenceComplete === false ? null : item.remaining,
+        التجاوز: progress.evidenceComplete === false ? null : item.excess, "الفرق (المتحقق − المستهدف)": progress.evidenceComplete === false ? null : item.difference,
+        "النسبة %": progress.evidenceComplete === false ? null : item.percent, "نسبة التجاوز %": progress.evidenceComplete === false ? null : item.excessPercent,
+        الوحدة: item.unit, ...(progress.evidenceComplete === false ? { الملاحظات: "أدلة الفترة الجزئية غير مكتملة ضمن صلاحية اللقطة؛ لم يفترض صفر." } : {}),
+        "الكمية المستهدفة (درزن وباقي)": `${Math.floor(item.target / 12)} درزن و${item.target % 12} زوج`,
+      }, item.sources));
+      for (const e of actions) goalRows.push(row(`${goal.id}:event:${e.id}`, {
+        المرجع: goal.reference, النوع: "إجراء هدف شهري", "تاريخ العمل": operationsBusinessDate(e.at),
+        "وقت الإجراء — الرياض": riyadhTime(e.at), الإجراء: ({ "goal.save": "إعداد وإرسال للمدير العام", "goal.approve": "اعتماد المدير العام",
+          "goal.receive": "استلام مسؤول التنفيذ", "goal.return": "إعادة إلى المعدّ", "goal.dispute": "اعتراض مدير التسويق والمبيعات", "goal.resolve": "حسم المدير العام" } as Record<string,string>)[e.action] ?? e.action,
+        المسؤول: e.actorName || e.actorId, "إصدار الحدث": e.version,
+        الملاحظات: text(e.snapshot.notes ?? (e.action === "goal.return" ? e.snapshot.returnNotes : e.action === "goal.dispute" ? e.snapshot.disputeNotes :
+          e.action === "goal.resolve" ? e.snapshot.resolutionNotes : e.action === "goal.approve" ? e.snapshot.generalApprovalNotes :
+          e.action === "goal.receive" ? e.snapshot.receiptNotes : e.snapshot.correctionReason) ?? e.snapshot.reason) || null,
+        القرار: text(e.snapshot.decision ?? e.snapshot.resolutionDecision) || null, التوقيع: e.signature ? "موثق في الحدث" : "غير مسجل",
+      }, [{ ...source(goal, operationsBusinessDate(e.at)!, e), at: e.at }]));
+      continue;
+    }
     const scopedGoal = {
       ...goal,
       data: {
@@ -2685,7 +2897,7 @@ export function buildOperationsReport(
     );
   section(
     "plansQuality",
-    "الخطط والأهداف والجودة",
+    "الأهداف الشهرية والجودة والتصحيحات",
     [
       "المرجع",
       "النوع",
@@ -2713,6 +2925,8 @@ export function buildOperationsReport(
       "نسبة الهدر %": wastePercent,
     },
   );
+  const goalsSection = sections.find(s => s.id === "plansQuality")!;
+  goalsSection.columns = [...new Set([...goalsSection.columns, ...goalRows.flatMap(r => Object.keys(r.values))])];
   const metrics = {
     productionPairs,
     firstPairs,
@@ -2904,7 +3118,7 @@ const escapeHtml = (value: unknown) =>
 const display = (value: unknown) =>
   value == null ? "غير محسوب / غير مسجل" : text(value);
 const printableSource = (s: ReportSource) =>
-  `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${ADMIN_LIFECYCLE_ACTION_NAMES[s.action ?? ""] ? ` | ${ADMIN_LIFECYCLE_ACTION_NAMES[s.action!]} | ${s.at ?? ""} | ${s.actorName ?? ""} | السبب ${s.reason || "غير مسجل"}${s.notes ? ` | الملاحظات ${s.notes}` : ""}` : ""}${s.signature ? " | توقيع موثق" : ""}`;
+  `${s.reference} | ${s.date}${s.orderNumber ? ` | رقم الطلب ${s.orderNumber}` : ""}${s.orderDate ? ` | تاريخ الطلب ${operationsBusinessDate(s.orderDate) ?? "غير مسجل"}` : ""}${s.orderKind ? ` | نوع الطلب ${s.orderKind === "sample" ? "عينة" : "منتج"}` : ""}${s.eventId ? ` | حدث ${s.eventId}` : ""}${s.movementId ? ` | حركة ${s.movementId}` : ""}${s.version ? ` | إصدار ${s.version}` : ""}${s.at ? ` | وقت الحدث ${s.at}` : ""}${s.actorName ? ` | المسؤول ${s.actorName}` : ""}${s.actorId ? ` | منفذ ${s.actorId}` : ""}${s.action === "record.correct" ? " | تصحيح موثق" : ""}${ADMIN_LIFECYCLE_ACTION_NAMES[s.action ?? ""] ? ` | ${ADMIN_LIFECYCLE_ACTION_NAMES[s.action!]} | ${s.at ?? ""} | ${s.actorName ?? ""} | السبب ${s.reason || "غير مسجل"}${s.notes ? ` | الملاحظات ${s.notes}` : ""}` : ""}${s.signature ? " | توقيع موثق" : ""}`;
 const printableReportCell = (
   reportRow: ReportRow,
   column: string,

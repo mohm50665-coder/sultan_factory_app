@@ -79,7 +79,7 @@ describe("new operations navigation", () => {
     expect(grid?.props.style).toMatchObject({ direction: "rtl", flexDirection: "row", flexWrap: "wrap" });
     expect(cards.map(card => card.key)).toEqual([...OP_MODULES]);
     expect(cards.map(card => card.props.accessibilityLabel)).toEqual([
-      "التخطيط", "أمر إنتاج", "الإنتاج", "مراحل التصنيع",
+      "الأهداف الشهرية", "أمر إنتاج", "الإنتاج", "مراحل التصنيع",
       "المبيعات والتحصيل", "المستودعات", "المرتجعات", "التقارير", "مؤشرات الأداء",
     ]);
     const availableWidth = Math.min(width, 1320) - (width < 600 ? 24 : 40);

@@ -105,7 +105,7 @@ export function applyProductionCompoundCommand(
       "بدء الإنتاج الجديد يوزع مصدر إنتاج واحدًا فقط على المكائن المختارة");
     const product = products[0];
     require(product && typeof product === "object" && !Array.isArray(product), "بيانات مصدر الإنتاج غير صالحة");
-    for (const field of ["sourceKind", "sourceId", "orderId", "planId"])
+    for (const field of ["sourceKind", "sourceId", "orderId", "planId", "planLineId"])
       require(d[field] === undefined || product[field] === undefined || d[field] === product[field], "مصادر إنتاج متعارضة في مجموعة البدء");
     let resolved: ReturnType<typeof resolveProductionSource>;
     try {

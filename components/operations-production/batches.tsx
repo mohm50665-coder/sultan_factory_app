@@ -32,7 +32,7 @@ import {
   parseOrderDozens,
   parseOrderPairs,
 } from "../../shared/operations-order-quantity";
-import { productionPlanIsAvailable, batchUsesProductionSource, type ProductionSourceKind } from "../../shared/operations-production-source";
+import { productionPlanIsAvailable, productionPlanLineRecord, batchUsesProductionSource, type ProductionSourceKind } from "../../shared/operations-production-source";
 import { useAuth } from "../../lib/auth-context";
 import {
   Attachments,
@@ -534,9 +534,16 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   const [startReview, setStartReview] = useState<string | null>(null);
   const [signedStart, setSignedStart] = useState("");
   const action = useBatchAction(props);
-  const orders = snapshot.records.filter(record => sourceKind === "plan"
-    ? productionPlanIsAvailable(snapshot.records, record, user, snapshot.permissions.includes("production"))
-    : record.kind === "production_order" && record.status === "sent" && orderReceiptIsCurrent(record));
+  const sourceSelectionKey = (record: OpRecord) => record.kind === "goal" && record.data.planLineId
+    ? `${record.id}::${record.data.planLineId}` : record.id;
+  const orders = snapshot.records.flatMap(record => {
+    if (sourceKind === "order") return record.kind === "production_order" && record.status === "sent" && orderReceiptIsCurrent(record) ? [record] : [];
+    if (!productionPlanIsAvailable(snapshot.records, record, user, snapshot.permissions.includes("production"))) return [];
+    if (record.data.goalWorkflowVersion !== 2) return [record];
+    return (record.data.lines ?? [])
+      .filter((line: any) => productionPlanIsAvailable(snapshot.records, record, user, snapshot.permissions.includes("production"), line.id))
+      .map((line: any) => productionPlanLineRecord(record, line.id));
+  });
   const initialOrder = snapshot.records.find(
     (record) =>
       record.id === props.initialOrderId && record.kind === "production_order",
@@ -552,7 +559,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
   // from the active work list (for example disabled executed batches).
   const allocationRecords = (props.accountingSnapshot ?? snapshot).records;
   const selectedOrder = orders.find(
-    (record) => record.id === products[0]?.orderId,
+    (record) => sourceSelectionKey(record) === products[0]?.orderId,
   );
   const requiredPairs = selectedOrder
     ? productionSourceUnallocatedPairs(allocationRecords, selectedOrder)
@@ -608,7 +615,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
     invalidateStart();
     if (field === "orderId") {
       setAttachments([]);
-      const nextOrder = orders.find((record) => record.id === value);
+      const nextOrder = orders.find((record) => sourceSelectionKey(record) === value);
       const remaining = nextOrder
         ? productionSourceUnallocatedPairs(allocationRecords, nextOrder)
         : null;
@@ -663,7 +670,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         "اختر مصدر إنتاج واحدًا؛ منتجه يأتي تلقائيًا من المصدر المعتمد",
       );
     const selected = products.map((product, index) => {
-      const order = orders.find((record) => record.id === product.orderId);
+      const order = orders.find((record) => sourceSelectionKey(record) === product.orderId);
       if (!order)
         throw new Error(
           `اختر مصدر إنتاج مخولًا: أمرًا معتمدًا ومستلمًا أو خطة إنتاج معتمدة مكتملة للنسخة الحالية`,
@@ -744,7 +751,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         machineAllocations,
         shiftId,
         products: selected.map(({ product, order }) => ({
-          ...(sourceKind === "plan" ? { planId: order.id } : { orderId: order.id }),
+          ...(sourceKind === "plan" ? { planId: order.id, ...(order.data.planLineId ? { planLineId: order.data.planLineId } : {}) } : { orderId: order.id }),
           ...(product.yarnRequestId
             ? { yarnRequestId: product.yarnRequestId }
             : {}),
@@ -757,7 +764,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         ? result.records
         : [];
       const expected = machineIds.flatMap((machineId) =>
-        selected.map(({ order }) => ({ machineId, orderId: order.id })),
+        selected.map(({ order }) => ({ machineId, orderId: order.id, planLineId: order.data.planLineId })),
       );
       if (
         created.length !== expected.length ||
@@ -769,7 +776,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 record.kind === "batch" &&
                 record.status === "running" &&
                 record.data?.machineId === combination.machineId &&
-                (sourceKind === "plan" ? record.data?.sourceKind === "plan" && record.data?.planId === combination.orderId && !record.data?.orderId : record.data?.orderId === combination.orderId) &&
+                (sourceKind === "plan" ? record.data?.sourceKind === "plan" && record.data?.planId === combination.orderId && record.data?.planLineId === combination.planLineId && !record.data?.orderId : record.data?.orderId === combination.orderId) &&
                 record.data?.shiftId === shiftId &&
                 record.data?.productionAllocationVersion === 1 &&
                 record.data?.plannedPairs ===
@@ -809,7 +816,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         />
       ) : null}
       {!orders.length ? (
-        <Notice text={sourceKind === "plan" ? "لا توجد خطط إنتاج معتمدة مكتملة ومخولة لك. استكمل ربط المنتج واعتماد النسخة الحالية في التخطيط؛ لا يسمح بإنتاج حر." : "لا توجد أوامر مرسلة ومستلمة لإرسالها الحالي. استلم الأمر أولًا، أو اختر خطة إنتاج معتمدة مستقلة."} />
+        <Notice text={sourceKind === "plan" ? "لا توجد بنود إنتاج معتمدة ومستلمة ومخولة لك. استكمل ربط المنتج واعتماد المدير العام ثم استلام مسؤول التنفيذ في الأهداف الشهرية؛ لا يسمح بإنتاج حر أو تشغيل بند تصنيع خاص مجمل." : "لا توجد أوامر مرسلة ومستلمة لإرسالها الحالي. استلم الأمر أولًا، أو اختر خطة إنتاج معتمدة مستقلة."} />
       ) : null}
       {sourceKind === "order" && (requiresInitialReceipt || !orders.length) ? (
         <Button
@@ -920,7 +927,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                 ...activeVariants(machine.id),
                 ...products.flatMap((product) => {
                   const order = orders.find(
-                    (record) => record.id === product.orderId,
+                    (record) => sourceSelectionKey(record) === product.orderId,
                   );
                   return order ? [variant(order.data)] : [];
                 }),
@@ -978,7 +985,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
               .filter((machine) => machineIds.includes(machine.id))
               .map((machine) => (
                 <MachineAllocationQuantity
-                  key={`${selectedOrder.id}:${machine.id}`}
+                  key={`${sourceSelectionKey(selectedOrder)}:${machine.id}`}
                   name={machine.data.name}
                   value={allocations[machine.id] ?? NaN}
                   onChange={(value) => {
@@ -999,7 +1006,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
         </View>
       ) : null}
       {products.map((product, index) => {
-        const order = orders.find((record) => record.id === product.orderId);
+        const order = orders.find((record) => sourceSelectionKey(record) === product.orderId);
         const yarns = snapshot.records.filter((record) =>
           receivedYarn(record, product.orderId),
         );
@@ -1008,14 +1015,14 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             <Text style={styles.title}>منتج المصدر المعتمد — يظهر تلقائيًا</Text>
             <Row>
               <Select
-                label={sourceKind === "plan" ? "خطة الإنتاج المعتمدة" : "أمر الإنتاج"}
+                label={sourceKind === "plan" ? "خطة الإنتاج المعتمدة — اختر البند" : "أمر الإنتاج"}
                 value={product.orderId}
                 onChange={(value) => update(index, "orderId", value)}
                 options={[
                   { label: sourceKind === "plan" ? "اختر خطة إنتاج معتمدة" : "اختر أمرًا مرسلًا ومستلمًا", value: "" },
                   ...orders.map((record) => ({
-                    label: `${record.reference} · ${orderKindLabel(record.data.orderKind)} · ${record.data.name} · ${record.data.size} · ${record.data.color}`,
-                    value: record.id,
+                    label: `${record.reference} · ${sourceKind === "plan" ? "بند هدف" : orderKindLabel(record.data.orderKind)} · ${record.data.name} · ${record.data.size} · ${record.data.color}${sourceKind === "plan" ? ` · ${pairsText(record.data.target)}` : ""}`,
+                    value: sourceSelectionKey(record),
                   })),
                 ]}
               />
@@ -1076,7 +1083,9 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
                   }
                 /> : <ProductionFields fields={[
                   { label: "رقم خطة الإنتاج", value: order.reference }, { label: "تاريخ الخطة", value: order.createdAt },
-                  { label: "إصدار الاعتماد", value: order.data.managerSignedVersion }, { label: "المنتج", value: order.data.name },
+                  { label: "إصدار الاعتماد", value: order.data.goalWorkflowVersion === 2 ? order.data.generalApprovedContentVersion : order.data.managerSignedVersion },
+                  ...(order.data.planLineId ? [{ label: "معرّف بند الهدف", value: order.data.planLineId }, { label: "كمية البند", value: pairsText(order.data.target) }] : []),
+                  { label: "المنتج", value: order.data.name },
                   { label: "المقاس", value: order.data.size }, { label: "اسم اللون", value: order.data.color },
                   { label: "رقم اللون", value: order.data.colorNumber }, { label: "نوع المنتج", value: order.data.type },
                   { label: "تركيبة الخيوط", value: (order.data.yarnComposition ?? []).map((r: any) => `${r.name} ${r.percentage}%`).join("، ") },
@@ -1115,7 +1124,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
             products.length === 0 ||
             products.some(
               (product) =>
-                !orders.some((order) => order.id === product.orderId),
+                !orders.some((order) => sourceSelectionKey(order) === product.orderId),
             )
           }
           onPress={() => void reviewStart()}
