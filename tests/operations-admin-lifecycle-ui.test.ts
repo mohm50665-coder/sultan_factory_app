@@ -11,6 +11,8 @@ import * as tracking from "../shared/operations-order-tracking";
 import * as orderInput from "../shared/operations-order-input";
 import * as composition from "../shared/operations-order-composition";
 import * as timeline from "../shared/operations-order-timeline";
+import * as cascade from "../shared/operations-order-cascade";
+import * as cascadeResponse from "../shared/operations-order-cascade-response";
 import { operationDepartment } from "../shared/operations-engine";
 import { readApiJson } from "../lib/api-response";
 import type {
@@ -30,7 +32,7 @@ const confirmRestore = "تأكيد إعادة تفعيل العمل";
 const makeRecord = (overrides: Partial<OpRecord> = {}): OpRecord => ({
   id: "order-1",
   reference: "PO-001",
-  kind: "production_order",
+  kind: "product",
   status: "sent",
   ownerId: 1,
   assigneeId: 2,
@@ -141,6 +143,19 @@ function harness(
     const result = commandResult
       ? await commandResult(command)
       : (() => {
+          if (command.action === "order.deleteCascade") {
+            const result = cascade.executeProductionOrderDeletion(
+              server,
+              cascade.productionOrderDeletionPlan(server, command.id!),
+              command,
+              admin,
+              at,
+              command.data.reason,
+              command.data.signature,
+            );
+            server = { ...server, ...result.state };
+            return { ...result, snapshot: server };
+          }
           const record = savedRecord(
             server.records.find((item) => item.id === command.id)!,
             command,
@@ -191,6 +206,7 @@ function harness(
     "react-native": {
       Text: "Text",
       View: "View",
+      Pressable: "Pressable",
       ActivityIndicator: "ActivityIndicator",
       Image: "Image",
       StyleSheet: { create: (value: any) => value },
@@ -208,8 +224,14 @@ function harness(
     "@/lib/auth-context": {
       useAuth: () => ({ user: actor, isLoading: authLoading }),
     },
+    "../../lib/auth-context": {
+      useAuth: () => ({ user: actor, isLoading: authLoading }),
+    },
     "@/shared/operations-model": model,
     "../../shared/operations-model": model,
+    "../../shared/operations-order-cascade": cascade,
+    "../../shared/operations-order-cascade-response": cascadeResponse,
+    "@/shared/operations-order-cascade-response": cascadeResponse,
     "@/shared/operations-admin-lifecycle": lifecycle,
     "../../shared/operations-order-tracking": tracking,
     "../../shared/operations-order-input": orderInput,
@@ -255,6 +277,7 @@ function harness(
     const code = ts.transpileModule(source, {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
         jsx: ts.JsxEmit.ReactJSX,
         esModuleInterop: true,
       },
@@ -275,6 +298,10 @@ function harness(
           if (dependency in dependencies) return dependencies[dependency];
           if (dependency === "./operations-production/common")
             return load("components/operations-production/common.tsx");
+          if (dependency === "./common")
+            return load("components/operations-production/common.tsx");
+          if (dependency === "./operations-production/order-deletion")
+            return load("components/operations-production/order-deletion.tsx");
           if (
             ["@/lib/operations-client", "../../lib/operations-client"].includes(
               dependency,
@@ -403,7 +430,10 @@ function control(elements: Elements, type: string, label?: string) {
 }
 function button(elements: Elements, title: string) {
   const found = elements.find(
-    (element) => element.type === "Button" && element.props.title === title,
+    (element) =>
+      (element.type === "Button" && element.props.title === title) ||
+      (element.type === "Pressable" &&
+        element.props.accessibilityLabel?.startsWith(`${title} أمر الإنتاج `)),
   );
   expect(found, `Button ${title}`).toBeDefined();
   return found!;
@@ -947,7 +977,7 @@ describe("module root raw/operational snapshot boundaries", () => {
       expect(management.props.snapshot).toBe(correction.props.snapshot);
       expect(management.props.snapshot.records).toHaveLength(2);
       expect(management.props.snapshot.productCatalog).toHaveLength(2);
-      if (module === "production") {
+      if (module === "production" || module === "orders") {
         expect(panel.props.accountingSnapshot).toBe(management.props.snapshot);
         expect(panel.props.accountingSnapshot.records).toHaveLength(2);
       } else {
@@ -975,4 +1005,166 @@ describe("module root raw/operational snapshot boundaries", () => {
       expect(ui.commands()).toEqual([]);
     },
   );
+});
+
+/** The order exception uses the same real reusable component and real client as the card. */
+describe("admin lifecycle production-order cascade exception", () => {
+  const finalTitle = "تأكيد الحذف النهائي لأمر الإنتاج وتوابعه";
+  const success = "تم حذف أمر الإنتاج وجميع عملياته المرتبطة بنجاح";
+  function facts() {
+    const order = makeRecord({ kind: "production_order", status: "completed" });
+    const batch = makeRecord({
+      id: "batch-1",
+      reference: "B-001",
+      kind: "batch",
+      status: "finished",
+      data: { orderId: order.id, adminLifecycle: { state: "disabled" } },
+    });
+    const snapshot = makeSnapshot([order, batch]);
+    snapshot.productCatalog = [
+      makeRecord({ id: "catalog-1", kind: "product" }),
+    ];
+    return { order, batch, snapshot };
+  }
+  async function reviewed(initial = facts().snapshot) {
+    const ui = harness(initial);
+    await ui.open();
+    expect(hasButton(ui.render(), "تأكيد حذف العمل غير المنفذ")).toBe(false);
+    expect(text(ui.render())).not.toContain("الحذف غير متاح:");
+    await ui.press("حذف");
+    ui.change("Field", "سبب حذف أمر الإنتاج", "سبب كامل");
+    ui.change("Signature", undefined, "new-cascade-signature");
+    await ui.press("مراجعة الحذف الكامل");
+    return ui;
+  }
+  it("deletes completed orders and disabled production children instead of suggesting the obsolete execution blocker", async () => {
+    const ui = await reviewed();
+    expect(ui.commands()).toEqual([]);
+    expect(text(ui.render())).toContain("دفعات الإنتاج: 1");
+    expect(text(ui.render())).not.toContain(
+      "استخدم التعطيل لمنع إجراء جديد دون عكس الآثار",
+    );
+    await ui.press(finalTitle);
+    expect(ui.commands()).toHaveLength(1);
+    expect(ui.commands()[0]).toMatchObject({
+      action: "order.deleteCascade",
+      version: 3,
+      data: {
+        confirmCascade: true,
+        expectedRevision: 1,
+        reason: "سبب كامل",
+        signature: "new-cascade-signature",
+      },
+    });
+    expect(text(ui.render())).toContain(success);
+    expect(
+      ui.client().snapshot.records.some((r: OpRecord) => r.id === "batch-1"),
+    ).toBe(false);
+    expect(ui.client().snapshot.productCatalog).toHaveLength(1);
+  });
+  it("keeps client snapshot/catalog and signed draft on an incomplete reply, reuses the key, and validates an idempotent retry", async () => {
+    const before = facts().snapshot;
+    const ui = await reviewed(before);
+    let committed:
+      | ReturnType<typeof cascade.executeProductionOrderDeletion>
+      | undefined;
+    ui.respond(async (command) => {
+      committed = cascade.executeProductionOrderDeletion(
+        before,
+        cascade.productionOrderDeletionPlan(before, command.id!),
+        command,
+        admin,
+        at,
+        command.data.reason,
+        command.data.signature,
+      );
+      ui.setServer({ ...before, ...committed.state });
+      return { record: committed.record, idempotent: false }; // response lost the committed snapshot
+    });
+    await ui.press(finalTitle);
+    expect(ui.commands()).toHaveLength(1);
+    expect(ui.client().snapshot.revision).toBe(before.revision);
+    expect(ui.client().snapshot.records).toHaveLength(2);
+    expect(ui.client().snapshot.productCatalog).toEqual(before.productCatalog);
+    expect(control(ui.render(), "Signature").props.value).toBe(
+      "new-cascade-signature",
+    );
+    expect(text(ui.render())).not.toContain(success);
+    ui.respond(async () => ({
+      ...committed!,
+      idempotent: true,
+      snapshot: { ...before, ...committed!.state, productCatalog: undefined },
+    }));
+    await ui.press(finalTitle);
+    expect(ui.commands()).toHaveLength(2);
+    expect(ui.commands()[1].key).toBe(ui.commands()[0].key);
+    expect(ui.client().snapshot.productCatalog).toEqual(before.productCatalog);
+    expect(text(ui.render())).toContain("تم تنفيذه مسبقًا");
+    expect(text(ui.render())).not.toContain(success);
+  });
+  it("invalidates a reviewed cascade when raw snapshot revision changes without changing the root version", async () => {
+    const initial = facts().snapshot;
+    const ui = await reviewed(initial);
+    const stale = button(ui.render(), finalTitle).props.onPress;
+    ui.setServer({ ...initial, revision: 2 });
+    await ui.client().reload();
+    ui.render();
+    await stale();
+    expect(ui.commands()).toEqual([]);
+    expect(hasButton(ui.render(), finalTitle)).toBe(false);
+    expect(button(ui.render(), "مراجعة الحذف الكامل").props.disabled).toBe(
+      false,
+    );
+  });
+});
+
+describe("admin cascade late receipt selection isolation", () => {
+  it("does not clear a newly selected order when a previous order deletion finishes", async () => {
+    const first = makeRecord({ kind: "production_order", status: "completed" });
+    const second = makeRecord({
+      id: "order-other",
+      reference: "PO-OTHER",
+      kind: "production_order",
+    });
+    const initial = makeSnapshot([first, second]);
+    const ui = harness(initial);
+    await ui.open(first.id);
+    await ui.press("حذف");
+    ui.change("Field", "سبب حذف أمر الإنتاج", "سبب معتمد");
+    ui.change("Signature", undefined, "signed");
+    await ui.press("مراجعة الحذف الكامل");
+    let finish!: (result: any) => void;
+    ui.respond(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const pending = button(
+      ui.render(),
+      "تأكيد الحذف النهائي لأمر الإنتاج وتوابعه",
+    ).props.onPress();
+    await settle();
+    ui.change("Select", "العمل المطلوب إدارته", second.id);
+    ui.render();
+    const command = ui.commands()[0];
+    const result = cascade.executeProductionOrderDeletion(
+      initial,
+      cascade.productionOrderDeletionPlan(initial, first.id),
+      command,
+      admin,
+      at,
+      command.data.reason,
+      command.data.signature,
+    );
+    finish({ ...result, snapshot: { ...initial, ...result.state } });
+    await pending;
+    await settle();
+    expect(
+      control(ui.render(), "Select", "العمل المطلوب إدارته").props.value,
+    ).toBe(second.id);
+    expect(text(ui.render())).not.toContain(
+      "تم حذف أمر الإنتاج وجميع عملياته المرتبطة بنجاح",
+    );
+  });
 });

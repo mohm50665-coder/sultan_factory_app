@@ -96,7 +96,7 @@ describe.skipIf(!isolated)(
         execute: (query) => {
           const statement = dialect.sqlToQuery(query).sql;
           statements.push(statement);
-          if (!/^(?:SELECT\b|INSERT INTO `?op_|UPDATE `?op_)/i.test(statement))
+          if (!/^(?:SELECT\b|INSERT INTO `?op_|UPDATE `?op_|DELETE FROM op_(?:documents|events|movements)\b)/i.test(statement))
             throw new Error(`Refusing non-operation SQL: ${statement}`);
           if (failEvent && /^INSERT INTO op_events/i.test(statement))
             throw new Error("isolated lifecycle event failure");
@@ -185,7 +185,7 @@ describe.skipIf(!isolated)(
       expect(await archive()).toEqual(sentinels);
       expect(
         statements.every((statement) =>
-          /^(?:SELECT\b|INSERT INTO `?op_|UPDATE `?op_)/i.test(statement),
+          /^(?:SELECT\b|INSERT INTO `?op_|UPDATE `?op_|DELETE FROM op_(?:documents|events|movements)\b)/i.test(statement),
         ),
       ).toBe(true);
     });
@@ -221,7 +221,8 @@ describe.skipIf(!isolated)(
       return operationsCommandSchema.parse({
         key: `lifecycle-db-${++sequence}`,
         action,
-        data,
+        data: { ...(action === "record.delete" && row?.kind === "production_order"
+          ? { confirmCascade: true, expectedRevision: (await snapshot()).revision } : {}), ...data },
         ...(row ? { id, version: row.version } : {}),
       }) as OpCommand;
     }
@@ -392,7 +393,7 @@ describe.skipIf(!isolated)(
       return { ...setup, sale: await current(sale.id), invoice, line };
     }
 
-    it("reads admin history without writes, deletes unexecuted received/returned/filed orders with audit tombstones and no cascade", async () => {
+    it("reads admin history without writes and cascade-deletes received/returned/filed orders with minimal witnesses", async () => {
       const received = await order();
       await run("order.receive", { signature }, received.id, director);
       const returned = await order();
@@ -414,7 +415,7 @@ describe.skipIf(!isolated)(
         const before = await snapshot();
         const row = before.records.find((item) => item.id === original.id)!;
         const result = await manage("record.delete", row.id);
-        expect(result.record!.status).toBe(row.status);
+        expect(result.record!.status).toBe("deleted");
         expect(adminLifecycleState(result.record!)).toBe("deleted");
         expect(result.snapshot.movements).toEqual(before.movements);
         expect(
@@ -423,14 +424,13 @@ describe.skipIf(!isolated)(
         const beforeIds = new Set(before.events.map((event) => event.id));
         expect(
           result.snapshot.events.filter((event) => beforeIds.has(event.id)),
-        ).toEqual(before.events);
-        const { orderId: _displayIdentity, ...storedData } = row.data;
+        ).toEqual(before.events.filter(event => event.recordId !== row.id));
         expect(
           result.snapshot.events.find(
             (event) =>
-              event.action === "record.delete" && event.recordId === row.id,
-          )!.snapshot._adminLifecycleBefore,
-        ).toEqual({ ...row, data: storedData });
+              event.action === "order.deleteCascade" && event.recordId === row.id,
+          )!.snapshot.orderCascadeDeletion,
+        ).toMatchObject({ schemaVersion: 1, orderId: row.id, revisionBefore: before.revision });
         expect(
           (await getOperationsSnapshot(director, db)).records.some(
             (item) => item.id === row.id,
@@ -452,7 +452,7 @@ describe.skipIf(!isolated)(
       );
     });
 
-    it("rejects dangling incoming draft references with clear identifiers and preserves their files/history", async () => {
+    it("cascades incoming draft material requests while preserving shared files", async () => {
       const parent = await order();
       await run("order.receive", { signature }, parent.id, director);
       const yarn = (
@@ -470,16 +470,12 @@ describe.skipIf(!isolated)(
           director,
         )
       ).record!;
-      const before = await persisted();
-      await expect(manage("record.delete", parent.id)).rejects.toThrow(
-        yarn.reference,
-      );
-      expect(await persisted()).toEqual(before);
-      await manage("record.disable", parent.id);
+      await manage("record.delete", parent.id);
+      expect((await snapshot()).records.some(row => row.id === yarn.id)).toBe(false);
       await expect(
         run("yarn.send", { notes: "إرسال", signature }, yarn.id, director),
-      ).rejects.toThrow(parent.reference);
-      expect((await current(yarn.id)).status).toBe("draft");
+      ).rejects.toThrow();
+      expect(await archive()).toEqual(sentinels);
     });
 
     it("serializes two admins and prevents duplicate, stale, conflicting or revoked lifecycle retries", async () => {
@@ -597,7 +593,7 @@ describe.skipIf(!isolated)(
       ]);
       await manage("record.delete", row.id);
       const event = (await snapshot()).events.find(
-        (event) => event.action === "record.delete",
+        (event) => event.action === "order.deleteCascade",
       )!;
       await pool.query("UPDATE users SET isActive=0 WHERE id=1");
       try {
@@ -628,7 +624,7 @@ describe.skipIf(!isolated)(
       );
     });
 
-    it("preserves a non-admin successful retry after tombstone without leaking deleted record or its historical snapshot", async () => {
+    it("retires non-admin order creation retry after physical cascade without retaining its old snapshot", async () => {
       const product = (await run("product.save", { ...basics, signature }))
         .record!;
       const command = await payload("order.submit", {
@@ -646,14 +642,13 @@ describe.skipIf(!isolated)(
       const result = await runOperationsCommand(command, director, db);
       await manage("record.delete", result.record!.id);
       const before = await persisted();
-      const retried = await runOperationsCommand(command, director, db);
-      expect(retried.idempotent).toBe(true);
-      expect(retried.record).toBeUndefined();
+      await expect(runOperationsCommand(command, director, db)).rejects.toThrow("متقاعد");
+      const retried = await getOperationsSnapshot(director, db);
       expect(
-        retried.state.records.some((row) => row.id === result.record!.id),
+        retried.records.some((row) => row.id === result.record!.id),
       ).toBe(false);
       expect(
-        retried.state.events.some(
+        retried.events.some(
           (event) => event.recordId === result.record!.id,
         ),
       ).toBe(false);
@@ -679,7 +674,6 @@ describe.skipIf(!isolated)(
       }
       const before = await snapshot();
       for (const row of [
-        parent,
         machine,
         shift,
         await current(parent.data.productId),
@@ -744,9 +738,8 @@ describe.skipIf(!isolated)(
         ret,
       ]) {
         const currentRow = await current(row.id);
-        await expect(manage("record.delete", row.id)).rejects.toThrow(
-          "التعطيل",
-        );
+        if (row.kind !== "production_order")
+          await expect(manage("record.delete", row.id)).rejects.toThrow("التعطيل");
         await manage("record.disable", row.id);
         const disabled = await current(row.id);
         expect(disabled.status).toBe(currentRow.status);

@@ -14,6 +14,8 @@ import * as receipt from "../shared/operations-order-receipt";
 import * as timeline from "../shared/operations-order-timeline";
 import * as materials from "../shared/operations-materials";
 import * as yarnCustody from "../shared/operations-yarn-custody";
+import * as cascade from "../shared/operations-order-cascade";
+import * as cascadeResponse from "../shared/operations-order-cascade-response";
 import * as reportDate from "../shared/report-date-input";
 import { applyCommand, operationDepartment } from "../shared/operations-engine";
 import { readApiJson } from "../lib/api-response";
@@ -89,6 +91,7 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
       TouchableOpacity: "TouchableOpacity",
       Text: "Text",
       View: "View",
+      Pressable: "Pressable",
       Image: "Image",
       Linking: { openURL: vi.fn() },
       StyleSheet: {
@@ -116,8 +119,21 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
     "../../shared/operations-order-timeline": timeline,
     "../../shared/operations-materials": materials,
     "../../shared/operations-yarn-custody": yarnCustody,
+    "../../shared/operations-order-cascade": cascade,
+    "../../shared/operations-order-cascade-response": cascadeResponse,
+    "@/shared/operations-order-cascade-response": cascadeResponse,
     "../../shared/operations-engine": { operationDepartment },
-    "../operations-ui": { ...ui, printRecords: vi.fn(), printHtml: vi.fn() },
+    "../operations-ui": {
+      ...ui,
+      palette: {
+        primary: "green",
+        border: "gray",
+        accent: "gold",
+        danger: "red",
+      },
+      printRecords: vi.fn(),
+      printHtml: vi.fn(),
+    },
     "./order-details": {
       OrderDetails: "OrderDetails",
       OrderWarehouseProgress: "OrderWarehouseProgress",
@@ -177,6 +193,7 @@ function harness(actor: OpActor = admin, transport?: typeof fetch) {
             "./materials-request",
             "./order-composition",
             "./order-quantity",
+            "./order-deletion",
           ].includes(dependency)
         )
           return load(dependency.slice(2));

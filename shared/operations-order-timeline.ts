@@ -1,6 +1,7 @@
 import type { OpData, OpEvent, OpRecord, OpState } from "./operations-model";
 import { STAGE_NAMES } from "./operations-model";
 import { orderTechnicalSpecifications } from "./operations-order-composition";
+import { isProductionOrderCascadeDeleted } from "./operations-order-cascade";
 import {
   productionOrderIdentity,
   type ProductionOrderIdentity,
@@ -10,6 +11,7 @@ export const ADMIN_LIFECYCLE_ACTION_NAMES: Record<string, string> = {
   "record.delete": "حذف العمل غير المنفذ",
   "record.disable": "تعطيل مع حفظ الآثار",
   "record.restore": "إعادة تفعيل السجل",
+  "order.deleteCascade": "حذف أمر الإنتاج وجميع عملياته المرتبطة",
 };
 
 export const ORDER_TIMELINE_ACTION_NAMES: Record<string, string> = {
@@ -76,6 +78,10 @@ export function adminLifecycleEventValues(
 ): Record<string, string | number | null> {
   const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[event.action];
   const lifecycle = object(event.snapshot.adminLifecycle);
+  const deletion =
+    event.action === "order.deleteCascade"
+      ? object(event.snapshot.orderCascadeDeletion)
+      : {};
   const command = object(event.snapshot._command);
   const data =
     command.action === event.action && command.id === event.recordId
@@ -86,7 +92,7 @@ export function adminLifecycleEventValues(
       ? ADMIN_LIFECYCLE_ACTION_NAMES[event.action]
       : null,
     "سبب الإجراء الإداري": administrative
-      ? string(data.reason ?? lifecycle.reason)
+      ? string(data.reason ?? deletion.reason ?? lifecycle.reason)
       : null,
     "ملاحظات الإجراء الإداري": administrative
       ? string(data.notes ?? lifecycle.notes)
@@ -288,6 +294,8 @@ export function buildProductionOrderTimeline(
     const administrative = !!ADMIN_LIFECYCLE_ACTION_NAMES[event.action];
     if (
       !record ||
+      isProductionOrderCascadeDeleted(record) ||
+      event.action === "order.deleteCascade" ||
       seen.has(event.id) ||
       !ORDER_TIMELINE_ACTION_NAMES[event.action] ||
       (administrative
@@ -304,6 +312,8 @@ export function buildProductionOrderTimeline(
       continue;
     const identityRecord = { ...record, data: { ...record.data, ...data } };
     const order = productionOrderIdentity(state.records, identityRecord);
+    const root = order ? records.get(order.orderId) : undefined;
+    if (root && isProductionOrderCascadeDeleted(root)) continue;
     const batchId =
       record.kind === "batch"
         ? record.id
@@ -483,6 +493,7 @@ export function currentProductionOrderReceipt(
 ): ProductionOrderTimelineEntry | null {
   if (
     order.kind !== "production_order" ||
+    isProductionOrderCascadeDeleted(order) ||
     !order.data.receivedAt ||
     ["returned", "filed"].includes(order.status) ||
     order.data.returnPending === true
@@ -767,6 +778,7 @@ export function buildMaterialsRequestHistory(
     const record = records.get(event.recordId);
     if (
       !record ||
+      event.action === "order.deleteCascade" ||
       event.recordKind !== record.kind ||
       !["yarn_request", "purchase_request"].includes(record.kind)
     )
@@ -791,6 +803,8 @@ export function buildMaterialsRequestHistory(
         orderKind: data.orderKind ?? record.data.orderKind,
       },
     });
+    const root = order ? records.get(order.orderId) : undefined;
+    if (root && isProductionOrderCascadeDeleted(root)) continue;
     const purchase = record.kind === "purchase_request";
     const lines: MaterialsHistoryLine[] = [];
     for (const section of ["threads", "materials"] as const) {

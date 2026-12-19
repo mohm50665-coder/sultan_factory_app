@@ -3,6 +3,7 @@ import { getApiBaseUrl } from "@/constants/oauth";
 import { getLocalSessionId } from "@/lib/local-session";
 import type { OpCommand, OpSnapshot } from "@/shared/operations-model";
 import { readApiJson } from "@/lib/api-response";
+import { validateProductionOrderDeletionResponse } from "@/shared/operations-order-cascade-response";
 
 export async function operationsCall<T>(
   endpoint: string,
@@ -116,6 +117,14 @@ export function useOperations() {
           ...command,
           key,
         });
+        if (command.action === "order.deleteCascade") {
+          if (!snapshot) throw new Error("حدّث البيانات قبل تأكيد حذف أمر الإنتاج");
+          validateProductionOrderDeletionResponse(result, { ...command, key }, snapshot);
+          // Deletion never changes the product directory. A retry can omit its legacy overlay;
+          // keep the authorized directory without replacing the confirmed ledger with a later read.
+          if (result.snapshot.productCatalog === undefined && snapshot.productCatalog !== undefined)
+            result.snapshot = { ...result.snapshot, productCatalog: snapshot.productCatalog };
+        }
         const confirmedProductionAction = [
           "yarn.submit",
           "yarn.warehouseReceive",
@@ -164,7 +173,9 @@ export function useOperations() {
         if (active.current)
           setMessage(
             result.idempotent
-              ? "تم تنفيذه مسبقًا؛ لم تتكرر الحركة أو خصم العهدة."
+              ? command.action === "order.deleteCascade"
+                ? "تم تنفيذه مسبقًا؛ لم يتكرر حذف أمر الإنتاج أو أي من عملياته."
+                : "تم تنفيذه مسبقًا؛ لم تتكرر الحركة أو خصم العهدة."
               : "تم حفظ الإجراء وتحديث صندوق المسؤول بنجاح.",
           );
         return result;
@@ -176,7 +187,7 @@ export function useOperations() {
         if (active.current) setBusy(false);
       }
     },
-    [reload],
+    [reload, snapshot],
   );
   return { snapshot, loading, busy, error, message, reload, run };
 }

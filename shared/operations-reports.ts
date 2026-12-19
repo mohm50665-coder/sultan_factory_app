@@ -8,6 +8,7 @@ import {
   OpState,
   STAGE_NAMES,
 } from "./operations-model";
+import { isProductionOrderCascadeDeleted } from "./operations-order-cascade";
 import {
   productionOrderIdentity,
   type ProductionOrderIdentity,
@@ -158,12 +159,15 @@ const number = (value: unknown): number => {
 };
 const nonnegative = (value: unknown) => Math.max(0, number(value));
 const text = (value: unknown) => (value == null ? "" : String(value));
-// Reports keep disabled facts. Only deleted work is absent from operational counts;
-// immutable events and the stock ledger remain available for audit/history.
+// Disabled facts retain their original totals/dates. Cascade-deleted orders are
+// administrative witnesses only; their physical operational children/ledger are removed.
+// Ordinary non-order deletion keeps its existing audit/ledger policy.
 const reportState = (snapshot: OpState): OpState => ({
   ...snapshot,
   records: snapshot.records.filter(
-    (r) => r.data.adminLifecycle?.state !== "deleted",
+    (r) =>
+      r.data.adminLifecycle?.state !== "deleted" &&
+      !isProductionOrderCascadeDeleted(r),
   ),
 });
 function orderRequesterValues(data: OpData): ReportRow["values"] {
@@ -783,7 +787,7 @@ export function buildOperationsReport(
     "شروط طلب المواد: توفير الكمية خلال 8 ساعات عمل، وتأمين النواقص بواسطة نموذج أمر الشراء المعتمد. الدوام الأحد–الخميس 10:00–19:00 Asia/Riyadh؛ الجمعة والسبت خارج الدوام. الموعد الأساسي ثابت والوعد مستقل، وتقييم التأخر من وقت لقطة الخادم فقط.",
     "الأصل المالي محفوظ في تاريخه؛ أثر التصحيح المالي الموقع في تاريخ التصحيح، والبديل مستقل في تاريخ أعماله. حركات التعويض لا تُعد بيعًا أو مرتجعًا جديدًا.",
     "رقم الطلب وتاريخه هوية أصلية للعرض فقط؛ اختيار الفترة يبقى بتاريخ الإجراء الفعلي. إنشاء الملصق أو إعادة طباعته ليس دخولًا للمخزون.",
-    "الحذف يستبعد العمل غير المنفذ من الأعداد التشغيلية فقط؛ يبقى تدقيقه. التعطيل وإعادة التفعيل لا يغيران الإنتاج أو المال أو حركات المخزون أو تواريخها الأصلية.",
+    "حذف أمر الإنتاج الكامل يزيل عملياته وتخصيصاته المرتبطة من التقارير والمجاميع، ويبقى شاهد إداري فقط. حذف الأعمال الأخرى يستبعد غير المنفذ مع حفظ تدقيقه. التعطيل وإعادة التفعيل لا يغيران الإنتاج أو المال أو حركات المخزون أو تواريخها الأصلية.",
   ];
   if (filtered)
     notes.push(
@@ -2391,6 +2395,10 @@ export function buildOperationsReport(
     .filter(
       (e) =>
         byId.has(e.recordId) &&
+        // Retained replay-key stubs on the root witness are not old receipts,
+        // deliveries or production. Only the actual deletion is administrative audit.
+        (!isProductionOrderCascadeDeleted(byId.get(e.recordId)!) ||
+          e.action === "order.deleteCascade") &&
         (e.signature || ADMIN_LIFECYCLE_ACTION_NAMES[e.action]) &&
         inPeriod(operationsBusinessDate(e.at), from, to) &&
         matchesRecord(byId.get(e.recordId)),

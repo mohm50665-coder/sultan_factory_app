@@ -16,6 +16,7 @@ import {
   recordAdminPolicy,
 } from "@/shared/operations-admin-lifecycle";
 import { useAction } from "./operations-production/common";
+import { ProductionOrderDeletion } from "./operations-production/order-deletion";
 import {
   Button,
   Card,
@@ -244,7 +245,10 @@ export function OperationsAdminLifecycle({
   const [reason, setReason] = useState("");
   const [signature, setSignature] = useState("");
   const [review, setReview] = useState("");
+  const [deletionMessage, setDeletionMessage] = useState("");
   const draft = useRef("");
+  const selectedOrder = useRef({ id, actor: user?.id, name: user?.name });
+  selectedOrder.current = { id, actor: user?.id, name: user?.name };
   const retry = useRef({ fingerprint: "", key: "" });
   const authorized =
     !isLoading && user?.role === "admin" && user.isActive === 1;
@@ -360,8 +364,11 @@ export function OperationsAdminLifecycle({
     : [];
   return (
     <Card title="إدارة الأعمال — للأدمن">
-      <Notice text="حذف غير المنفذ أو تعطيل المنفذ مع حفظ آثاره. هذه الإدارة لا تحذف الحسابات ولا الأرشيف القديم؛ التصحيح المالي إجراء مستقل. الفتح والمراجعة لا يرسلان أي إجراء." />
+      <Notice text="أمر الإنتاج: حذف كامل للأمر وجميع عملياته المرتبطة، بما فيها الإنتاج وكل المراحل. بقية الأعمال: حذف غير المنفذ أو تعطيل المنفذ مع حفظ آثاره. هذه الإدارة لا تحذف الحسابات ولا الأرشيف القديم. الفتح والمراجعة لا يرسلان أي إجراء." />
       {action.notices}
+      {deletionMessage ? (
+        <Notice text={deletionMessage} tone="success" />
+      ) : null}
       {!open ? (
         <Button
           title="حذف أو تعطيل عمل"
@@ -450,23 +457,42 @@ export function OperationsAdminLifecycle({
           {record ? (
             <>
               <AdminRecordDetails record={record} snapshot={snapshot} />
-              {policy?.hasEffects ? (
+              {record.kind !== "production_order" && policy?.hasEffects ? (
                 <Notice
                   text="لهذا العمل آثار تنفيذ محفوظة؛ لا تُمحى بالحذف أو التعطيل. استخدم التعطيل لمنع إجراء جديد دون عكس الآثار."
                   tone="warning"
                 />
               ) : null}
-              {!policy?.canDelete ? (
+              {record.kind !== "production_order" && !policy?.canDelete ? (
                 <Notice
                   text={`الحذف غير متاح: ${policy?.blockers.join(" · ") || "لا يجوز حذف هذا العمل وفق حالته الإدارية."}${policy?.canDisable ? " · التعطيل مع حفظ الآثار متاح." : ""}`}
                   tone="warning"
                 />
               ) : null}
-              {policy?.canDisable ? (
+              {record.kind !== "production_order" && policy?.canDisable ? (
                 <Notice text="تعطيل الأصل لا يمحو سجلاته التابعة أو حركاتها؛ يوقف الإجراءات التشغيلية الجديدة عليها حتى إعادة تفعيل الأصل، وفق الحالة والصلاحيات." />
               ) : null}
               {adminLifecycleState(record) === "deleted" ? (
                 <Notice text="هذا شاهد حذف نهائي؛ لا حذف جديد ولا تعطيل ولا إعادة تفعيل." />
+              ) : record.kind === "production_order" ? (
+                <ProductionOrderDeletion
+                  key={record.id}
+                  record={record}
+                  snapshot={snapshot}
+                  run={run}
+                  busy={action.disabled}
+                  onDeleted={(message, deleted) => {
+                    if (
+                      selectedOrder.current.id !== deleted.id ||
+                      selectedOrder.current.actor !== user.id ||
+                      selectedOrder.current.name !== user.name
+                    )
+                      return;
+                    setDeletionMessage(message);
+                    setId("");
+                    invalidate();
+                  }}
+                />
               ) : (
                 <>
                   <Select

@@ -15,6 +15,8 @@ import * as orderInput from "../shared/operations-order-input";
 import * as orderQuantity from "../shared/operations-order-quantity";
 import * as orderComposition from "../shared/operations-order-composition";
 import * as reportDateInput from "../shared/report-date-input";
+import * as cascade from "../shared/operations-order-cascade";
+import * as cascadeResponse from "../shared/operations-order-cascade-response";
 import type { OpRecord, OpSnapshot } from "../shared/operations-model";
 
 const require = createRequire(import.meta.url);
@@ -165,6 +167,7 @@ function harness() {
     "react-native": {
       Text: "Text",
       View: "View",
+      Pressable: "Pressable",
       Image: "Image",
       Linking: { openURL: vi.fn() },
       Platform: { OS: "web" },
@@ -193,6 +196,8 @@ function harness() {
     "../../shared/operations-order-input": orderInput,
     "../../shared/operations-order-quantity": orderQuantity,
     "../../shared/operations-order-composition": orderComposition,
+    "../../shared/operations-order-cascade": cascade,
+    "../../shared/operations-order-cascade-response": cascadeResponse,
     "../shared/report-date-input": reportDateInput,
     "../../lib/operations-client": { openOperationsFile: vi.fn() },
     "../../lib/auth-context": {
@@ -202,6 +207,7 @@ function harness() {
       ...ui,
       printRecords,
       printHtml,
+      palette: { primary: "#123D32", danger: "#AA3434", accent: "#B8944D", border: "#DDE5DF" },
       barcodeSvg: (value: string) => `<svg data-barcode="${value}"></svg>`,
     },
     "./yarn": { YarnPanel: "YarnPanel" },
@@ -251,6 +257,7 @@ function harness() {
               "./order-details",
               "./order-quantity",
               "./order-composition",
+              "./order-deletion",
               "./product-catalog",
             ].includes(dependency)
           )
@@ -304,6 +311,11 @@ function button(elements: React.ReactElement<any>[], title: string) {
     (element) => element.type === "Button" && element.props.title === title,
   );
   expect(found, `Expected actual Button: ${title}`).toBeDefined();
+  return found!;
+}
+function editOrderAction(elements: React.ReactElement<any>[], reference: string) {
+  const found = elements.find((element) => element.type === "Pressable" && element.props.accessibilityLabel === `تعديل أمر الإنتاج ${reference}`);
+  expect(found, "Expected actual accessible order edit action").toBeDefined();
   return found!;
 }
 
@@ -575,7 +587,7 @@ describe("production order tracking in actual UI components", () => {
       busy: false,
     };
     const output = ui.render(ui.load("orders").OrderCard, props);
-    const edit = button(output, "تعديل الأمر");
+    const edit = editOrderAction(output, order.reference);
     const resend = button(output, "إعادة إرسال وإشعار المستلم");
     expect(edit.props.disabled).toBe(true);
     expect(resend.props.disabled).toBe(true);
@@ -642,7 +654,7 @@ describe("production order tracking in actual UI components", () => {
         run: vi.fn(),
         busy: false,
       });
-      expect(button(output, "تعديل الأمر").props.disabled).toBe(false);
+      expect(editOrderAction(output, order.reference).props.disabled).toBe(false);
       expect(
         button(
           output,

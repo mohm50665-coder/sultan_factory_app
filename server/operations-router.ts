@@ -8,6 +8,7 @@ import {
 import { OperationsError } from "../shared/operations-engine";
 import type { OpCommand } from "../shared/operations-model";
 import { isRecordLifecycleAction } from "../shared/operations-admin-lifecycle";
+import { normalizeOrderCascadeFinancialAdjustments } from "../shared/operations-order-cascade";
 
 export const operationsCommandSchema = z
   .object({
@@ -17,6 +18,7 @@ export const operationsCommandSchema = z
       "order.submit",
       "order.send",
       "order.receive",
+      "order.deleteCascade",
       "order.return",
       "order.file",
       "product.save",
@@ -95,7 +97,7 @@ export const operationsCommandSchema = z
         path: ["data", "needlesUsed"],
         message: "عدد الإبر المستخدمة مطلوب وصحيح وغير سالب",
       });
-    if (isRecordLifecycleAction(command.action)) {
+    if (isRecordLifecycleAction(command.action) || command.action === "order.deleteCascade") {
       if (!command.id || command.version === undefined)
         ctx.addIssue({
           code: "custom",
@@ -119,6 +121,23 @@ export const operationsCommandSchema = z
           path: ["data", "signature"],
           message: "التوقيع مطلوب وغير صالح",
         });
+    }
+    if (command.action === "order.deleteCascade") {
+      if (Object.keys(command.data).some(key => !["reason", "signature", "confirmCascade", "expectedRevision", "financialAdjustments"].includes(key)))
+        ctx.addIssue({ code: "custom", path: ["data"], message: "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط" });
+      try {
+        normalizeOrderCascadeFinancialAdjustments(command.data.financialAdjustments);
+      } catch (error) {
+        ctx.addIssue({ code: "custom", path: ["data", "financialAdjustments"],
+          message: error instanceof Error ? error.message : "التخصيصات المالية غير صالحة" });
+      }
+      if (command.data.confirmCascade !== true)
+        ctx.addIssue({ code: "custom", path: ["data", "confirmCascade"], message: "التأكيد الصريح لحذف جميع توابع الأمر مطلوب" });
+      if (typeof command.data.expectedRevision !== "number" ||
+          !Number.isSafeInteger(command.data.expectedRevision) || command.data.expectedRevision < 0)
+        ctx.addIssue({ code: "custom", path: ["data", "expectedRevision"], message: "إصدار مراجعة نطاق العمليات مطلوب" });
+      if (typeof command.data.reason === "string" && /[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(command.data.reason))
+        ctx.addIssue({ code: "custom", path: ["data", "reason"], message: "سبب الحذف يحتوي محتوى غير آمن" });
     }
     if (command.id && command.version === undefined)
       ctx.addIssue({

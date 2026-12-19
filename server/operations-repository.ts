@@ -3,6 +3,7 @@ import { getDb } from "./db";
 import { directoryRestorationCommands } from "../shared/operations-directory";
 import { validateOrderComposition } from "../shared/operations-order-composition";
 import { operationalBlockers } from "../shared/operations-admin-lifecycle";
+import { isRetiredProductionOrderCommand } from "../shared/operations-order-cascade";
 import {
   applyCommand,
   operationDepartment,
@@ -713,6 +714,20 @@ async function persist(
   before: OpState,
   after: OpState,
 ): Promise<void> {
+  // Reducers produce the authoritative ledger diff. These deletions share the
+  // op_meta lock and transaction with witness/updated shared records and events.
+  const retainedEvents = new Set(after.events.map(e => e.id));
+  for (const event of before.events)
+    if (!retainedEvents.has(event.id))
+      await tx.execute(sql`DELETE FROM op_events WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${event.id}`);
+  const retainedMovements = new Set(after.movements.map(m => m.id));
+  for (const movement of before.movements)
+    if (!retainedMovements.has(movement.id))
+      await tx.execute(sql`DELETE FROM op_movements WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${movement.id}`);
+  const retainedRecords = new Set(after.records.map(r => r.id));
+  for (const record of before.records)
+    if (!retainedRecords.has(record.id))
+      await tx.execute(sql`DELETE FROM op_documents WHERE namespace=${OPERATIONS_NAMESPACE} AND id=${record.id}`);
   const versions = new Map(before.records.map((r) => [r.id, r.version]));
   for (const r of after.records) {
     if (versions.get(r.id) === r.version) continue;
@@ -758,7 +773,8 @@ export async function runOperationsCommand(
       let productionReceiverId: number | undefined;
       let productCatalog: OpRecord[] | undefined;
       // Retries are checked by the reducer before versions/target validation. The global key is DB-unique.
-      if (!before.events.some((e) => e.key === command.key)) {
+      if (!before.events.some((e) => e.key === command.key) &&
+          !isRetiredProductionOrderCommand(before, command.key)) {
         validateTargets(command, before, staff, actor);
         await validatePrivateFiles(tx, command, before, actor);
         if (

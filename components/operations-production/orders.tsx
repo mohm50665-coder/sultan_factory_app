@@ -48,6 +48,7 @@ import { YarnPanel } from "./yarn";
 import { OrderWarehouseProgress, orderReceiptTime } from "./order-details";
 import { OrderQuantity } from "./order-quantity";
 import { OrderComposition } from "./order-composition";
+import { ProductionOrderDeletion } from "./order-deletion";
 import { orderReceiptIsCurrent } from "../../shared/operations-order-receipt";
 import {
   canManageProducts,
@@ -154,6 +155,7 @@ const blank = () => ({
 });
 function OrderForm({
   snapshot,
+  accountingSnapshot,
   run,
   busy,
   record,
@@ -278,7 +280,7 @@ function OrderForm({
         throw new Error(
           "الأمر نهائي للقراءة والطباعة؛ لا يمكن تعديله أو إرساله",
         );
-      if (orderHasVisibleEffects(snapshot, record.id))
+      if (orderHasVisibleEffects(accountingSnapshot ?? snapshot, record.id))
         throw new Error("لا يمكن تعديل أمر له آثار إنتاج أو صرف");
       if (
         Number(form.assigneeId) !== record.assigneeId &&
@@ -690,6 +692,7 @@ function OrderCard(
   props: PanelProps & {
     record: OpRecord;
     onSaved?: (record: OpRecord) => void;
+    onDeleted?: (message: string, record: OpRecord) => void;
   },
 ) {
   const { record, snapshot } = props;
@@ -709,7 +712,10 @@ function OrderCard(
   const completed = record.status === "completed";
   const filed = record.status === "filed";
   const returned = record.status === "returned";
-  const hasEffects = orderHasVisibleEffects(snapshot, record.id);
+  const hasEffects = orderHasVisibleEffects(
+    props.accountingSnapshot ?? snapshot,
+    record.id,
+  );
   const creator =
     !!user &&
     user.isActive !== 0 &&
@@ -885,14 +891,6 @@ function OrderCard(
           {!filed ? (
             <Row>
               <Button
-                title={returned ? "تعديل ومعالجة الأمر" : "تعديل الأمر"}
-                secondary
-                onPress={() => {
-                  if (mutable && !filing && !action.disabled) setEditing(true);
-                }}
-                disabled={action.disabled || !mutable || filing}
-              />
-              <Button
                 title={
                   record.status === "draft"
                     ? "إرسال إلى مدير الإنتاج"
@@ -943,6 +941,19 @@ function OrderCard(
         </>
       )}
       <RecordPrint record={record} snapshot={snapshot} disabled={props.busy} />
+      {!editing ? (
+        <ProductionOrderDeletion
+          record={record}
+          snapshot={props.accountingSnapshot ?? snapshot}
+          run={props.run}
+          busy={action.disabled}
+          onDeleted={(message, deleted) => props.onDeleted?.(message, deleted)}
+          onEdit={() => {
+            if (mutable && !filing && !action.disabled) setEditing(true);
+          }}
+          editDisabled={!mutable || filing}
+        />
+      ) : null}
     </Card>
   );
 }
@@ -951,7 +962,14 @@ export function OrdersPanel(props: PanelProps) {
   const [filter, setFilter] = useState("");
   const [tab, setTab] = useState("orders");
   const [savedMessage, setSavedMessage] = useState("");
+  const [deletionMessage, setDeletionMessage] = useState("");
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const { user } = useAuth();
+  const deleted = (message: string, record: OpRecord) => {
+    setDeletionMessage(message);
+    setSavedMessage("");
+    setDeletedIds((previous) => [...new Set([...previous, record.id])]);
+  };
   const saved = (record: OpRecord) => {
     setNewOpen(false);
     setTab("yarn");
@@ -960,7 +978,13 @@ export function OrdersPanel(props: PanelProps) {
     );
   };
   const orders = props.snapshot.records
-    .filter((record) => record.kind === "production_order")
+    .filter(
+      (record) =>
+        record.kind === "production_order" &&
+        record.status !== "deleted" &&
+        record.data.adminLifecycle?.state !== "deleted" &&
+        !deletedIds.includes(record.id),
+    )
     .filter((record) =>
       `${record.reference} ${record.data.name} ${record.status}`.includes(
         filter,
@@ -979,6 +1003,9 @@ export function OrdersPanel(props: PanelProps) {
   return (
     <View style={styles.panel}>
       {savedMessage ? <Notice text={savedMessage} tone="success" /> : null}
+      {deletionMessage ? (
+        <Notice text={deletionMessage} tone="success" />
+      ) : null}
       <Row>
         <Button
           title="أوامر الإنتاج"
@@ -1042,6 +1069,7 @@ export function OrdersPanel(props: PanelProps) {
                       {...props}
                       record={record}
                       onSaved={saved}
+                      onDeleted={deleted}
                     />
                   ))}
                 </View>
@@ -1052,6 +1080,7 @@ export function OrdersPanel(props: PanelProps) {
                   {...props}
                   record={record}
                   onSaved={saved}
+                  onDeleted={deleted}
                 />
               ))}
             </>

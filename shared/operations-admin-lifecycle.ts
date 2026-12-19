@@ -268,6 +268,20 @@ export function recordAdminPolicy(
   const hasEffects =
     ownEffects(state, record) || incoming.some((row) => ownEffects(state, row));
   const blockers: string[] = [];
+  // Production orders are the explicit cascade exception, including executed/disabled
+  // orders. Confirmation and the locked full-ledger revision are reducer checks.
+  if (record.kind === "production_order") {
+    const parents = operationalBlockers(state.records, record, false);
+    return {
+      canDelete: lifecycle !== "deleted",
+      canDisable: lifecycle === "active",
+      canRestore: lifecycle === "disabled" && parents.length === 0,
+      hasEffects,
+      blockers: lifecycle === "deleted"
+        ? ["أمر الإنتاج محذوف نهائيًا ولا يستعاد للتشغيل"]
+        : [],
+    };
+  }
   if (lifecycle === "deleted")
     blockers.push(
       "السجل محذوف تدقيقيًا؛ لا يمكن حذفه مجددًا أو إعادته للتشغيل",

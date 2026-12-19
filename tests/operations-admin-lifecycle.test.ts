@@ -15,13 +15,13 @@ const basics = { name: "جورب", size: "M", color: "أبيض", colorNumber: "0
 const orderData = { ...basics, pairs: 36, source: "warehouse", customer: { name: "عميل", phone: "0500000000" }, dueAt: "2026-12-20T11:30:00Z", attachments: [{ key: "private/operations/1/design.pdf" }], signature, receiverId: director.id };
 const record = (kind: RecordKind, status = "draft", data: OpData = {}, id = "op-1-1"): OpRecord => ({ id, kind, reference: `${kind}-${id}`, status, version: 1, ownerId: director.id, assigneeId: director.id, createdAt: now.toISOString(), updatedAt: now.toISOString(), data: structuredClone(data) });
 const stateOf = (...records: OpRecord[]): OpState => ({ ...EMPTY_OP_STATE(), records });
-const lifecycle = (state: OpState, row: OpRecord, action = "record.disable", data: OpData = {}, actor = admin) => applyCommand(state, { key: `${action}-${state.revision}-${actor.id}`, action, id: row.id, version: row.version, data: { reason: "قرار موثق", signature, ...data } }, actor, now);
+const lifecycle = (state: OpState, row: OpRecord, action = "record.disable", data: OpData = {}, actor = admin) => applyCommand(state, { key: `${action}-${state.revision}-${actor.id}`, action, id: row.id, version: row.version, data: { reason: "قرار موثق", signature, ...(action === "record.delete" && row.kind === "production_order" ? { confirmCascade: true, expectedRevision: state.revision } : {}), ...data } }, actor, now);
 function harness() {
   let state = EMPTY_OP_STATE(), n = 0;
   const current = (row: OpRecord) => state.records.find(item => item.id === row.id)!;
   const run = (action: string, data: OpData = {}, row?: OpRecord, actor = admin) => {
     const target = row ? current(row) : undefined;
-    const result = applyCommand(state, { key: `life-${++n}`, action, data, ...(target ? { id: target.id, version: target.version } : {}) }, actor, now);
+    const result = applyCommand(state, { key: `life-${++n}`, action, data: { ...(action === "record.delete" && target?.kind === "production_order" ? { confirmCascade: true, expectedRevision: state.revision } : {}), ...data }, ...(target ? { id: target.id, version: target.version } : {}) }, actor, now);
     state = result.state; return result.record!;
   };
   return { run, current, get state() { return state; } };
@@ -48,9 +48,9 @@ describe("admin lifecycle pure policy and reducer", () => {
     state.events.push({ id: "receive", key: "receive", action: "order.receive", recordId: row.id, recordKind: row.kind, at: now.toISOString(), actorId: director.id, actorName: director.name, version: 1, signature, snapshot: structuredClone(row.data) });
     expect(recordAdminPolicy(state, row)).toMatchObject({ canDelete: true, hasEffects: false });
     const result = lifecycle(state, row, "record.delete");
-    expect(result.record!.status).toBe(status);
+    expect(result.record!.status).toBe("deleted");
     expect(result.state.records).toHaveLength(1);
-    expect(result.state.events[0]).toEqual(state.events[0]);
+    expect(result.state.events.some(event => event.id === state.events[0].id)).toBe(false);
     expect(adminLifecycleState(result.record!)).toBe("deleted");
     expect(visibleState(result.state, admin).records).toHaveLength(1);
     expect(visibleState(result.state, director).records).toHaveLength(0);
@@ -72,7 +72,7 @@ describe("admin lifecycle pure policy and reducer", () => {
     ["batch", "running", {}], ["stage", "pending", {}], ["stage", "delivered", { deliveredFirstPairs: 12 }], ["label", "created", {}],
     ["invoice", "issued", { amount: 200 }], ["collection", "collected", { amount: 200 }], ["return", "received", { pairs: 12 }],
     ["yarn_request", "partial", { lines: [{ grams: 100, issuedGrams: 2 }] }], ["yarn_request", "received", { receivedGrams: 2 }],
-    ["purchase_request", "pending", { yarnRequestId: "op-2-1" }], ["correction", "applied", {}], ["production_order", "completed", { storedPairs: 12 }],
+    ["purchase_request", "pending", { yarnRequestId: "op-2-1" }], ["correction", "applied", {}],
   ])("refuses delete of executed/linked %s %s and explains disable", (kind, status, data) => {
     const row = record(kind, status, data), state = stateOf(row);
     expect(recordAdminPolicy(state, row)).toMatchObject({ canDelete: false, hasEffects: true, canDisable: true });
@@ -80,7 +80,7 @@ describe("admin lifecycle pure policy and reducer", () => {
   });
 
   it.each(["productId", "orderId", "productionOrderId", "batchId", "stageId", "sourceId", "saleId", "salesOrderId", "invoiceId", "yarnRequestId", "machineId", "shiftId", "planId", "targetId", "originalId", "replacesId", "replacementId", "correctionId", "purchaseRequestId"])("rejects any incoming %s reference, even from an unexecuted/disabled/deleted record", key => {
-    const parent = record("production_order"), child = record("yarn_request", "draft", { [key]: parent.id }, "op-2-1");
+    const parent = record("product"), child = record("yarn_request", "draft", { [key]: parent.id }, "op-2-1");
     for (const lifecycleState of ["active", "disabled", "deleted"]) {
       child.data.adminLifecycle = { state: lifecycleState };
       const state = stateOf(parent, child), policy = recordAdminPolicy(state, parent);
@@ -145,10 +145,9 @@ describe("admin lifecycle pure policy and reducer", () => {
     const order = h.run("order.submit", orderData, undefined, director);
     const submit = h.state.events.find(event => event.recordId === order.id)!.snapshot._command as OpCommand;
     const deleted = h.run("record.delete", { reason: "لا تنفيذ", signature }, order);
-    const retry = applyCommand(h.state, submit, director, now);
-    expect(retry.idempotent).toBe(true); expect(retry.record).toBeUndefined();
-    expect(visibleState(retry.state, director).records.some(row => row.id === order.id)).toBe(false);
-    const deletion = h.state.events.find(event => event.action === "record.delete")!.snapshot._command as OpCommand;
+    expect(() => applyCommand(h.state, submit, director, now)).toThrow("متقاعد");
+    expect(visibleState(h.state, director).records.some(row => row.id === order.id)).toBe(false);
+    const deletion = h.state.events.find(event => event.action === "order.deleteCascade")!.snapshot._command as OpCommand;
     expect(applyCommand(h.state, deletion, admin, now).idempotent).toBe(true);
     expect(() => applyCommand(h.state, deletion, otherAdmin, now)).toThrow();
     expect(() => applyCommand(h.state, deletion, { ...admin, role: "user" }, now)).toThrow();

@@ -2197,10 +2197,10 @@ describe("التقارير الإدارية — حذف غير المنفذ وت�
       state,
       {
         key: `${action}-${id}-${at}`,
-        action,
+        action: action === "record.delete" && original.kind === "production_order" ? "order.deleteCascade" : action,
         id,
         version: original.version,
-        data: { reason, signature },
+        data: { reason, signature, ...(action === "record.delete" && original.kind === "production_order" ? { confirmCascade: true, expectedRevision: state.revision } : {}) },
       },
       admin,
       new Date(at),
@@ -2372,7 +2372,7 @@ describe("التقارير الإدارية — حذف غير المنفذ وت�
     ).toBe(true);
   });
 
-  it("المحذوف لا يزيد المطلوب أو أعداد المكائن ولا ينشئ منتجًا وهميًا وتبقى شواهده الموقعة بفترتها", () => {
+  it("حذف الأمر الكامل يزيل استلامه السابق ولا يزيد المطلوب أو المكائن وتبقى شواهد الحذف بفترتها", () => {
     const state = EMPTY_OP_STATE();
     const order = record(
       "production_order",
@@ -2408,7 +2408,7 @@ describe("التقارير الإدارية — حذف غير المنفذ وت�
         id,
         "record.delete",
         "2026-12-19T08:00:00Z",
-        "<script>سبب الحذف</script>",
+        id === order.id ? "سبب حذف الأمر الكامل" : "<script>سبب الحذف</script>",
       );
     const report = buildOperationsReport(deleted, day, "2026-12-19");
     expect(report.sections).toHaveLength(9);
@@ -2427,17 +2427,18 @@ describe("التقارير الإدارية — حذف غير المنفذ وت�
       name: "",
       pairs: 0,
     });
-    expect(report.signedDocuments.map((s) => s.eventId)).toContain(
+    expect(report.signedDocuments.map((s) => s.eventId)).not.toContain(
       "receipt-before-delete",
     );
     expect(
       report.signedDocuments.filter((s) => s.action === "record.delete"),
-    ).toHaveLength(3);
+    ).toHaveLength(2);
+    expect(report.signedDocuments.filter((s) => s.action === "order.deleteCascade")).toHaveLength(1);
     expect(
       buildOperationsReport(deleted, day, day).signedDocuments.map(
         (s) => s.eventId,
       ),
-    ).toEqual(["receipt-before-delete"]);
+    ).toEqual([]);
     const html = renderOperationsReportHtml(report);
     expect(html).toContain("حذف العمل غير المنفذ");
     expect(html).toContain(admin.name);

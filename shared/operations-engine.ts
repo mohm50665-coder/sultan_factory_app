@@ -30,6 +30,12 @@ import {
 } from "./operations-admin-lifecycle";
 import { orderReceiptIsCurrent } from "./operations-order-receipt";
 import {
+  executeProductionOrderDeletion,
+  isProductionOrderCascadeDeleted,
+  isRetiredProductionOrderCommand,
+  productionOrderDeletionPlan,
+} from "./operations-order-cascade";
+import {
   buildProductCatalog,
   canManageProducts,
   compatibleProductProfile,
@@ -714,6 +720,7 @@ const actionKinds: Record<string, RecordKind> = {
   "order.save": "production_order",
   "order.submit": "production_order",
   "order.send": "production_order",
+  "order.deleteCascade": "production_order",
   "order.receive": "production_order",
   "order.return": "production_order",
   "order.file": "production_order",
@@ -760,7 +767,7 @@ function authorize(action: string, r: OpRecord | undefined, a: OpActor) {
     "الحساب غير مفعّل",
     "FORBIDDEN",
   );
-  if (isRecordLifecycleAction(action)) {
+  if (isRecordLifecycleAction(action) || action === "order.deleteCascade") {
     check(
       admin(a) && a.isActive === 1,
       "إدارة الحذف والتعطيل وإعادة التفعيل للأدمن النشط فقط",
@@ -943,8 +950,15 @@ export function applyCommand(
     "بيانات الأمر غير صالحة",
   );
   const previous = input.events.find((e) => e.key === command.key);
+  const cascadeRetry = previous?.action === "order.deleteCascade" &&
+    (command.action === "order.deleteCascade" || command.action === "record.delete");
+  check(
+    !isRetiredProductionOrderCommand(input, command.key) || cascadeRetry,
+    "مفتاح الإجراء متقاعد بعد حذف أمر الإنتاج؛ لا يمكن إعادة تنفيذ العملية المحذوفة",
+    "CONFLICT",
+  );
   if (previous) {
-    if (isRecordLifecycleAction(command.action))
+    if (isRecordLifecycleAction(command.action) || command.action === "order.deleteCascade")
       authorize(command.action, undefined, actor);
     if (command.action === "record.correct")
       check(
@@ -1042,6 +1056,29 @@ export function applyCommand(
       "معرّف السجل مطلوب",
     );
   authorize(command.action, record, actor);
+  if (command.action === "order.deleteCascade" ||
+      (command.action === "record.delete" && record?.kind === "production_order")) {
+    check(record?.kind === "production_order", "أمر الإنتاج غير موجود", "NOT_FOUND");
+    check(Object.keys(d).every(key => ["reason", "signature", "confirmCascade", "expectedRevision", "financialAdjustments"].includes(key)),
+      "حمولة حذف الأمر تقبل السبب والتوقيع والتأكيد وإصدار المراجعة والتخصيصات المالية فقط");
+    check(d.confirmCascade === true,
+      "حذف أمر الإنتاج وتوابعه يتطلب تأكيدًا صريحًا؛ استخدم order.deleteCascade مع confirmCascade:true");
+    check(Number.isSafeInteger(d.expectedRevision) && d.expectedRevision >= 0,
+      "إصدار مراجعة النطاق expectedRevision مطلوب");
+    check(d.expectedRevision === input.revision,
+      "تغيرت بيانات العمليات بعد المراجعة؛ حدّث الصفحة وراجع نطاق الحذف مجددًا", "CONFLICT");
+    check(!isProductionOrderCascadeDeleted(record), "أمر الإنتاج محذوف بالفعل", "CONFLICT");
+    const reason = text(d.reason, "سبب حذف أمر الإنتاج", 4000);
+    check(!/[<>\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(reason), "سبب الحذف يحتوي محتوى غير آمن");
+    const signature = validateOperationsSignature(d.signature);
+    try {
+      const plan = productionOrderDeletionPlan(input, record.id, { financialAdjustments: d.financialAdjustments });
+      return executeProductionOrderDeletion(input, plan, command, actor, at, reason, signature);
+    } catch (error) {
+      if (error instanceof OperationsError) throw error;
+      return fail(error instanceof Error ? error.message : "تعذر مراجعة روابط أمر الإنتاج", "CONFLICT");
+    }
+  }
   const guardedOperation =
     command.action !== "record.correct" &&
     !isRecordLifecycleAction(command.action);
@@ -1078,7 +1115,11 @@ export function applyCommand(
     assigneeId: number | null = null,
   ): OpRecord => {
     const id = `op-${state.revision + 1}-${++seq}`;
-    const n = state.records.filter((x) => x.kind === k).length + 1;
+    // Cascades physically remove children; counting records would reuse surviving references.
+    const n = state.records.filter((x) => x.kind === k).reduce((max, row) => {
+      const suffix = Number(row.reference.match(/-(\d+)$/)?.[1] ?? 0);
+      return Math.max(max, suffix);
+    }, 0) + 1;
     const v: OpRecord = {
       id,
       kind: k,
