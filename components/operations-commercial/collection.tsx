@@ -61,6 +61,7 @@ export function Collections({
   const [attachments, setAttachments] = useState<any[]>([]);
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(["collection.save"]);
   const records = snapshot.records.filter((r) => r.kind === "collection");
   const save = async () => {
     if (
@@ -145,10 +146,10 @@ export function Collections({
       <Text style={styles.meta}>توقيع التحصيل</Text>
       <Signature value={signature} onChange={setSignature} />
       <Notice text="التحصيل مستقل عن تسليم الطلب وإصدار الفاتورة ولا يزيد قيمة المبيعات." />
-      {error || commands.error ? (
-        <Notice text={error || commands.error} tone="error" />
-      ) : null}
       <Button title="حفظ التحصيل" onPress={save} disabled={commands.disabled} />
+      {error || commandError ? (
+        <Notice text={error || commandError} tone="error" />
+      ) : null}
       <Text style={styles.title}>سندات التحصيل الفعلية</Text>
       {!records.length ? (
         <Empty text="لا توجد سندات تحصيل في النطاق الجديد." />

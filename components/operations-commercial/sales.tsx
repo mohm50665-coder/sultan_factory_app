@@ -136,7 +136,6 @@ export function SalesPanel({ snapshot, run, busy }: PanelProps) {
             ...snapshot.movements,
           ]}
         />
-        {commands.error ? <Notice text={commands.error} tone="error" /> : null}
       </Card>
       {formId && (formId === "new" || (editing && actor.salesEdit(editing))) ? (
         <View style={styles.stack}>

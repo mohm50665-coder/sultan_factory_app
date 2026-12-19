@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Modal, ScrollView, Text, View } from "react-native";
 import { useAuth } from "../../lib/auth-context";
 import {
   ORDER_KINDS,
@@ -101,6 +101,86 @@ const blank = () => ({
   instructions: "",
   resolutionNotes: "",
 });
+type SendConfirmation = {
+  record: OpRecord;
+  actorId: number;
+  repeated: boolean;
+};
+function OrderSendConfirmation({
+  confirmation,
+  snapshot,
+  onClose,
+}: {
+  confirmation: SendConfirmation | null;
+  snapshot: PanelProps["snapshot"];
+  onClose: () => void;
+}) {
+  const { user } = useAuth();
+  if (
+    !confirmation ||
+    !user ||
+    user.isActive === 0 ||
+    confirmation.actorId !== user.id
+  )
+    return null;
+  const { record, repeated } = confirmation;
+  const recipient = snapshot.staff.find(
+    (person) => person.id === record.assigneeId,
+  );
+  return (
+    <Modal transparent visible animationType="fade" onRequestClose={onClose}>
+      <View
+        style={{
+          flex: 1,
+          backgroundColor: "rgba(0,0,0,0.35)",
+          padding: 16,
+          justifyContent: "center",
+          alignItems: "center",
+        }}
+      >
+        <View
+          accessibilityViewIsModal
+          style={{
+            width: "100%",
+            maxWidth: 440,
+            maxHeight: "90%",
+            backgroundColor: "white",
+            borderRadius: 14,
+            padding: 20,
+            gap: 12,
+            direction: "rtl",
+          }}
+        >
+          <ScrollView contentContainerStyle={{ gap: 12 }}>
+            <Text
+              accessibilityRole="alert"
+              style={[styles.title, { fontSize: 22, color: "#237451" }]}
+            >
+              تم الإرسال
+            </Text>
+            <Text style={styles.text}>
+              {repeated
+                ? "تم الإرسال مسبقًا؛ لم يتكرر الإرسال أو الإشعار."
+                : "تم إرسال أمر الإنتاج بنجاح إلى المستلم."}
+            </Text>
+            <Text style={styles.text}>رقم الأمر: {record.reference}</Text>
+            <Text style={styles.text}>
+              المستلم:{" "}
+              {recipient?.name ||
+                `المستلم المعيّن (${record.assigneeId ?? "غير مسجل"})`}
+            </Text>
+            {record.data.sentAt ? (
+              <Text style={styles.muted}>
+                وقت الإرسال: {time(record.data.sentAt)} — بتوقيت الرياض
+              </Text>
+            ) : null}
+          </ScrollView>
+          <Button title="إغلاق تأكيد الإرسال" onPress={onClose} />
+        </View>
+      </View>
+    </Modal>
+  );
+}
 function OrderForm({
   snapshot,
   accountingSnapshot,
@@ -112,7 +192,7 @@ function OrderForm({
 }: PanelProps & {
   record?: OpRecord;
   close?: () => void;
-  onSaved?: (record: OpRecord) => void;
+  onSaved?: (record: OpRecord, repeated?: boolean) => void;
 }) {
   const [form, setForm] = useState(() => {
     if (!record) return blank();
@@ -318,11 +398,11 @@ function OrderForm({
       editBase.current = saved.record;
       if (!record) setForm(blank());
       close?.();
-      onSaved?.(saved.record);
+      if (saved.idempotent === true) onSaved?.(saved.record, true);
+      else onSaved?.(saved.record);
     }, "تم حفظ الأمر وإرساله إلى مدير الإنتاج.");
   return (
     <View style={styles.panel}>
-      {action.notices}
       {record?.status === "returned" ? (
         <>
           <OrderReviewDetails record={record} />
@@ -626,6 +706,7 @@ function OrderForm({
           />
         ) : null}
       </Row>
+      {action.notices}
       {!record ? (
         <Text style={styles.muted}>
           الحفظ يرسل الأمر مباشرة إلى مدير الإنتاج. بعد استلام أمر الإنتاج
@@ -639,7 +720,8 @@ function OrderForm({
 function OrderCard(
   props: PanelProps & {
     record: OpRecord;
-    onSaved?: (record: OpRecord) => void;
+    onSaved?: (record: OpRecord, repeated?: boolean) => void;
+    onSent?: (record: OpRecord, repeated: boolean) => void;
     onDeleted?: (message: string, record: OpRecord) => void;
   },
 ) {
@@ -653,6 +735,8 @@ function OrderCard(
   const [filingReason, setFilingReason] = useState("");
   const [filingSignature, setFilingSignature] = useState("");
   const { user } = useAuth();
+  const [sendConfirmation, setSendConfirmation] =
+    useState<SendConfirmation | null>(null);
   const action = useAction(async (command) => {
     const result = await props.run(command);
     if (!result) throw new Error("تعذر تأكيد الإرسال؛ احتُفظ بالتوقيع");
@@ -707,7 +791,14 @@ function OrderCard(
       setSignature("");
       setResolutionNotes("");
       setResending(false);
-    });
+      if (props.onSent) props.onSent(result.record, result.idempotent === true);
+      else if (user)
+        setSendConfirmation({
+          record: result.record,
+          actorId: user.id,
+          repeated: result.idempotent === true,
+        });
+    }, "تم الإرسال");
   const file = () =>
     action.perform(async () => {
       if (!returned || !creator || hasEffects)
@@ -736,12 +827,18 @@ function OrderCard(
     }, "تم حفظ الطلب دون تنفيذ؛ المرجع نهائي للقراءة والطباعة دون إنتاج أو صرف.");
   return (
     <Card title={record.reference}>
+      <OrderSendConfirmation
+        confirmation={
+          sendConfirmation?.record.id === record.id ? sendConfirmation : null
+        }
+        snapshot={snapshot}
+        onClose={() => setSendConfirmation(null)}
+      />
       <Header record={record} snapshot={snapshot} />
       {editing && mutable ? (
         <OrderForm {...props} close={() => setEditing(false)} />
       ) : (
         <>
-          {action.notices}
           <OrderReviewDetails record={record} />
           <Text style={styles.text}>
             نوع الأمر: {orderKindLabel(record.data.orderKind)}
@@ -946,6 +1043,7 @@ function OrderCard(
           />
         </View>
       ) : null}
+      {!editing ? action.notices : null}
     </Card>
   );
 }
@@ -957,14 +1055,20 @@ export function OrdersPanel(props: PanelProps) {
   const [deletionMessage, setDeletionMessage] = useState("");
   const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const { user } = useAuth();
+  const [sendConfirmation, setSendConfirmation] =
+    useState<SendConfirmation | null>(null);
+  const sent = (record: OpRecord, repeated = false) => {
+    if (user) setSendConfirmation({ record, actorId: user.id, repeated });
+  };
   const deleted = (message: string, record: OpRecord) => {
     setDeletionMessage(message);
     setSavedMessage("");
     setDeletedIds((previous) => [...new Set([...previous, record.id])]);
   };
-  const saved = (record: OpRecord) => {
+  const saved = (record: OpRecord, repeated = false) => {
     setNewOpen(false);
     setTab("orders");
+    sent(record, repeated);
     setSavedMessage(
       `تم حفظ ${record.reference} (${orderKindLabel(record.data.orderKind)}) وإرساله إلى مدير الإنتاج. تابع الاستلام والموافقة أو ملاحظات المستلم هنا؛ التنفيذ وطلب المواد من شاشة الإنتاج للمخوّلين.`,
     );
@@ -1004,6 +1108,11 @@ export function OrdersPanel(props: PanelProps) {
   const visibleOrders = tab === "filed" ? filedOrders : otherOrders;
   return (
     <View style={styles.panel}>
+      <OrderSendConfirmation
+        confirmation={sendConfirmation}
+        snapshot={props.snapshot}
+        onClose={() => setSendConfirmation(null)}
+      />
       {savedMessage ? <Notice text={savedMessage} tone="success" /> : null}
       {deletionMessage ? (
         <Notice text={deletionMessage} tone="success" />
@@ -1078,6 +1187,7 @@ export function OrdersPanel(props: PanelProps) {
                       {...props}
                       record={record}
                       onSaved={saved}
+                      onSent={sent}
                       onDeleted={deleted}
                     />
                   ))}
@@ -1089,6 +1199,7 @@ export function OrdersPanel(props: PanelProps) {
                   {...props}
                   record={record}
                   onSaved={saved}
+                  onSent={sent}
                   onDeleted={deleted}
                 />
               ))}

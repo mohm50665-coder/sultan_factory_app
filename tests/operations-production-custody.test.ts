@@ -35,7 +35,6 @@ const finish = (patch: OpData = {}): OpData => ({
   productionEntryVersion: 3,
   firstPairs: 11,
   secondPairs: 1,
-  needlesUsed: 0,
   needles: 2,
   wasteGrams: 5,
   yarnUsedGrams: 99999,
@@ -218,18 +217,26 @@ describe("canonical yarn custody read contract", () => {
 });
 
 describe("atomic production custody and v3 entry", () => {
-  it("deducts canonical usage, persists signed internal event and aggregate once across retry/send", () => {
+  it("finishes without needlesUsed or a fabricated value and deducts canonical usage once across retry/send", () => {
     const f = fixture();
     const [batch] = f.start().records!;
     expect(batch.data.productionEntryVersion).toBe(3);
-    const result = f.run("batch.finishAndSend", f.reviewed(batch), batch.id);
+    const data = f.reviewed(batch);
+    expect(Object.hasOwn(data, "needlesUsed")).toBe(false);
+    expect(operationsCommandSchema.safeParse({
+      key: "finish-without-needles-used",
+      action: "batch.finishAndSend",
+      data,
+    }).success).toBe(true);
+    const result = f.run("batch.finishAndSend", data, batch.id);
     expect(result.record?.data).toMatchObject({
       yarnUsedGrams: 125,
       needles: 2,
-      needlesUsed: 0,
       image,
       productionEntryVersion: 3,
     });
+    expect(result.record?.data.needlesUsed).toBeUndefined();
+    expect(Object.hasOwn(result.record!.data, "needlesUsed")).toBe(false);
     expect(f.current(f.yarn.id).data).toMatchObject({
       productionConsumedGrams: 125,
       productionRemainingGrams: 175,
@@ -273,14 +280,16 @@ describe("atomic production custody and v3 entry", () => {
       ),
     ).toThrow("غير معروف");
   });
-  it("edits a finished batch using signed positive/negative difference and send never consumes again", () => {
+  it("preserves historical needlesUsed on omitted-field corrections and send never consumes again", () => {
     const f = fixture();
     const [batch] = f.start().records!;
-    f.run("batch.finish", f.reviewed(batch), batch.id);
+    f.run("batch.finish", f.reviewed(batch, { needlesUsed: 7 }), batch.id);
     f.run("batch.finish", f.reviewed(batch, { wasteGrams: 15 }), batch.id);
+    expect(f.current(batch.id).data.needlesUsed).toBe(7);
     f.run("batch.finish", f.reviewed(batch, { wasteGrams: 1, components: [
       { name: "قطن ممشط", grams: 8 }, { name: "نايلون", grams: 1.5 },
     ] }), batch.id);
+    expect(f.current(batch.id).data).toMatchObject({ needlesUsed: 7, needles: 2 });
     expect(
       f.state.events
         .filter((e) => e.action === "yarn.consume")
@@ -350,9 +359,10 @@ describe("atomic production custody and v3 entry", () => {
     expect(f.current(batch.id).data.yarnUsedGrams).toBe(125);
   });
   it.each([
-    { needlesUsed: undefined },
     { needlesUsed: -1 },
     { needlesUsed: 1.1 },
+    { needlesUsed: null },
+    { needlesUsed: "2" },
     { image: undefined },
     { image: "https://example.invalid/image.png" },
     { image: "data:image/svg+xml;base64,PHN2Zy8+" },
@@ -380,12 +390,25 @@ describe("atomic production custody and v3 entry", () => {
       expect(f.state).toEqual(before);
     },
   );
+  it.each([-1, 1.1, null, "2", NaN, Infinity, 2_147_483_648])(
+    "rejects explicitly invalid legacy needlesUsed at the API boundary: %j",
+    (needlesUsed) => {
+      for (const action of ["batch.finish", "batch.finishAndSend"])
+        for (const productionEntryVersion of [3, undefined])
+          expect(operationsCommandSchema.safeParse({
+            key: "invalid-needles-used",
+            action,
+            data: { productionEntryVersion, needlesUsed },
+          }).success).toBe(false);
+    },
+  );
   it("permits zero extra historical component and independent zero needlesUsed without synthesizing damaged needles", () => {
     const f = fixture(1);
     const [batch] = f.start().records!;
     f.run(
       "batch.finish",
       f.reviewed(batch, {
+        needlesUsed: 0,
         needles: undefined,
         components: [...finish().components, { name: "مطاط قديم", grams: 0 }],
       }),

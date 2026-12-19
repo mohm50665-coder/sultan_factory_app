@@ -209,7 +209,7 @@ with TemporaryDirectory(prefix="operations-order-media-ui-") as folder, diagnost
     card = director.get_by_text("إنتاج " + batch["reference"], exact=True).locator("..")
     card.get_by_label("زوج", exact=True).nth(0).fill("14")
     card.get_by_label("زوج", exact=True).nth(1).fill("0")
-    card.get_by_label("عدد الإبر المستخدمة في الإنتاج", exact=True).fill("144")
+    expect(card.get_by_label("عدد الإبر المستخدمة في الإنتاج", exact=True)).to_have_count(0)
     card.get_by_label("إبر تالفة أثناء الإنتاج", exact=True).fill("0")
     card.get_by_label("الهدر بالجرام", exact=True).fill("5")
     card.get_by_label("وزن المكون بالجرام", exact=True).fill("10")

@@ -246,7 +246,6 @@ export function ProductionOrderInboxCard(
   if (decisionOnly && (!canReceive || !reviewable)) return null;
   const content = (
     <>
-      {action.notices}
       {!decisionOnly ? (
         <>
           <OrderDetails record={record} snapshot={props.snapshot} />
@@ -400,6 +399,7 @@ export function ProductionOrderInboxCard(
           ) : null}
         </>
       ) : null}
+      {action.notices}
       {!decisionOnly ? (
         <>
           {record.status === "sent" ? (

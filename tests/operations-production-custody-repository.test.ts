@@ -201,7 +201,7 @@ describe.skipIf(!isolated)(
           type: "رياضي",
           orderKind: "product",
           source: "warehouse",
-          pairs: 200,
+          pairs: 12 * machineCount,
           yarnComposition: [
             { name: "قطن ممشط", percentage: 80 },
             { name: "نايلون", percentage: 20 },
@@ -274,6 +274,7 @@ describe.skipIf(!isolated)(
         "batch.startGroup",
         {
           machineIds: machines.map((row) => row.id),
+          machineAllocations: machines.map((row) => ({ machineId: row.id, plannedPairs: 12 })),
           shiftId: shift.id,
           products: [
             { orderId: order.id, ...(yarn ? { yarnRequestId: yarn.id } : {}) },
@@ -295,7 +296,6 @@ describe.skipIf(!isolated)(
         firstPairs: 11,
         secondPairs: 1,
         needles: 2,
-        needlesUsed: 0,
         wasteGrams: 5,
         yarnUsedGrams: 99999,
         components: [
@@ -363,7 +363,7 @@ describe.skipIf(!isolated)(
       }).toEqual(preserved);
     }
 
-    it("persists canonical deduction and one signed event, exact retry is SELECT-only even after disable", async () => {
+    it("finishes without fabricated needlesUsed, persists one deduction, exact retry is SELECT-only even after disable", async () => {
       const f = await setup();
       const batch = f.batches[0];
       const root = command(
@@ -371,11 +371,15 @@ describe.skipIf(!isolated)(
         await finishData(batch),
         batch,
       );
+      expect(Object.hasOwn(root.data, "needlesUsed")).toBe(false);
+      expect(operationsCommandSchema.safeParse(root).success).toBe(true);
       const result = await runOperationsCommand(root, director, db);
       expect(result.record).toMatchObject({
         status: "sent",
-        data: { yarnUsedGrams: 125, needles: 2, needlesUsed: 0, image },
+        data: { yarnUsedGrams: 125, needles: 2, image },
       });
+      expect(Object.hasOwn(result.record!.data, "needlesUsed")).toBe(false);
+      expect(Object.hasOwn((await current(batch.id)).data, "needlesUsed")).toBe(false);
       expect((await current(f.yarn!.id)).data).toMatchObject({
         productionConsumedGrams: 125,
         productionRemainingGrams: 175,
@@ -412,6 +416,32 @@ describe.skipIf(!isolated)(
         getYarnCustodyBalance(await snapshot(), f.yarn!.id).consumedGrams,
       ).toBe(125);
       await assertPreserved();
+    });
+
+    it("preserves historical needlesUsed when a finished correction omits the field", async () => {
+      const f = await setup();
+      const batch = f.batches[0];
+      await run(
+        "batch.finish",
+        await finishData(batch, { needlesUsed: 7 }),
+        batch.id,
+        director,
+      );
+      await run(
+        "batch.finish",
+        await finishData(batch, { wasteGrams: 15 }),
+        batch.id,
+        director,
+      );
+      expect((await current(batch.id)).data).toMatchObject({
+        needlesUsed: 7,
+        needles: 2,
+        yarnUsedGrams: 135,
+      });
+      expect((await current(f.yarn!.id)).data).toMatchObject({
+        productionConsumedGrams: 135,
+        productionRemainingGrams: 165,
+      });
     });
 
     it("serializes two different batches against the same received balance under the DB lock", async () => {
@@ -666,12 +696,15 @@ describe.skipIf(!isolated)(
       expect(await allTables()).toEqual(before);
     });
 
-    it("new v3 cannot bypass needles or composition checks by omitting finish version; direct production has no fake deduction", async () => {
+    it("new v3 permits absent needlesUsed but rejects invalid explicit values or composition with no finish version", async () => {
       const f = await setup(300, 1, false);
       const batch = f.batches[0];
       const before = await allTables();
       for (const patch of [
-        { needlesUsed: undefined },
+        { needlesUsed: -1 },
+        { needlesUsed: 1.1 },
+        { needlesUsed: null },
+        { needlesUsed: "2" },
         { components: [{ name: "قطن ممشط", grams: 10 }] },
       ]) {
         await expect(
@@ -687,12 +720,14 @@ describe.skipIf(!isolated)(
         ).rejects.toThrow();
         expect(await allTables()).toEqual(before);
       }
-      await run(
+      const result = await run(
         "batch.finishAndSend",
-        await finishData(batch),
+        await finishData(batch, { productionEntryVersion: undefined }),
         batch.id,
         director,
       );
+      expect(Object.hasOwn(result.record!.data, "needlesUsed")).toBe(false);
+      expect(result.record!.data.needles).toBe(2);
       expect(
         (await snapshot()).events.filter(
           (event) => event.action === "yarn.consume",

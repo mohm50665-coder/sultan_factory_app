@@ -653,7 +653,6 @@ export function ProductionOrderDeletion({
           {financialError ? (
             <Notice text={financialError} tone="warning" />
           ) : null}
-          {error ? <Notice text={error} tone="error" /> : null}
           <Field
             label="سبب حذف أمر الإنتاج"
             value={reason}
@@ -714,6 +713,7 @@ export function ProductionOrderDeletion({
             disabled={disabled}
             onPress={close}
           />
+          {error ? <Notice text={error} tone="error" /> : null}
         </View>
       ) : null}
     </View>

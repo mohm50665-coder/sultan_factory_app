@@ -2704,7 +2704,7 @@ export function applyCommand(
         "مجموع النخب الأول والثاني يجب أن يساوي حصة الماكينة دون زيادة أو نقص؛ لا يتجاوزها ولا يقل عنها");
     }
     if (!entryV3 || d.needles !== undefined) pairs(d.needles, "الإبر التالفة");
-    if (entryV3 || d.needlesUsed !== undefined)
+    if (d.needlesUsed !== undefined)
       pairs(d.needlesUsed, "الإبر المستخدمة");
     number(d.wasteGrams, "الهدر");
     if (d.attachments !== undefined) attachments(d);

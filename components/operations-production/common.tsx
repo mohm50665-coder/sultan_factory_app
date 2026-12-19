@@ -1349,8 +1349,8 @@ export function RecordPrint({
   );
   return (
     <>
-      {action.notices}
       {renderActions ? renderActions(actions) : <Row>{actions}</Row>}
+      {action.notices}
     </>
   );
 }

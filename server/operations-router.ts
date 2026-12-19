@@ -86,7 +86,7 @@ export const operationsCommandSchema = z
       });
     if (
       ["batch.finish", "batch.finishAndSend"].includes(command.action) &&
-      command.data.productionEntryVersion === 3 &&
+      command.data.needlesUsed !== undefined &&
       (typeof command.data.needlesUsed !== "number" ||
         !Number.isSafeInteger(command.data.needlesUsed) ||
         command.data.needlesUsed < 0 ||
@@ -95,7 +95,7 @@ export const operationsCommandSchema = z
       ctx.addIssue({
         code: "custom",
         path: ["data", "needlesUsed"],
-        message: "عدد الإبر المستخدمة مطلوب وصحيح وغير سالب",
+        message: "عدد الإبر المستخدمة يجب أن يكون صحيحًا وغير سالب",
       });
     if (isRecordLifecycleAction(command.action) || command.action === "order.deleteCascade") {
       if (!command.id || command.version === undefined)

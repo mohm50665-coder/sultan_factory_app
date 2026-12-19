@@ -90,6 +90,7 @@ function ReturnEditor({
       : fresh(),
   );
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(["return.save"], editBase);
   const update = (values: Partial<ReturnFormData>) =>
     setForm((current) => ({ ...current, ...values }));
   const original = [
@@ -232,9 +233,6 @@ function ReturnEditor({
           tone="warning"
         />
       ) : null}
-      {error || commands.error ? (
-        <Notice text={error || commands.error} tone="error" />
-      ) : null}
       <Row>
         <Button
           title="حفظ طلب المرتجع"
@@ -248,6 +246,9 @@ function ReturnEditor({
           disabled={commands.disabled}
         />
       </Row>
+      {error || commandError ? (
+        <Notice text={error || commandError} tone="error" />
+      ) : null}
     </Card>
   );
 }
@@ -265,6 +266,10 @@ function ReturnDecision({
   const [reason, setReason] = useState("");
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(
+    ["return.receive", "return.reject"],
+    record,
+  );
   const decide = async (receive: boolean) => {
     if (!signature) {
       setError("توقيع قرار المستودع إلزامي.");
@@ -336,9 +341,6 @@ function ReturnDecision({
       />
       <Signature value={signature} onChange={setSignature} />
       <Notice text="الاستلام يؤكد الكمية المسجلة كاملة ويضيفها إلى المخزون مرة واحدة ويخفض صافي المبيعات مرة واحدة. لا تعديل مباشر لفاتورة منفذة." />
-      {error || commands.error ? (
-        <Notice text={error || commands.error} tone="error" />
-      ) : null}
       <Row>
         <Button
           title="استلام فعلي وإصدار فاتورة المرتجع"
@@ -352,6 +354,9 @@ function ReturnDecision({
           disabled={commands.disabled || !signature || !reason.trim()}
         />
       </Row>
+      {error || commandError ? (
+        <Notice text={error || commandError} tone="error" />
+      ) : null}
     </View>
   );
 }
@@ -430,7 +435,6 @@ export function ReturnsPanel({ snapshot, run, busy }: PanelProps) {
             ...snapshot.movements.filter((m) => m.type === "return"),
           ]}
         />
-        {commands.error ? <Notice text={commands.error} tone="error" /> : null}
       </Card>
       {formId && (formId === "new" || (editing && actor.salesEdit(editing))) ? (
         <ReturnEditor

@@ -369,7 +369,6 @@ function MachineCompletion(props: PanelProps) {
     }, "تمت مراجعة استكمال الناقص فقط؛ لا حذف ولا إعادة تفعيل. قد يتجاوز الخادم اسمًا له سجل سابق محذوف أو أعيدت تسميته، فلا يفترض إضافة كل أسماء المراجعة.");
   return (
     <View style={rtl}>
-      {action.notices}
       <Notice
         text={`المكائن المعتمدة غير المسجلة في القائمة المتاحة: ${missing.join("، ")}. لا يمكن اختيارها قبل تسجيلها؛ لا تُعاد تسمية المكائن أو تفعيل المعطلة تلقائيًا.`}
       />
@@ -404,6 +403,7 @@ function MachineCompletion(props: PanelProps) {
           text={`مراجعة قبل الإضافة: ${review.join("، ")}. التأكيد يضيف الناقص من الأسماء الـ28 فقط دون حذف أو إعادة تفعيل أي سجل.`}
         />
       ) : null}
+      {action.notices}
     </View>
   );
 }
@@ -462,7 +462,6 @@ function Directory(props: PanelProps) {
     });
   return (
     <Card title="دليل المكائن والورديات">
-      {action.notices}
       <Text style={styles.muted}>
         الإضافة للأدمن أو مدير الإنتاج؛ التحقق من الصلاحية ومن تكرار الاسم في
         الخادم.
@@ -481,6 +480,7 @@ function Directory(props: PanelProps) {
           onPress={() => void save("shift")}
         />
       </Row>
+      {action.notices}
       <Text style={styles.text}>
         المكائن:{" "}
         {sortMachines(
@@ -783,7 +783,6 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
     }, "بدأت جميع تركيبات المكائن والمنتجات ذريًا؛ أوقات البداية والباركود من الخادم.");
   return (
     <Card title="بدء تنفيذ أمر الإنتاج">
-      {action.notices}
       {requiresInitialReceipt ? (
         <Notice
           tone="warning"
@@ -1140,6 +1139,7 @@ function BatchStart(props: PanelProps & { initialOrderId?: string }) {
           </Row>
         </View>
       ) : null}
+      {action.notices}
     </Card>
   );
 }
@@ -1200,9 +1200,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     number(record.data.secondPairs),
   );
   const [needles, setNeedlesDraft] = useState(number(record.data.needles));
-  const [needlesUsed, setNeedlesUsedDraft] = useState(
-    String(record.data.needlesUsed ?? ""),
-  );
   const [image, setImageDraft] = useState(() => initialBatchImage(record));
   const [attachments, setAttachmentsDraft] = useState<any[]>(() =>
     Array.isArray(record.data.attachments) ? [...record.data.attachments] : [],
@@ -1294,7 +1291,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     firstPairs,
     secondPairs,
     needles,
-    needlesUsed,
     image,
     attachments,
     custodyFingerprint,
@@ -1326,10 +1322,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
   const setNeedles = (value: number) => {
     invalidateReview();
     setNeedlesDraft(value);
-  };
-  const setNeedlesUsed = (value: string) => {
-    invalidateReview();
-    setNeedlesUsedDraft(value);
   };
   const setImage = (value: string) => {
     invalidateReview();
@@ -1381,10 +1373,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
     )
       throw new Error(
         "أدخل وزن الهدر بالجرام؛ القيم أرقام غير سالبة فقط، والاستهلاك يحسب آليًا من أوزان المكونات الفعلية",
-      );
-    if (!needlesUsed.trim() || !integer(Number(needlesUsed)))
-      throw new Error(
-        "عدد الإبر المستخدمة في الإنتاج مطلوب؛ أدخل عددًا صحيحًا غير سالب، ويمكن تسجيل الصفر صراحةً",
       );
     if (
       !existingRaster(image, attachments) ||
@@ -1490,7 +1478,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         atomic ? "batch.finishAndSend" : "batch.finish",
         {
           productionEntryVersion: 3,
-          needlesUsed: Number(needlesUsed),
           image,
           attachments,
           components: components.map((component) => ({
@@ -1524,7 +1511,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
         confirmed.data?.secondPairs !== secondPairs ||
         confirmed.data?.needles !== needles ||
         confirmed.data?.productionEntryVersion !== 3 ||
-        confirmed.data?.needlesUsed !== Number(needlesUsed) ||
         confirmed.data?.image !== image ||
         !Array.isArray(confirmed.data?.attachments) ||
         confirmed.data.attachments.length !== attachments.length ||
@@ -1631,7 +1617,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
           }
           executionAttachments={attachments}
         />
-        {action.notices}
         {custody ? (
           <View style={styles.group}>
             <Text style={styles.title}>
@@ -1737,12 +1722,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
                 keyboardType="number-pad"
               />
               <Field
-                label="عدد الإبر المستخدمة في الإنتاج"
-                value={needlesUsed}
-                onChange={setNeedlesUsed}
-                keyboardType="number-pad"
-              />
-              <Field
                 label="الهدر بالجرام"
                 value={waste}
                 onChange={setWaste}
@@ -1785,10 +1764,6 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
                 {
                   label: "إبر تالفة أثناء الإنتاج",
                   value: record.data.needles,
-                },
-                {
-                  label: "عدد الإبر المستخدمة في الإنتاج",
-                  value: record.data.needlesUsed,
                 },
               ]}
             />
@@ -2054,7 +2029,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
               <View style={styles.group}>
                 <Notice
                   tone="warning"
-                  text={`مراجعة إنهاء الدفعة ${record.reference}: النخب الأول ${firstPairs} زوج، النخب الثاني ${secondPairs} زوج، إبر تالفة ${needles}، الإبر المستخدمة ${needlesUsed}، الهدر ${waste} جم، وصورة المنتج محددة. لن ينفذ الحفظ أو التحويل إلا بالتأكيد الأخير.`}
+                  text={`مراجعة إنهاء الدفعة ${record.reference}: النخب الأول ${firstPairs} زوج، النخب الثاني ${secondPairs} زوج، إبر تالفة ${needles}، الهدر ${waste} جم، وصورة المنتج محددة. لن ينفذ الحفظ أو التحويل إلا بالتأكيد الأخير.`}
                 />
                 <Row>
                   <Select
@@ -2163,6 +2138,7 @@ function BatchCard(props: PanelProps & { record: OpRecord }) {
             )}
           </>
         )}
+        {action.notices}
         <RecordPrint
           record={record}
           snapshot={snapshot}

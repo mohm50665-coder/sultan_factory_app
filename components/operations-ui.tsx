@@ -88,12 +88,25 @@ export function Empty({ text }: { text: string }) {
 export function Notice({
   text,
   tone = "info",
+  reveal = true,
 }: {
   text: string;
   tone?: string;
+  reveal?: boolean;
 }) {
+  const noticeRef = useRef<View>(null);
+  useEffect(() => {
+    if (!reveal || Platform.OS !== "web" || !["error", "danger"].includes(tone))
+      return;
+    const frame = requestAnimationFrame(() => {
+      const element = noticeRef.current as unknown as HTMLElement | null;
+      element?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [text, tone, reveal]);
   return (
     <View
+      ref={noticeRef}
       style={[
         s.notice,
         tone === "error" || tone === "danger"

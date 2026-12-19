@@ -236,7 +236,6 @@ function ProductForm(
     }, "تم حفظ المنتج ومواصفاته الفنية في ملف المنتجات.");
   return (
     <View style={styles.panel}>
-      {action.notices}
       {legacyProduct(record) ? (
         <Notice text="هذا منتج قديم؛ الحفظ ينشئ ملفًا معتمدًا مرتبطًا به دون تغيير الأوامر السابقة." />
       ) : null}
@@ -294,6 +293,7 @@ function ProductForm(
           onPress={props.close}
         />
       </Row>
+      {action.notices}
     </View>
   );
 }

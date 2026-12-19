@@ -416,7 +416,6 @@ export function YarnForm(
     }, "تم إرسال طلب المواد إلى مدير المستودعات المعيّن.");
   return (
     <View style={styles.panel} testID="materials-request-form">
-      {action.notices}
       {!canCreate ? (
         <Notice
           text="إنشاء الطلب متاح لمدير/مشرف الإنتاج النشط المعيّن على أمر مستلم أو الأدمن المعيّن فقط. الطلبات السابقة للقراءة ولا يغيّر عرضها المصروف أو المستلم."
@@ -739,6 +738,7 @@ export function YarnForm(
           onPress={props.close}
         />
       ) : null}
+      {action.notices}
     </View>
   );
 }
@@ -1016,7 +1016,6 @@ export function YarnCard(props: PanelProps & { record: OpRecord }) {
     <Card title={`طلب خيوط الإنتاج والمواد الخام — ${record.reference}`}>
       <View style={styles.panel} testID={`materials-card-${record.id}`}>
         <Header record={record} snapshot={snapshot} />
-        {action.notices}
         <OrderIdentity
           record={
             order ||
@@ -1365,6 +1364,7 @@ export function YarnCard(props: PanelProps & { record: OpRecord }) {
             </Row>
           </View>
         )}
+        {action.notices}
         <View style={styles.group}>
           <Text style={styles.title}>سجل أحداث طلب المواد وجولاته</Text>
           {snapshot.events

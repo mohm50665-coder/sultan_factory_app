@@ -184,6 +184,11 @@ export function useCommercialActor(snapshot: OpSnapshot) {
 export function useCommands(run: PanelProps["run"], busy: boolean) {
   const [localBusy, setLocalBusy] = useState(false);
   const [error, setError] = useState("");
+  const [errorContext, setErrorContext] = useState<{
+    action: string;
+    recordId?: string;
+    index?: number;
+  }>();
   const lock = useRef(false);
   const execute = async (
     action: string,
@@ -195,6 +200,7 @@ export function useCommands(run: PanelProps["run"], busy: boolean) {
     lock.current = true;
     setLocalBusy(true);
     setError("");
+    setErrorContext(undefined);
     try {
       const result = await run({
         key: `${Date.now()}-${Math.random()}`,
@@ -214,12 +220,24 @@ export function useCommands(run: PanelProps["run"], busy: boolean) {
           ? err.message
           : "تعذر تنفيذ الإجراء. حاول مرة أخرى.",
       );
+      setErrorContext({
+        action,
+        recordId: record?.id,
+        index: typeof data.index === "number" ? data.index : undefined,
+      });
     } finally {
       lock.current = false;
       setLocalBusy(false);
     }
   };
-  return { execute, disabled: busy || localBusy, error };
+  const errorFor = (actions: string[], record?: OpRecord, index?: number) =>
+    errorContext &&
+    actions.includes(errorContext.action) &&
+    errorContext.recordId === record?.id &&
+    errorContext.index === index
+      ? error
+      : "";
+  return { execute, disabled: busy || localBusy, error, errorFor };
 }
 
 export function RecordMeta({
@@ -313,6 +331,10 @@ export function SendRecord({
   const [open, setOpen] = useState(false);
   const [signature, setSignature] = useState("");
   const [sendBase, setSendBase] = useState(record);
+  const commandError = commands.errorFor(
+    [record.kind === "return" ? "return.send" : "sales.send"],
+    sendBase,
+  );
   const send = async () => {
     if (!signature) return;
     await commands.execute(
@@ -347,6 +369,7 @@ export function SendRecord({
               disabled={commands.disabled}
             />
           </Row>
+          {commandError ? <Notice text={commandError} tone="error" /> : null}
         </>
       ) : (
         <Button

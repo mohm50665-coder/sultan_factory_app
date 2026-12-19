@@ -123,7 +123,6 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
       title={`${STAGE_NAMES[record.data.stage] ?? record.data.stage} · ${record.reference}`}
     >
       <Header record={record} snapshot={snapshot} />
-      {action.notices}
       <Text style={styles.text}>
         {record.data.name} · {record.data.size} · {record.data.color} ·{" "}
         {record.data.type}
@@ -257,6 +256,7 @@ function StageCard(props: PanelProps & { record: OpRecord }) {
       ) : (
         <Notice text="لا يوجد تسليم متاح لهذه الحالة؛ السجل مكتمل أو يحتاج استلامًا صحيحًا." />
       )}
+      {action.notices}
       <RecordPrint record={record} snapshot={snapshot} disabled={props.busy} />
     </Card>
   );
@@ -291,7 +291,6 @@ export function StagesPanel(props: PanelProps) {
   );
   return (
     <View style={styles.panel}>
-      {action.notices}
       <Notice text="صندوق عهد المراحل المعيّنة حسب صلاحيات الخادم. يظهر المسؤول والرصيد والإجراء المطلوب لكل سجل؛ لا يتاح التسليم قبل الاستلام." />
       <Row>
         <Select
@@ -381,6 +380,7 @@ export function StagesPanel(props: PanelProps) {
           )
         }
       />
+      {action.notices}
       {!records.length ? (
         <Empty text="لا توجد عهد مراحل تطابق الفلاتر في صندوقك المخوّل." />
       ) : (

@@ -46,6 +46,8 @@ export default function OperationsModuleScreen() {
   };
   // These panels verify record quantities, assignment and child records before announcing success.
   const panelConfirmedAction = [
+    "order.submit",
+    "order.send",
     "order.deleteCascade",
     "record.delete",
     "record.disable",
@@ -83,7 +85,9 @@ export default function OperationsModuleScreen() {
         />
         {busy && <ActivityIndicator color={palette.primary} />}
       </Row>
-      {error && <Notice text={error} tone="error" />}
+      {error && (
+        <Notice text={error} tone="error" reveal={!lastAction.current} />
+      )}
       {message && !panelConfirmedAction && (
         <Notice text={message} tone="success" />
       )}
@@ -107,7 +111,9 @@ export default function OperationsModuleScreen() {
           panelSnapshot && (
             <Panel
               snapshot={panelSnapshot}
-              {...(["production", "orders"].includes(module) ? { accountingSnapshot: snapshot } : {})}
+              {...(["production", "orders"].includes(module)
+                ? { accountingSnapshot: snapshot }
+                : {})}
               run={execute}
               busy={busy}
             />

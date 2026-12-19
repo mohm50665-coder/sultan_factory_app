@@ -22,6 +22,7 @@ export function GoalManagerSigning({
   const commands = useCommands(run, busy);
   const [open, setOpen] = useState(false);
   const [signature, setSignature] = useState("");
+  const commandError = commands.errorFor(["goal.signManager"], record);
   const signer = snapshot.staff.find(
     (s) => s.id === record.data.managerSignatureActorId,
   );
@@ -60,9 +61,6 @@ export function GoalManagerSigning({
               الموقّع: {actor.user?.name} · نسخة الهدف {record.version}
             </Text>
             <Signature value={signature} onChange={setSignature} />
-            {commands.error ? (
-              <Notice text={commands.error} tone="error" />
-            ) : null}
             <Button
               title="حفظ توقيع المدير الموثّق"
               disabled={commands.disabled || !signature}
@@ -78,6 +76,7 @@ export function GoalManagerSigning({
                 );
               }}
             />
+            {commandError ? <Notice text={commandError} tone="error" /> : null}
           </>
         )
       ) : null}

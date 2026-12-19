@@ -83,7 +83,6 @@ export function OperationsCorrection({
   return (
     <Card title="التصحيح الموثّق للأدمن">
       <Notice text="لا تعدّل فاتورة أو حركة منفذة بصمت. يلغي هذا الإجراء أثر السجل بتصحيح مستقل موقّع، مع إبقاء الأصل وسجل التدقيق. يتحقق الخادم من توافر الرصيد ومنع التكرار." />
-      {message ? <Notice text={message} /> : null}
       {!open ? (
         <Button
           title="فتح إجراء التصحيح"
@@ -166,6 +165,7 @@ export function OperationsCorrection({
           </Row>
         </>
       )}
+      {message ? <Notice text={message} /> : null}
     </Card>
   );
 }

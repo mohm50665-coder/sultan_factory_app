@@ -139,7 +139,6 @@ export function Storage(props: PanelProps & { record: OpRecord }) {
     !!record.data.receivedAt && ["received", "partial"].includes(record.status);
   return (
     <View style={styles.panel}>
-      {action.notices}
       <Text style={styles.title}>تعبئة التخزين وملصقات الأسعار</Text>
       <Text style={styles.text}>
         غير معبأ — أول: {pairsText(Math.max(0, availableFirst))} · ثانٍ:{" "}
@@ -339,6 +338,7 @@ export function Storage(props: PanelProps & { record: OpRecord }) {
         }
         onPress={() => void transfer()}
       />
+      {action.notices}
       <Notice
         text="الطباعة وحدها ليست حركة مخزون. التحويل يضيف العبوات ذات الملصقات المركّبة مرة واحدة؛ البقايا لا تُختلق لها عبوات ولا تُخفى."
         tone="warning"

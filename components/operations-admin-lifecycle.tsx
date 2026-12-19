@@ -365,7 +365,6 @@ export function OperationsAdminLifecycle({
   return (
     <Card title="إدارة الأعمال — للأدمن">
       <Notice text="أمر الإنتاج: حذف كامل للأمر وجميع عملياته المرتبطة، بما فيها الإنتاج وكل المراحل. بقية الأعمال: حذف غير المنفذ أو تعطيل المنفذ مع حفظ آثاره. هذه الإدارة لا تحذف الحسابات ولا الأرشيف القديم. الفتح والمراجعة لا يرسلان أي إجراء." />
-      {action.notices}
       {deletionMessage ? (
         <Notice text={deletionMessage} tone="success" />
       ) : null}
@@ -575,6 +574,11 @@ export function OperationsAdminLifecycle({
                   )}
                 </>
               )}
+            </>
+          ) : null}
+          {action.notices}
+          {record ? (
+            <>
               <Text style={styles.title}>سجل الإجراءات الإدارية</Text>
               <FlatList
                 data={history}

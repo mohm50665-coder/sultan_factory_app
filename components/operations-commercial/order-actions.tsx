@@ -39,6 +39,10 @@ export function MarketingDecision({
   const [signature, setSignature] = useState("");
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(
+    ["sales.approve", "sales.reject"],
+    record,
+  );
   const decide = async (approved: boolean) => {
     if (!required(signature) || (!approved && !required(reason))) {
       setError("التوقيع مطلوب، والرفض يحتاج سببًا واضحًا.");
@@ -60,7 +64,6 @@ export function MarketingDecision({
       <Text style={styles.title}>قرار مدير التسويق</Text>
       <Field label="سبب الرفض" value={reason} onChange={setReason} multiline />
       <Signature value={signature} onChange={setSignature} />
-      {error ? <Notice text={error} tone="error" /> : null}
       <Row>
         <Button
           title="اعتماد وإرسال للمستودع"
@@ -74,6 +77,9 @@ export function MarketingDecision({
           disabled={commands.disabled || !signature || !reason.trim()}
         />
       </Row>
+      {error || commandError ? (
+        <Notice text={error || commandError} tone="error" />
+      ) : null}
     </View>
   );
 }
@@ -97,6 +103,7 @@ export function MissingProduction({
   const [type, setType] = useState(PRODUCT_TYPES[0]);
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(["sales.toProduction"], record, index);
   const create = async () => {
     if (
       !positivePairs(pairs) ||
@@ -155,7 +162,6 @@ export function MissingProduction({
           <Signature value={signature} onChange={setSignature} />
           <Text style={styles.title}>التصميم أو صورة المنتج — إلزامي</Text>
           <Attachments value={design} onChange={setDesign} />
-          {error ? <Notice text={error} tone="error" /> : null}
           <Row>
             <Button
               title="إنشاء أمر إنتاج مرتبط"
@@ -169,6 +175,9 @@ export function MissingProduction({
               disabled={commands.disabled}
             />
           </Row>
+          {error || commandError ? (
+            <Notice text={error || commandError} tone="error" />
+          ) : null}
         </>
       ) : (
         <Button
@@ -202,6 +211,7 @@ export function DeliveryForm({
   const [amount, setAmount] = useState("");
   const [signature, setSignature] = useState("");
   const [error, setError] = useState("");
+  const commandError = commands.errorFor(["sales.deliver"], record);
   const available = (index: number) =>
     Math.max(
       0,
@@ -348,14 +358,14 @@ export function DeliveryForm({
       </Row>
       <Signature value={signature} onChange={setSignature} />
       <Notice text="لن يسجل بيعًا إلا للكميات المصروفة فعليًا وقيمة الفاتورة؛ الخادم يمنع الرصيد السالب والتكرار داخل معاملة." />
-      {error || commands.error ? (
-        <Notice text={error || commands.error} tone="error" />
-      ) : null}
       <Button
         title="تأكيد التسليم وإصدار الفاتورة"
         onPress={deliver}
         disabled={commands.disabled || !Object.keys(selected).length}
       />
+      {error || commandError ? (
+        <Notice text={error || commandError} tone="error" />
+      ) : null}
     </View>
   );
 }

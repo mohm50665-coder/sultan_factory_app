@@ -950,7 +950,6 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
         firstPairs: 12,
         secondPairs: 0,
         needles: 0,
-        needlesUsed: 0,
         image: "private/operations/2/actual-product.png",
         attachments: [],
         wasteGrams: 6,
@@ -958,6 +957,7 @@ describe("actual finish review, atomic transfer and legacy compatibility", () =>
         signature: "signed",
       },
     });
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("needlesUsed");
     expect(form.render().some((element) => element.type === "Signature")).toBe(
       false,
     );
@@ -1190,7 +1190,7 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     const current = running({
       colorNumber: "00A7",
       startedAt: now,
-      needlesUsed: undefined,
+      needlesUsed: 37,
     });
     const form = finishForm(current, [machine("RS2"), shift]);
     const output = form.render();
@@ -1227,9 +1227,16 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     ).toBe(true);
     expect(form.run).not.toHaveBeenCalled();
     expect(
-      control(form.render(), "Field", "عدد الإبر المستخدمة في الإنتاج").props
-        .value,
-    ).toBe("");
+      form.render().some(
+        (element) =>
+          element.type === "Field" &&
+          element.props.label === "عدد الإبر المستخدمة في الإنتاج",
+      ),
+    ).toBe(false);
+    expect(
+      control(form.render(), "Field", "إبر تالفة أثناء الإنتاج").props.value,
+    ).toBe("0");
+    expect(current.data.needlesUsed).toBe(37);
   });
   it.each([
     [13, "1.1"],
@@ -1275,24 +1282,39 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     expect(form.run).not.toHaveBeenCalled();
     expect(notices(form.render())).toContain("أعداد صحيحة غير سالبة");
   });
-  it("accepts an explicit zero used-needle entry but never defaults an absent historical value", async () => {
-    const form = finishForm(running({ needlesUsed: undefined }));
-    await form.open();
-    expect(form.run).not.toHaveBeenCalled();
-    expect(notices(form.render())).toContain(
-      "عدد الإبر المستخدمة في الإنتاج مطلوب",
-    );
-    form.change("Field", "عدد الإبر المستخدمة في الإنتاج", "0");
-    await form.open();
-    form.change("Select", "موظف الروسو المستلم", "8");
-    form.sign();
-    await form.confirm();
-    expect(form.run.mock.calls[0][0].data).toMatchObject({
-      productionEntryVersion: 3,
-      needlesUsed: 0,
-      needles: 0,
-    });
-  });
+  it.each([undefined, 37])(
+    "finishes with legacy used needles %s without displaying, requiring, defaulting or resending them",
+    async (legacyUsed) => {
+      const current = running();
+      if (legacyUsed === undefined) delete current.data.needlesUsed;
+      else current.data.needlesUsed = legacyUsed;
+      const form = finishForm(current);
+      expect(
+        form.render().some(
+          (element) =>
+            element.type === "Field" &&
+            element.props.label === "عدد الإبر المستخدمة في الإنتاج",
+        ),
+      ).toBe(false);
+      form.change("Field", "إبر تالفة أثناء الإنتاج", "4");
+      await form.open();
+      expect(form.run).not.toHaveBeenCalled();
+      form.change("Select", "موظف الروسو المستلم", "8");
+      form.sign();
+      await form.confirm();
+      expect(form.run).toHaveBeenCalledOnce();
+      expect(form.run.mock.calls[0][0].data).toMatchObject({
+        productionEntryVersion: 3,
+        needles: 4,
+      });
+      expect(form.run.mock.calls[0][0].data).not.toHaveProperty("needlesUsed");
+      expect(form.render().some((element) => element.type === "Signature")).toBe(
+        false,
+      );
+      if (legacyUsed !== undefined)
+        expect(current.data.needlesUsed).toBe(legacyUsed);
+    },
+  );
   it.each([
     "",
     "https://example.com/fake.png",
@@ -1350,15 +1372,15 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     await form.confirm();
     expect(form.run.mock.calls[0][0].data.image).toBe(actualImage.key);
   });
-  it.each(["used", "image", "attachments"])(
+  it.each(["damaged", "image", "attachments"])(
     "invalidates the signature and final confirmation when %s changes",
     async (kind) => {
       const form = finishForm();
       await form.open();
       form.change("Select", "موظف الروسو المستلم", "8");
       form.sign();
-      if (kind === "used")
-        form.change("Field", "عدد الإبر المستخدمة في الإنتاج", "4");
+      if (kind === "damaged")
+        form.change("Field", "إبر تالفة أثناء الإنتاج", "4");
       if (kind === "image")
         form.change("Select", "صورة المنتج الفعلية من المرفقات الخاصة", "");
       if (kind === "attachments")
@@ -1369,10 +1391,22 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
           .some(
             (element) =>
               element.props.title === "تأكيد إنهاء التشغيل والتحويل إلى الروسو",
-          ),
+        ),
       ).toBe(false);
       expect(notices(form.render())).toContain("ألغيت صلاحية التأكيد السابق");
       expect(form.run).not.toHaveBeenCalled();
+      if (kind === "damaged") {
+        await form.open();
+        expect(control(form.render(), "Signature").props.value).toBe("");
+        await form.confirm();
+        expect(form.run).not.toHaveBeenCalled();
+        expect(notices(form.render())).toContain("التوقيع مطلوب");
+        form.sign();
+        await form.confirm();
+        expect(form.run).toHaveBeenCalledOnce();
+        expect(form.run.mock.calls[0][0].data.needles).toBe(4);
+        expect(form.run.mock.calls[0][0].data).not.toHaveProperty("needlesUsed");
+      }
     },
   );
   it("requires each positive requested yarn weight but permits zero legacy extras", async () => {
@@ -1481,11 +1515,29 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     expect(notices(form.render())).toContain("لم يؤكد الرد رصيد عهدة الخيوط");
     expect(control(form.render(), "Signature").props.value).toBe("signed");
     expect(
-      control(form.render(), "Field", "عدد الإبر المستخدمة في الإنتاج").props
-        .value,
+      control(form.render(), "Field", "إبر تالفة أثناء الإنتاج").props.value,
     ).toBe("0");
   });
-  it("shows direct production explicitly and preserves draft when v3 image or used needles are absent from the response", async () => {
+  it("accepts a complete v3 response without the removed used-needle field", async () => {
+    const form = finishForm(running({ needlesUsed: 37 }));
+    const original = form.run.getMockImplementation()!;
+    form.run.mockImplementation(async (command) => {
+      const result = await original(command);
+      delete result.record.data.needlesUsed;
+      return result;
+    });
+    await form.open();
+    form.change("Select", "موظف الروسو المستلم", "8");
+    form.sign();
+    await form.confirm();
+    expect(form.run).toHaveBeenCalledOnce();
+    expect(form.run.mock.calls[0][0].data).not.toHaveProperty("needlesUsed");
+    expect(form.render().some((element) => element.type === "Signature")).toBe(
+      false,
+    );
+    expect(notices(form.render())).not.toContain("رد حفظ الإنتاج غير مكتمل");
+  });
+  it("shows direct production explicitly and preserves draft when the v3 image is absent from the response", async () => {
     const form = finishForm();
     expect(notices(form.render())).toContain(
       "إنتاج مباشر — لا عهدة مرتبطة للخصم",
@@ -1493,7 +1545,7 @@ describe("v3 execution fields and finish safeguards in the actual UI", () => {
     const original = form.run.getMockImplementation()!;
     form.run.mockImplementation(async (command) => {
       const result = await original(command);
-      delete result.record.data.needlesUsed;
+      delete result.record.data.image;
       return result;
     });
     await form.open();

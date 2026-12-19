@@ -209,6 +209,7 @@ export function OrderForm({
     record?.data.attachments || [],
   );
   const [validation, setValidation] = useState("");
+  const commandError = commands.errorFor(["sales.save"], editBase);
   const save = async () => {
     if (!required(customer.name) || !required(customer.phone)) {
       setValidation("اسم العميل وهاتفه مطلوبان.");
@@ -285,9 +286,6 @@ export function OrderForm({
       <Text style={styles.meta}>توقيع صاحب الطلب</Text>
       <Signature value={signature} onChange={setSignature} />
       <Attachments value={attachments} onChange={setAttachments} />
-      {validation || commands.error ? (
-        <Notice text={validation || commands.error} tone="error" />
-      ) : null}
       <Row>
         <Button title="حفظ الطلب" onPress={save} disabled={commands.disabled} />
         <Button
@@ -297,6 +295,9 @@ export function OrderForm({
           disabled={commands.disabled}
         />
       </Row>
+      {validation || commandError ? (
+        <Notice text={validation || commandError} tone="error" />
+      ) : null}
     </Card>
   );
 }

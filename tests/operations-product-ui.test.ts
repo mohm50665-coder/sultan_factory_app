@@ -153,6 +153,8 @@ function harness(actor: OpActor = admin) {
     "react-native": {
       Text: "Text",
       View: "View",
+      Modal: "Modal",
+      ScrollView: "ScrollView",
       Pressable: "Pressable",
       Image: "Image",
       Linking: { openURL: vi.fn() },
@@ -1221,6 +1223,23 @@ describe("production order review UI", () => {
     ui.change("Field", "بيان معالجة الملاحظة", "تم توضيح المقاس مع العميل");
     await ui.press("إعادة إرسال وإشعار المستلم");
     expect(ui.run).not.toHaveBeenCalled();
+    const unsigned = ui.render();
+    const signatureError = unsigned.findIndex(
+      (element) =>
+        element.type === "Notice" && element.props.text === "التوقيع مطلوب",
+    );
+    expect(signatureError).toBeGreaterThan(
+      unsigned.indexOf(button(unsigned, "إعادة إرسال وإشعار المستلم")),
+    );
+    expect(control(unsigned, "Field", "بيان معالجة الملاحظة").props.value).toBe(
+      "تم توضيح المقاس مع العميل",
+    );
+    expect(control(unsigned, "Signature").props.value).toBe("");
+    expect(
+      unsigned.some(
+        (element) => element.type === "Modal" && element.props.visible,
+      ),
+    ).toBe(false);
     ui.change("Signature", undefined, "resolution-signature");
     ui.run.mockResolvedValueOnce({ record: returned() });
     await ui.press("إعادة إرسال وإشعار المستلم");
@@ -1244,6 +1263,376 @@ describe("production order review UI", () => {
     expect((await ui.run.mock.results[1].value).record.reference).toBe(
       order().reference,
     );
+  });
+  const sentAt = "2026-12-19T12:46:00.000Z";
+  const confirmedSend = (current = returned()) =>
+    order({
+      ...current,
+      status: "sent",
+      version: current.version + 1,
+      data: {
+        ...current.data,
+        sendCount: current.data.sendCount + 1,
+        sentAt,
+        returnPending: false,
+        resolutionNotes: "تم توضيح المقاس مع العميل",
+      },
+    });
+  const visibleConfirmations = (output: React.ReactElement<any>[]) =>
+    output.filter(
+      (element) => element.type === "Modal" && element.props.visible,
+    );
+  const confirmationText = (output: React.ReactElement<any>[]) => {
+    const flatten = (nodes: React.ReactNode): string =>
+      React.Children.toArray(nodes)
+        .map((node) =>
+          React.isValidElement<any>(node)
+            ? `${(node as React.ReactElement<any>).props.title ?? ""}${(node as React.ReactElement<any>).props.text ?? ""}${flatten((node as React.ReactElement<any>).props.children)}`
+            : String(node),
+        )
+        .join("");
+    return visibleConfirmations(output)
+      .map((element) => flatten(element.props.children))
+      .join("\n");
+  };
+  const fillResend = (ui: ReturnType<typeof card>) => {
+    ui.change("Field", "بيان معالجة الملاحظة", "تم توضيح المقاس مع العميل");
+    ui.change("Signature", undefined, "resolution-signature");
+  };
+  const panelForSend = (current?: OpRecord) => {
+    const ui = harness(admin);
+    const run = vi.fn(
+      async (_command: OpCommand): Promise<any> => ({
+        record: confirmedSend(current),
+      }),
+    );
+    const props = {
+      snapshot: snapshot(current ? [current] : [], [product()]),
+      run,
+      busy: false,
+    };
+    const render = () => ui.render(ui.load("orders").OrdersPanel, props);
+    const change = (type: string, label: string | undefined, value: any) =>
+      control(render(), type, label).props.onChange(value);
+    const press = async (title: string) => {
+      button(render(), title).props.onPress();
+      await settle();
+    };
+    return { ...ui, props, run, render, change, press };
+  };
+  it("shows a standalone sent Modal only after confirmed order.send, with reference, recipient and recorded server time", async () => {
+    const ui = card(admin, returned(), "orders");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    fillResend(ui);
+    const saved = confirmedSend();
+    ui.run.mockResolvedValueOnce({ record: saved });
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(ui.run.mock.calls[0][0]).toMatchObject({
+      action: "order.send",
+      id: order().id,
+      version: order().version,
+      data: {
+        assigneeId: manager.id,
+        signature: "resolution-signature",
+        resolutionNotes: "تم توضيح المقاس مع العميل",
+      },
+    });
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    const message = confirmationText(ui.render());
+    expect(
+      ui
+        .render()
+        .some(
+          (element) =>
+            element.type === "Text" && element.props.children === "تم الإرسال",
+        ),
+    ).toBe(true);
+    expect(message).toContain("تم الإرسال");
+    expect(message).toContain(saved.reference);
+    expect(message).toContain(manager.name);
+    expect(message).toContain(ui.load("common").time(sentAt));
+    expect(control(ui.render(), "Signature").props.value).toBe("");
+    expect(
+      control(ui.render(), "Field", "بيان معالجة الملاحظة").props.value,
+    ).toBe("");
+  });
+  it("dismisses sent confirmation locally without another API call, navigation or hiding the order actions", async () => {
+    const ui = card(admin, returned(), "orders");
+    fillResend(ui);
+    ui.run.mockResolvedValueOnce({ record: confirmedSend() });
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    await ui.press("إغلاق تأكيد الإرسال");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(button(ui.render(), "إعادة إرسال وإشعار المستلم")).toBeDefined();
+    expect(button(ui.render(), "طباعة التفاصيل")).toBeDefined();
+    expect(button(ui.render(), "طباعة سجل الإجراءات")).toBeDefined();
+    const action = (title: string) =>
+      ui
+        .render()
+        .find(
+          (element) =>
+            element.type === "Pressable" &&
+            element.props.accessibilityLabel ===
+              `${title} أمر الإنتاج ${order().reference}`,
+        )!;
+    action("حذف").props.onPress();
+    await ui.press("إلغاء الحذف");
+    action("تعديل").props.onPress();
+    await ui.press("إلغاء التعديل");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(ui.push).not.toHaveBeenCalled();
+    expect(ui.props.record.status).toBe("returned");
+  });
+  it("keeps pending sends unsigned by success and blocks duplicate presses until the actual response", async () => {
+    const ui = card(admin, returned(), "orders");
+    fillResend(ui);
+    let finish!: (result: any) => void;
+    ui.run.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const send = button(ui.render(), "إعادة إرسال وإشعار المستلم").props
+      .onPress;
+    send();
+    send();
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(
+      button(ui.render(), "إعادة إرسال وإشعار المستلم").props.disabled,
+    ).toBe(true);
+    expect(control(ui.render(), "Signature").props.value).toBe(
+      "resolution-signature",
+    );
+    button(ui.render(), "إعادة إرسال وإشعار المستلم").props.onPress();
+    expect(ui.run).toHaveBeenCalledOnce();
+    finish({ record: confirmedSend() });
+    await settle();
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    await ui.press("إغلاق تأكيد الإرسال");
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+  });
+  it("never shows sent confirmation or clears the signed resolution on rejected, missing or unconfirmed responses", async () => {
+    for (const fault of [
+      "throw",
+      "undefined",
+      "returned",
+      "wrong-id",
+      "wrong-status",
+      "old-receipt",
+    ]) {
+      const ui = card(admin, returned(), "orders");
+      const onSent = vi.fn();
+      Object.assign(ui.props, { onSent });
+      fillResend(ui);
+      const saved = confirmedSend();
+      if (fault === "throw")
+        ui.run.mockRejectedValueOnce(new Error("تعذر الاتصال"));
+      else if (fault === "undefined") ui.run.mockResolvedValueOnce(undefined);
+      else {
+        if (fault === "returned") Object.assign(saved, returned());
+        if (fault === "wrong-id") saved.id = "other-order";
+        if (fault === "wrong-status") saved.status = "draft";
+        if (fault === "old-receipt")
+          Object.assign(saved.data, {
+            sendCount: returned().data.sendCount,
+            receivedAt: at,
+            receivedBy: manager.id,
+            receivedSendCount: returned().data.sendCount,
+          });
+        ui.run.mockResolvedValueOnce({ record: saved });
+      }
+      await ui.press("إعادة إرسال وإشعار المستلم");
+      expect(visibleConfirmations(ui.render()), fault).toHaveLength(0);
+      expect(onSent, fault).not.toHaveBeenCalled();
+      expect(control(ui.render(), "Signature").props.value, fault).toBe(
+        "resolution-signature",
+      );
+      expect(
+        control(ui.render(), "Field", "بيان معالجة الملاحظة").props.value,
+        fault,
+      ).toBe("تم توضيح المقاس مع العميل");
+      expect(ui.run, fault).toHaveBeenCalledOnce();
+    }
+  });
+  it("acknowledges idempotent order.send as the earlier send rather than claiming a new dispatch", async () => {
+    const ui = card(admin, returned(), "orders");
+    fillResend(ui);
+    ui.run.mockResolvedValueOnce({ record: confirmedSend(), idempotent: true });
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    expect(confirmationText(ui.render())).toContain("تم الإرسال");
+    expect(confirmationText(ui.render())).toMatch(/مسبقًا|سابق/);
+    expect(confirmationText(ui.render())).toContain(
+      ui.load("common").time(sentAt),
+    );
+    expect(ui.run).toHaveBeenCalledOnce();
+  });
+  it("lifts confirmed sends through onSent exactly once instead of rendering a competing local Modal", async () => {
+    const ui = card(admin, returned(), "orders");
+    const onSent = vi.fn();
+    const onSaved = vi.fn();
+    Object.assign(ui.props, { onSent, onSaved });
+    fillResend(ui);
+    const saved = confirmedSend();
+    ui.run.mockResolvedValueOnce({ record: saved });
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    expect(onSent).toHaveBeenCalledOnce();
+    expect(onSent.mock.calls[0][0]).toEqual(saved);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+  });
+  it("retains panel confirmation when a returned order moves from creator follow-up into the ordinary order list", async () => {
+    const current = returned();
+    const ui = panelForSend(current);
+    const saved = confirmedSend(current);
+    ui.run.mockImplementationOnce(async () => {
+      ui.props.snapshot = snapshot([saved], [product()]);
+      return { record: saved };
+    });
+    expect(texts(ui.render())).toContain("متابعة المنشئ");
+    ui.change("Field", "بيان معالجة الملاحظة", "تم توضيح المقاس مع العميل");
+    ui.change("Signature", undefined, "resolution-signature");
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    expect(texts(ui.render())).not.toContain("متابعة المنشئ");
+    expect(
+      ui
+        .render()
+        .filter(
+          (element) =>
+            element.type === "Card" && element.props.title === saved.reference,
+        ),
+    ).toHaveLength(1);
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    expect(confirmationText(ui.render())).toContain(saved.reference);
+    expect(confirmationText(ui.render())).toContain(manager.name);
+    await ui.press("إغلاق تأكيد الإرسال");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(ui.push).not.toHaveBeenCalled();
+  });
+  it("scopes standalone confirmation to the current actor and order identity", async () => {
+    const ui = card(admin, returned(), "orders");
+    fillResend(ui);
+    ui.run.mockResolvedValueOnce({ record: confirmedSend() });
+    await ui.press("إعادة إرسال وإشعار المستلم");
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    ui.setActor({ ...admin, isActive: 0 });
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    ui.setActor({ ...admin, id: 91 });
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    ui.setActor(admin);
+    ui.props.record = {
+      ...returned(),
+      id: "other-order",
+      reference: "PO-OTHER",
+    };
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(ui.run).toHaveBeenCalledOnce();
+    const panel = panelForSend(returned());
+    panel.change("Field", "بيان معالجة الملاحظة", "تم توضيح المقاس مع العميل");
+    panel.change("Signature", undefined, "resolution-signature");
+    await panel.press("إعادة إرسال وإشعار المستلم");
+    expect(visibleConfirmations(panel.render())).toHaveLength(1);
+    panel.setActor({ ...admin, id: 92 });
+    expect(visibleConfirmations(panel.render())).toHaveLength(0);
+    panel.setActor(admin);
+    control(panel.render(), "Modal").props.onRequestClose();
+    expect(visibleConfirmations(panel.render())).toHaveLength(0);
+    expect(panel.run).toHaveBeenCalledOnce();
+  });
+  it("opens the same panel send confirmation after a real new OrderForm save through onSaved", async () => {
+    const ui = panelForSend();
+    await ui.press("أمر إنتاج جديد");
+    ui.change("Field", "بحث عن منتج محفوظ", "جوارب");
+    ui.change("Select", "المنتج المحفوظ", product().id);
+    ui.change("Field", "زوج", "12");
+    ui.change("DateField", "تاريخ الاستلام المطلوب", "2026-12-22");
+    ui.change("TimeField", "وقت الاستلام المطلوب", "14:30");
+    ui.change("Field", "اسم العميل", "عميل");
+    ui.change("Field", "رقم الجوال", "0500000000");
+    ui.change("Attachments", undefined, order().data.attachments);
+    await ui.press("حفظ وإرسال أمر الإنتاج");
+    expect(ui.run).not.toHaveBeenCalled();
+    const unsigned = ui.render();
+    expect(
+      unsigned.findIndex(
+        (element) =>
+          element.type === "Notice" && element.props.text === "التوقيع مطلوب",
+      ),
+    ).toBeGreaterThan(
+      unsigned.indexOf(button(unsigned, "حفظ وإرسال أمر الإنتاج")),
+    );
+    expect(control(unsigned, "Field", "اسم العميل").props.value).toBe("عميل");
+    expect(control(unsigned, "Signature").props.value).toBe("");
+    expect(visibleConfirmations(unsigned)).toHaveLength(0);
+    ui.change("Signature", undefined, "new-order-signature");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    await ui.press("حفظ وإرسال أمر الإنتاج");
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(ui.run.mock.calls[0][0]).toMatchObject({
+      action: "order.submit",
+      data: { signature: "new-order-signature" },
+    });
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    expect(confirmationText(ui.render())).toContain("تم الإرسال");
+    expect(confirmationText(ui.render())).toContain(order().reference);
+    expect(confirmationText(ui.render())).toContain(manager.name);
+    expect(button(ui.render(), "أمر إنتاج جديد")).toBeDefined();
+  });
+  it("opens panel send confirmation after a real edited OrderForm save without changing its reference", async () => {
+    const ui = panelForSend(returned());
+    ui.render()
+      .find(
+        (element) =>
+          element.type === "Pressable" &&
+          element.props.accessibilityLabel ===
+            `تعديل أمر الإنتاج ${order().reference}`,
+      )!
+      .props.onPress();
+    ui.change("Field", "بيان معالجة الملاحظة", "تم توضيح المقاس مع العميل");
+    await ui.press("حفظ التعديل وإرساله لمدير الإنتاج");
+    expect(ui.run).not.toHaveBeenCalled();
+    const unsigned = ui.render();
+    expect(
+      unsigned.findIndex(
+        (element) =>
+          element.type === "Notice" && element.props.text === "التوقيع مطلوب",
+      ),
+    ).toBeGreaterThan(
+      unsigned.indexOf(button(unsigned, "حفظ التعديل وإرساله لمدير الإنتاج")),
+    );
+    expect(control(unsigned, "Field", "بيان معالجة الملاحظة").props.value).toBe(
+      "تم توضيح المقاس مع العميل",
+    );
+    expect(visibleConfirmations(unsigned)).toHaveLength(0);
+    ui.change("Signature", undefined, "edited-order-signature");
+    await ui.press("حفظ التعديل وإرساله لمدير الإنتاج");
+    expect(ui.run).toHaveBeenCalledOnce();
+    expect(ui.run.mock.calls[0][0]).toMatchObject({
+      action: "order.submit",
+      id: order().id,
+      data: { signature: "edited-order-signature" },
+    });
+    expect(visibleConfirmations(ui.render())).toHaveLength(1);
+    expect(confirmationText(ui.render())).toContain(order().reference);
+    expect(confirmationText(ui.render())).toContain("تم الإرسال");
+    expect(
+      ui
+        .render()
+        .some(
+          (element) =>
+            element.type === "Button" &&
+            element.props.title === "حفظ التعديل وإرساله لمدير الإنتاج",
+        ),
+    ).toBe(false);
+    await ui.press("إغلاق تأكيد الإرسال");
+    expect(visibleConfirmations(ui.render())).toHaveLength(0);
+    expect(ui.run).toHaveBeenCalledOnce();
   });
   it("submits edited returned order only after mandatory resolution and retains form on incomplete submit", async () => {
     const form = orderForm(admin, returned());

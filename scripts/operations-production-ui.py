@@ -265,7 +265,7 @@ def finish_card(page, batch, first, second, waste, color, photo, custody, expect
         expect(pair_fields.nth(0)).to_have_value('13')
     dozen_fields.nth(1).fill(f'0.{second}' if second else '0')
     expect(pair_fields.nth(1)).to_have_value(str(second))
-    card.get_by_label('عدد الإبر المستخدمة في الإنتاج', exact=True).fill('144')
+    expect(card.get_by_label('عدد الإبر المستخدمة في الإنتاج', exact=True)).to_have_count(0)
     card.get_by_label('إبر تالفة أثناء الإنتاج', exact=True).fill('2')
     card.get_by_label('الهدر بالجرام', exact=True).fill(str(waste))
     weights = card.get_by_label('وزن المكون بالجرام', exact=True)
@@ -307,7 +307,8 @@ def finish_card(page, batch, first, second, waste, color, photo, custody, expect
     sent = saved['record']
     assert sent['id'] == batch['id'] and sent['status'] == 'sent'
     assert sent['data']['firstPairs'] == first and sent['data']['secondPairs'] == second
-    assert sent['data']['needlesUsed'] == 144 and sent['data']['needles'] == 2
+    assert 'needlesUsed' not in requests['batch.finishAndSend'][-1]['data']
+    assert sent['data']['needles'] == 2
     assert sent['data']['yarnUsedGrams'] == used and sent['data']['wasteGrams'] == waste
     assert sent['data']['image'].startswith('private/operations/')
     assert abs(sent['data']['wastePercentage'] - waste / used * 100) < 1e-6

@@ -69,6 +69,7 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
   const [editBase, setEditBase] = useState<OpRecord | undefined>(undefined);
   const [form, setForm] = useState<GoalForm>(emptyGoal);
   const [validation, setValidation] = useState("");
+  const commandError = commands.errorFor(["goal.save"], editBase);
   const record = goals.find((r) => r.id === editing);
   const update = (values: Partial<GoalForm>) =>
     setForm((current) => ({ ...current, ...values }));
@@ -257,9 +258,6 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
             />
           ) : null}
           <Notice text="المتحقق يُحسب من العمليات الفعلية المرتبطة بالمسؤول والفترة دون إدخال يدوي. يُحفظ الهدف بتوقيع المُعدّ، ثم يوقّع مدير القسم من حساب مستقل. تعديل الهدف يتطلب توقيعًا جديدًا ويلغي اعتماد النسخة السابقة." />
-          {validation || commands.error ? (
-            <Notice text={validation || commands.error} tone="error" />
-          ) : null}
           <Row>
             <Button
               title={editing ? "حفظ التعديل" : "حفظ الهدف"}
@@ -275,6 +273,9 @@ export function PlanningPanel({ snapshot, run, busy }: PanelProps) {
               />
             ) : null}
           </Row>
+          {validation || commandError ? (
+            <Notice text={validation || commandError} tone="error" />
+          ) : null}
         </Card>
       ) : null}
       <Card title="الأهداف والتقدم الفعلي">
