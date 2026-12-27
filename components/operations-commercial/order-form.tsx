@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { ScrollView, Text, TextInput, View } from "react-native";
+import { ScrollView, View } from "react-native";
+import { Text, TextInput } from "@/components/localized-text";
 import type { OpData, OpRecord } from "@/shared/operations-model";
 import { pairsText } from "@/shared/operations-model";
 import { orderSizeOptions } from "@/shared/operations-order-input";

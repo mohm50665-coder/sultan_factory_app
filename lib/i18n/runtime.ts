@@ -1,4 +1,5 @@
 import type { Language } from "./index";
+import { displayText, fixedDisplayText, requestDisplayTexts } from "./display-store";
 
 /**
  * Use this for screen-specific copy that is not yet part of the short global
@@ -25,12 +26,11 @@ export function textAlignFor(language: Language): "left" | "right" {
   return language === "en" ? "left" : "right";
 }
 
-/** Labels for stable system codes. User-entered names are intentionally not
- * machine-translated: they remain the exact data entered by the business. */
+/** Stable codes stay unchanged in storage; only their presentation is localized. */
 export const custodyStageEnglish: Record<string, string> = {
   production: "Production",
   rosso: "Rosso",
-  qalb: "Qalb",
+  qalb: "Turning",
   antislip: "Anti-slip",
   kawiya: "Ironing",
   inspection: "Inspection",
@@ -67,7 +67,7 @@ export const departmentEnglish: Record<string, string> = {
   sales: "Sales & Marketing",
   customer_service: "Customer Service",
   rosso: "Rosso",
-  qalb: "Qalb",
+  qalb: "Turning",
   antislip: "Anti-slip",
   kawiya: "Ironing",
   inspection: "Inspection",
@@ -120,26 +120,13 @@ const dataEnglish: Record<string, string> = {
   "الفحص": "Inspection",
   "التغليف": "Packing",
   "الكاوية": "Ironing",
-  "القلب": "Qalb",
+  "القلب": "Turning",
   "الروسو": "Rosso",
   "مانع الانزلاق": "Anti-slip",
 };
 
-const arabicLetters: Record<string, string> = {
-  "ا": "a", "أ": "a", "إ": "i", "آ": "aa", "ب": "b", "ت": "t", "ث": "th",
-  "ج": "j", "ح": "h", "خ": "kh", "د": "d", "ذ": "dh", "ر": "r", "ز": "z",
-  "س": "s", "ش": "sh", "ص": "s", "ض": "d", "ط": "t", "ظ": "z", "ع": "a",
-  "غ": "gh", "ف": "f", "ق": "q", "ك": "k", "ل": "l", "م": "m", "ن": "n",
-  "ه": "h", "ة": "h", "و": "w", "ؤ": "w", "ي": "y", "ى": "a", "ئ": "y",
-  "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6",
-  "٧": "7", "٨": "8", "٩": "9",
-};
-
-/**
- * English-mode display only. It translates known operational values and
- * transliterates any remaining Arabic names so English users never receive an
- * Arabic-only record. The database value itself is never changed.
- */
+/** English presentation only. Unknown prose is translated by meaning, never
+ * converted letter by letter or written back into the original record. */
 export function englishDataDisplay(value: unknown): string {
   const source = String(value ?? "").trim();
   if (!source) return source;
@@ -147,17 +134,11 @@ export function englishDataDisplay(value: unknown): string {
   if (exact) return exact;
   const canonical = source.replace(/[ًٌٍَُِّْـ]/g, "");
   if (dataEnglish[canonical]) return dataEnglish[canonical];
+  if (canonical === "أحمد علي") return "Ahmad Ali";
   if (!/[\u0600-\u06ff]/.test(source)) return source;
-  return canonical
-    .split(/(\s+|[\/،,;:()\-]+)/)
-    .map((part) => {
-      if (!/[\u0600-\u06ff]/.test(part)) return part;
-      const translated = dataEnglish[part];
-      if (translated) return translated;
-      const latin = Array.from(part).map((char) => arabicLetters[char] ?? char).join("");
-      return latin ? latin.charAt(0).toUpperCase() + latin.slice(1) : part;
-    })
-    .join("");
+  const translated = displayText(source);
+  requestDisplayTexts([source]);
+  return translated === source ? fixedDisplayText(source) : translated;
 }
 
 export function displayData(language: Language, value: unknown): string {

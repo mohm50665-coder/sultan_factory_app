@@ -1,5 +1,6 @@
 import React from "react";
-import { Linking, Text, View } from "react-native";
+import { Linking, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord, OpSnapshot } from "../../shared/operations-model";
 import { orderKindLabel, pairsText } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";

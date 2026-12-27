@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Image, Text, View } from "react-native";
+import { Image, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "@/shared/operations-model";
 import { PRODUCT_TYPES, pairsText } from "@/shared/operations-model";
 import { orderReceiptAt } from "@/shared/operations-order-input";

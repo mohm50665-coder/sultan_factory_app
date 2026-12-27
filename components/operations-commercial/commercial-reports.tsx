@@ -1,11 +1,6 @@
 import React, { useMemo, useState } from "react";
-import {
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-  useWindowDimensions,
-} from "react-native";
+import { ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpCommand, OpSnapshot } from "../../shared/operations-model";
 import {
   buildCommercialReports,

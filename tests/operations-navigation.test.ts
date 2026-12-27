@@ -29,6 +29,7 @@ function renderHome(width: number, permissions = [...OP_MODULES]) {
       StyleSheet: { create: (styles: unknown) => styles },
       useWindowDimensions: () => ({ width }),
     },
+    "@/components/localized-text": { Text: "Text", useDisplayLanguage: () => "ar" },
     "@expo/vector-icons": { MaterialIcons: "MaterialIcons" },
     "expo-router": { useRouter: () => ({ push }) },
     "@/lib/auth-context": { useAuth: () => ({ user: { id: 1, name: "اختبار", role: "admin" } }) },

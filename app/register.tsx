@@ -1,18 +1,7 @@
 import React, { useState } from "react";
 import { BackButton } from "@/components/back-button";
-import {
-  View,
-  Text,
-  TextInput,
-  Pressable,
-  ScrollView,
-  ActivityIndicator,
-  Alert,
-  StyleSheet,
-  Modal,
-  KeyboardAvoidingView,
-  Platform,
-} from "react-native";
+import { View, Pressable, ScrollView, ActivityIndicator, StyleSheet, Modal, KeyboardAvoidingView, Platform } from "react-native";
+import { Text, TextInput, Alert } from "@/components/localized-text";
 import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
 import { useAuth } from "@/lib/auth-context";
@@ -147,6 +136,7 @@ export default function RegisterScreen() {
         )}
         <TextInput
           style={[styles.input, { textAlign }]}
+          displayTranslation={["name", "position"].includes(field)}
           placeholder={placeholder}
           placeholderTextColor="#9ca3af"
           value={formData[field]}

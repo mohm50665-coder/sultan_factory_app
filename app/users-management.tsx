@@ -1,15 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { BackButton } from "@/components/back-button";
-import {
-  View,
-  Text,
-  ScrollView,
-  TouchableOpacity,
-  Alert,
-  StyleSheet,
-  TextInput,
-  Modal,
-} from "react-native";
+import { View, ScrollView, TouchableOpacity, StyleSheet, Modal } from "react-native";
+import { Text, Alert, TextInput } from "@/components/localized-text";
 import { useRouter } from "expo-router";
 import { ScreenContainer } from "@/components/screen-container";
 import { useColors } from "@/hooks/use-colors";
@@ -586,11 +578,11 @@ export default function UsersManagementScreen() {
             <ScrollView keyboardShouldPersistTaps="handled">
               <Text style={styles.modalTitle}>{isAr ? "تعديل بيانات الموظف" : "Edit Employee Data"}</Text>
               <Text style={styles.modalHint}>{isAr ? "الأدمن فقط يستطيع تعديل هذه البيانات. الاسم واسم المستخدم والبريد الإلكتروني حقول مطلوبة." : "Only admins can edit these fields. Name, username and email are required."}</Text>
-              <TextInput style={styles.modalInput} placeholder={isAr ? "الاسم الكامل *" : "Full name *"} value={profileName} onChangeText={setProfileName} textAlign={isAr ? "right" : "left"} />
+              <TextInput displayTranslation style={styles.modalInput} placeholder={isAr ? "الاسم الكامل *" : "Full name *"} value={profileName} onChangeText={setProfileName} textAlign={isAr ? "right" : "left"} />
               <TextInput style={styles.modalInput} placeholder={isAr ? "اسم المستخدم *" : "Username *"} value={profileUsername} onChangeText={setProfileUsername} autoCapitalize="none" textAlign={isAr ? "right" : "left"} />
               <TextInput style={styles.modalInput} placeholder={isAr ? "البريد الإلكتروني *" : "Email *"} value={profileEmail} onChangeText={setProfileEmail} keyboardType="email-address" autoCapitalize="none" textAlign={isAr ? "right" : "left"} />
               <TextInput style={styles.modalInput} placeholder={isAr ? "رقم الجوال" : "Phone"} value={profilePhone} onChangeText={setProfilePhone} keyboardType="phone-pad" textAlign={isAr ? "right" : "left"} />
-              <TextInput style={styles.modalInput} placeholder={isAr ? "المسمى الوظيفي" : "Position"} value={profilePosition} onChangeText={setProfilePosition} textAlign={isAr ? "right" : "left"} />
+              <TextInput displayTranslation style={styles.modalInput} placeholder={isAr ? "المسمى الوظيفي" : "Position"} value={profilePosition} onChangeText={setProfilePosition} textAlign={isAr ? "right" : "left"} />
               <Text style={styles.modalLabel}>{isAr ? "القسم *" : "Department *"}</Text>
               <TouchableOpacity
                 onPress={() => setShowProfileDepartmentPicker(true)}
@@ -663,6 +655,7 @@ export default function UsersManagementScreen() {
             <Text style={styles.modalTitle}>{isAr ? "تغيير صلاحية ومنصب: " : "Change Role and Position: "}{editingUser?.name}</Text>
             <TextInput
               style={[styles.modalInput, { marginBottom: 12, textAlign: isAr ? "right" : "left" }]}
+              displayTranslation
               placeholder={isAr ? "المنصب (مثل: مشرف إنتاج)" : "Position (e.g., Production Supervisor)"}
               value={editPosition}
               onChangeText={setEditPosition}

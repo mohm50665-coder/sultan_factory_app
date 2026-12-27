@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
-import { Modal, ScrollView, Text, View } from "react-native";
+import { Modal, ScrollView, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useAuth } from "../../lib/auth-context";
 import {
   ORDER_KINDS,

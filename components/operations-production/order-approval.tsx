@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "../../shared/operations-model";
 import { useAuth } from "../../lib/auth-context";
 import { Button, Field, Notice, Row, Signature } from "../operations-ui";

@@ -6,6 +6,7 @@ import { readApiJson } from "@/lib/api-response";
 import { validateProductionOrderDeletionResponse } from "@/shared/operations-order-cascade-response";
 import { validateStageDeliveryResponse } from "@/shared/operations-stage-delivery-response";
 import { isCommercialCommand, validateCommercialResponse, isMonthlyGoalCommand, validateMonthlyGoalResponse } from "@/shared/operations-commercial-response";
+import { collectDisplayTexts, requestDisplayTexts, subscribeDisplay } from "@/lib/i18n/display-store";
 
 export async function operationsCall<T>(
   endpoint: string,
@@ -71,6 +72,13 @@ export function useOperations() {
   const active = useRef(true);
   const lock = useRef(false);
   const retryKeys = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (!snapshot) return;
+    const texts = collectDisplayTexts(snapshot);
+    const prime = () => requestDisplayTexts(texts);
+    prime();
+    return subscribeDisplay(prime);
+  }, [snapshot]);
   const reload = useCallback(async () => {
     try {
       const data = await operationsCall<OpSnapshot>(

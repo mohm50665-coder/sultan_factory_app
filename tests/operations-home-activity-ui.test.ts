@@ -29,6 +29,7 @@ function harness() {
   const deps: Record<string, any> = {
     react, "react/jsx-runtime": require("react/jsx-runtime"),
     "react-native": { View: "View", Text: "Text", Pressable: "Pressable", Modal: "Modal", ScrollView: "ScrollView", Image: "Image", Linking: { openURL }, StyleSheet: { create: (value: any) => value } },
+    "@/components/localized-text": { Text: "Text", useDisplayLanguage: () => "ar" },
     "@expo/vector-icons": { MaterialIcons: "MaterialIcons" },
     "../lib/auth-context": { useAuth: () => ({ user: actor, isLoading: false }) },
     "../lib/operations-client": { openOperationsFile: openFile },

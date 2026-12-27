@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "@/shared/operations-model";
 import { pairsText } from "@/shared/operations-model";
 import { buildCommercialReports, commercialBusinessDate } from "@/shared/operations-commercial-reports";

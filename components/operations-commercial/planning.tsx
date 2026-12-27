@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { ScrollView, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "@/shared/operations-model";
 import { isMonthlyGoal, monthlyGoalWriter } from "@/shared/operations-goals";
 import { calculateGoalProgress } from "@/shared/operations-reports";

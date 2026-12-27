@@ -1,5 +1,7 @@
+import { displayText } from "@/lib/i18n/display-store";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import * as DocumentPicker from "expo-document-picker";
 import { getLocalSessionId } from "@/lib/local-session";
 import { operationsCall, uploadOperationsFile } from "@/lib/operations-client";
@@ -186,7 +188,7 @@ function WarehouseStockEditor({
     }
   };
   const variants = stockVariants(snapshot).filter((v) =>
-    `${v.name} ${v.size} ${v.color} ${v.colorNumber || ""} ${v.barcode}`
+    `${v.name} ${v.size} ${v.color} ${v.colorNumber || ""} ${v.barcode} ${displayText(v.name)} ${displayText(v.size)} ${displayText(v.color)}`
       .toLowerCase()
       .includes(query.trim().toLowerCase()),
   );

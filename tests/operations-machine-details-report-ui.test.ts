@@ -45,6 +45,7 @@ function harness(width = 1024) {
       StyleSheet: { create: (styles: any) => styles },
       useWindowDimensions: () => ({ width }),
     },
+    "@/components/localized-text": { Text: "Text", useDisplayLanguage: () => "ar" },
     "../shared/operations-reports": reports,
     "../shared/operations-order-timeline": {},
     "../lib/operations-client": { openOperationsFile },

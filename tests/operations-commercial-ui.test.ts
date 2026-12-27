@@ -53,6 +53,8 @@ function harness(actor: OpActor = seller) {
     react,
     "react/jsx-runtime": require("react/jsx-runtime"),
     "react-native": { ...Object.fromEntries(["Text", "View", "Modal", "ScrollView", "Pressable", "Image", "TextInput"].map(name => [name, name])), Linking: { openURL: vi.fn() }, StyleSheet: { create: (value: any) => value } },
+    "@/components/localized-text": { Text: "Text", TextInput: "TextInput", useDisplayLanguage: () => "ar" },
+    "@/lib/i18n/display-store": { displayText: (value: string) => value, requestDisplayTexts: () => undefined },
     "@/lib/auth-context": { useAuth: () => ({ user: actor, isLoading: false }) },
     "@/lib/local-session": { getLocalSessionId: async () => session },
     "@/lib/operations-client": { openOperationsFile: openFile },

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useAuth } from "../../lib/auth-context";
 import { operationDepartment } from "../../shared/operations-engine";
 import { PRODUCT_TYPES } from "../../shared/operations-model";

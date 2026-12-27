@@ -48,6 +48,21 @@ function harness() {
       useWindowDimensions: () => ({ width: 390, height: 844 }),
       Linking: { openURL: vi.fn() },
     },
+    "@/components/localized-text": {
+      Text: "Text",
+      TextInput: "TextInput",
+      useDisplayLanguage: () => "ar",
+    },
+    "@/lib/i18n/display-store": {
+      displayText: (value: string) => value,
+      requestDisplayTexts: () => undefined,
+    },
+    "@/lib/i18n/localized-print": {
+      localizePrintHtml: async (html: string) => html,
+    },
+    "@/lib/language-context": {
+      useLanguage: () => ({ language: "ar", isRtl: true, toggleLanguage: vi.fn() }),
+    },
     "@expo/vector-icons": { MaterialIcons: "MaterialIcons" },
     "expo-document-picker": {},
     "expo-image-picker": {},
@@ -135,7 +150,7 @@ describe("Arabic shared controls and horizontal submenus", () => {
     const list = elements(tree).find(
       (element) => element.type === "ScrollView",
     )!;
-    expect(list.props.contentContainerStyle).toMatchObject({
+    expect(flattenStyle(list.props.contentContainerStyle)).toMatchObject({
       direction: "rtl",
       flexDirection: "row",
       flexWrap: "wrap",

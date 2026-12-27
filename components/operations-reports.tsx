@@ -1,14 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  Modal,
-  Image,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-  useWindowDimensions,
-} from "react-native";
+import { Modal, Image, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpCommand, OpSnapshot } from "../shared/operations-model";
 import {
   ADMIN_LIFECYCLE_ACTION_NAMES,

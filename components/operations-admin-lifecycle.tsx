@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
-import { FlatList, StyleSheet, Text, View } from "react-native";
+import { FlatList, StyleSheet, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useAuth } from "@/lib/auth-context";
 import {
   type OpCommand,

@@ -1,5 +1,7 @@
+import { displayText } from "@/lib/i18n/display-store";
 import React, { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord, OpSnapshot } from "@/shared/operations-model";
 import { Attachments, Button, Card, Empty, Field, Notice, Row, Select, Signature } from "../operations-ui";
 import { SavedDocuments, privateDocument, required, styles, useCommercialActor, type PanelProps, type useCommands } from "./common";
@@ -85,7 +87,7 @@ export function CustomerDirectory({ snapshot, run, busy, commands }: PanelProps 
   return <View style={styles.stack}>
     <Card title="دليل العملاء">
       <Row><Field label="بحث العملاء" value={query} onChange={setQuery} />{actor.customerWriter ? <Button title="تسجيل عميل كامل" onPress={() => setFormId("new")} disabled={commands.disabled} /> : null}</Row>
-      {!rows.length ? <Empty text="لا يوجد عملاء متاحون في الدليل الحالي." /> : rows.filter(row => `${row.data.name} ${row.data.phone} ${row.reference}`.includes(query.trim())).map(row => <View key={row.id} style={styles.item}>
+      {!rows.length ? <Empty text="لا يوجد عملاء متاحون في الدليل الحالي." /> : rows.filter(row => `${row.data.name} ${row.data.phone} ${row.reference} ${displayText(String(row.data.name || ""))}`.toLowerCase().includes(query.trim().toLowerCase())).map(row => <View key={row.id} style={styles.item}>
         <Text style={styles.title}>{row.data.name || row.reference} — {row.status === "needs_review" ? "يحتاج مراجعة واستكمال" : "نشط"}</Text>
         <Text style={styles.meta}>المصدر: {row.id.startsWith("legacy-customer-") || row.id.startsWith("customer-") || row.data.legacyCustomerId != null ? "عميل سابق موجود" : row.data.importSourceKey || row.data.importSource ? "مستورد من ملف" : "مسجل يدويًا"}</Text>
         <Text style={styles.text}>{row.data.responsible || "—"} • {row.data.phone || "—"}</Text>

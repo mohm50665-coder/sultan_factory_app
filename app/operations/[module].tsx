@@ -1,5 +1,6 @@
 import React, { useRef } from "react";
-import { ActivityIndicator, Text } from "react-native";
+import { ActivityIndicator } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useOperations } from "@/lib/operations-client";
 import { Page, Row, Button, Notice, palette } from "@/components/operations-ui";

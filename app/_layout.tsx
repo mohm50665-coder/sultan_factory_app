@@ -7,6 +7,7 @@ import { trpc, createTRPCClient } from "@/lib/trpc";
 
 import { AuthProvider, useAuth } from "@/lib/auth-context";
 import { LanguageProvider } from "@/lib/language-context";
+import { DisplayTranslationBoundary } from "@/components/display-translation-boundary";
 import {
   SafeAreaFrameContext,
   SafeAreaInsetsContext,
@@ -225,6 +226,7 @@ function RootLayoutContent() {
         <QueryClientProvider client={queryClient}>
           <LanguageProvider>
             <AuthProvider>
+              <DisplayTranslationBoundary />
               <NavigationContent />
               <StatusBar style="auto" />
             </AuthProvider>

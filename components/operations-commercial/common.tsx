@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Image, Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Image, Linking, Modal, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useAuth } from "@/lib/auth-context";
 import { getLocalSessionId } from "@/lib/local-session";
 import { openOperationsFile } from "@/lib/operations-client";

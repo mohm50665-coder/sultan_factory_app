@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Image, Text, View } from "react-native";
+import { Image, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpData, OpRecord } from "@/shared/operations-model";
 import { pairsText } from "@/shared/operations-model";
 import { calculateGoalProgress } from "@/shared/operations-reports";

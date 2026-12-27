@@ -169,6 +169,11 @@ function harness(actor: OpActor = admin) {
       Linking: { openURL: vi.fn() },
       StyleSheet: { create: (value: any) => value },
     },
+    "@/components/localized-text": {
+      Text: "Text",
+      TextInput: "TextInput",
+      useDisplayLanguage: () => "ar",
+    },
     "expo-router": { useRouter: () => ({ push }) },
     "../../lib/auth-context": { useAuth: () => ({ user: actor }) },
     "../../lib/operations-client": { openOperationsFile: vi.fn() },

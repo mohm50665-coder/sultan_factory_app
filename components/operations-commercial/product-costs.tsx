@@ -1,5 +1,7 @@
+import { displayText } from "@/lib/i18n/display-store";
 import React, { useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpCommand, OpData, OpRecord, OpSnapshot, ProductTechnicalProfile } from "@/shared/operations-model";
 import { buildProductCatalog, compatibleProductProfile, normalizeTechnicalProfile, sameProductIdentity, sameYarnComposition } from "@/shared/operations-products";
 import { orderTechnicalSpecifications, validateOrderComposition } from "@/shared/operations-order-composition";
@@ -126,6 +128,7 @@ function ProductCostsWorkspace({ snapshot, run, busy, session }: PanelProps & { 
   const selected = products.find(product => product.id === selectedId);
   const search = query.trim().toLocaleLowerCase("ar");
   const filtered = products.filter(product => [product.data.name, product.data.size, product.data.color,
+    displayText(String(product.data.name || "")), displayText(String(product.data.size || "")), displayText(String(product.data.color || "")),
     product.data.colorNumber, product.reference, product.id, ...barcodes(snapshot, product)].join(" ").toLocaleLowerCase("ar").includes(search));
   if (!canWrite) return <Notice text="تكلفة المنتجات متاحة للمستودع المخوّل فقط؛ لا يملك المندوب صلاحية تعديلها." tone="error" />;
   return <View style={styles.stack}>

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "@/shared/operations-model";
 import { monthlyFinancialGoalMatches } from "@/shared/operations-goals";
 import { Card, Field, Button, Select, Attachments, Signature, Notice, Empty, Row } from "../operations-ui";

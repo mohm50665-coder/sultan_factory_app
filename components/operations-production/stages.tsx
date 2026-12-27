@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Modal, ScrollView, Text, View } from "react-native";
+import { Modal, ScrollView, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "../../shared/operations-model";
 import { pairsText, STAGE_NAMES } from "../../shared/operations-model";
 import { productionOrderIdentity } from "../../shared/operations-order-tracking";

@@ -73,6 +73,7 @@ function harness() {
   const deps: Record<string, any> = {
     react: React, "react/jsx-runtime": require("react/jsx-runtime"),
     "react-native": { Text: native("span"), View: native("div"), Image: () => null, StyleSheet: { create: (value: any) => value } },
+    "@/components/localized-text": { Text: native("span"), useDisplayLanguage: () => "ar" },
     "@/lib/auth-context": { useAuth: () => ({ user: null, isLoading: false }) },
     "@/lib/local-session": { getLocalSessionId: async () => null },
     "@/lib/operations-client": { openOperationsFile: vi.fn() },

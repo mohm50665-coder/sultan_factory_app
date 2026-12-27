@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   View,
-  Text,
-  TextInput,
   Pressable,
   StyleSheet,
   ScrollView,
@@ -13,6 +11,14 @@ import {
   Linking,
   useWindowDimensions,
 } from "react-native";
+import {
+  Text,
+  TextInput,
+  useDisplayLanguage,
+} from "@/components/localized-text";
+import { displayText, requestDisplayTexts } from "@/lib/i18n/display-store";
+import { localizePrintHtml } from "@/lib/i18n/localized-print";
+import { useLanguage } from "@/lib/language-context";
 import { MaterialIcons } from "@expo/vector-icons";
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
@@ -38,8 +44,9 @@ export const palette = {
   success: "#237451",
 };
 export function Row({ children }: { children: React.ReactNode }) {
+  const language = useDisplayLanguage();
   return (
-    <View style={s.row}>
+    <View style={[s.row, { direction: language === "en" ? "ltr" : "rtl" }]}>
       {React.Children.map(children, (child) => {
         if (
           !React.isValidElement(child) ||
@@ -73,7 +80,16 @@ export function Card({
   tone?: "success";
 }) {
   return (
-    <View style={[s.card, tone === "success" && { backgroundColor: "#EFF8F1", borderColor: palette.success, borderWidth: 2 }]}>
+    <View
+      style={[
+        s.card,
+        tone === "success" && {
+          backgroundColor: "#EFF8F1",
+          borderColor: palette.success,
+          borderWidth: 2,
+        },
+      ]}
+    >
       {title && <Text style={s.cardTitle}>{title}</Text>}
       {children}
     </View>
@@ -152,6 +168,7 @@ export function Button({
 }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const language = useDisplayLanguage();
   const act = async () => {
     if (pending || disabled) return;
     setError("");
@@ -168,11 +185,12 @@ export function Button({
     <View style={{ maxWidth: "100%" }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={title}
+        accessibilityLabel={displayText(title)}
         disabled={disabled || pending}
         onPress={act}
         style={({ pressed }) => [
           s.button,
+          { direction: language === "en" ? "ltr" : "rtl" },
           secondary && s.secondary,
           danger && { backgroundColor: palette.danger },
           (pressed || disabled || pending) && { opacity: 0.6 },
@@ -244,6 +262,12 @@ export function Field({
       ) : (
         <TextInput
           accessibilityLabel={label}
+          displayTranslation={Boolean(
+            multiline ||
+            /اسم|لون|ملاحظ|سبب|تعليمات|وصف|معالجة|رأي|منتج|صنف|name|note|reason|instruction|description|opinion|color/i.test(
+              label,
+            ),
+          )}
           value={String(value ?? "")}
           onChangeText={onChange}
           keyboardType={keyboardType}
@@ -272,13 +296,18 @@ export function Select({
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const language = useDisplayLanguage();
+  useEffect(() => {
+    if (open && language === "en")
+      requestDisplayTexts(options.map((option) => option.label));
+  }, [open, language, options]);
   const choice = options.find((o) => String(o.value) === String(value));
   return (
     <View style={s.field}>
       <Text style={s.label}>{label}</Text>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={label}
+        accessibilityLabel={displayText(label)}
         onPress={() => {
           setSearch("");
           setOpen(true);
@@ -305,17 +334,24 @@ export function Select({
             <Field label="بحث في القائمة" value={search} onChange={setSearch} />
             <ScrollView
               style={{ maxHeight: 340 }}
-              contentContainerStyle={s.options}
+              contentContainerStyle={[
+                s.options,
+                { direction: language === "en" ? "ltr" : "rtl" },
+              ]}
               keyboardShouldPersistTaps="handled"
             >
               {options
-                .filter((o) =>
-                  o.label.toLowerCase().includes(search.toLowerCase()),
+                .filter(
+                  (o) =>
+                    o.label.toLowerCase().includes(search.toLowerCase()) ||
+                    displayText(o.label)
+                      .toLowerCase()
+                      .includes(search.toLowerCase()),
                 )
                 .map((o) => (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={o.label}
+                    accessibilityLabel={displayText(o.label)}
                     accessibilityState={{
                       selected: String(value) === String(o.value),
                     }}
@@ -572,12 +608,13 @@ export function barcodeSvg(value: string) {
     textxalign: "center",
   });
 }
-export async function printHtml(html: string) {
+export async function printHtmlDocument(html: string) {
   const documentHtml = html.includes("<html")
     ? html
     : `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><style>body{font:12px Arial,sans-serif;color:#172d25;margin:18px}h1{font-size:20px}h2{font-size:15px;margin-top:18px}table{width:100%;border-collapse:collapse}td,th{border:1px solid #ccd6cf;padding:6px;text-align:right;word-break:break-word}thead{display:table-header-group}tr{break-inside:avoid}svg{max-width:100%}@page{size:A4;margin:12mm}</style></head><body>${html}</body></html>`;
+  const localizedHtml = await localizePrintHtml(documentHtml);
   if (Platform.OS !== "web") {
-    await Print.printAsync({ html: documentHtml });
+    await Print.printAsync({ html: localizedHtml });
     return;
   }
   const frame = document.createElement("iframe");
@@ -592,13 +629,15 @@ export async function printHtml(html: string) {
     throw new Error("تعذر فتح الطباعة");
   }
   target.open();
-  target.write(documentHtml);
+  target.write(localizedHtml);
   target.close();
   await new Promise((resolve) => setTimeout(resolve, 300));
   frame.contentWindow?.focus();
   frame.contentWindow?.print();
   setTimeout(() => frame.remove(), 60000);
 }
+/** Preserve all existing report callers while sharing one localization boundary. */
+export const printHtml = printHtmlDocument;
 export async function printRecords(
   title: string,
   rows: any[],
@@ -634,19 +673,28 @@ export function Page({
   actions?: React.ReactNode;
 }) {
   const { width } = useWindowDimensions();
+  const { language, toggleLanguage } = useLanguage();
   return (
     <View
-      style={{ flex: 1, backgroundColor: palette.background, direction: "rtl" }}
+      style={{
+        flex: 1,
+        backgroundColor: palette.background,
+        direction: language === "en" ? "ltr" : "rtl",
+      }}
     >
       <View style={[s.header, { paddingHorizontal: width < 600 ? 12 : 24 }]}>
         <Row>
           {onBack && (
             <Pressable
               onPress={onBack}
-              accessibilityLabel="العودة"
+              accessibilityLabel={language === "en" ? "Back" : "العودة"}
               style={s.headerIcon}
             >
-              <MaterialIcons name="arrow-forward" size={24} color="white" />
+              <MaterialIcons
+                name={language === "en" ? "arrow-back" : "arrow-forward"}
+                size={24}
+                color="white"
+              />
             </Pressable>
           )}
           <View style={{ flex: 1, minWidth: 0 }}>
@@ -654,6 +702,32 @@ export function Page({
             {subtitle ? <Text style={s.subtitle}>{subtitle}</Text> : null}
           </View>
           {actions}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              language === "en"
+                ? "Switch language to Arabic"
+                : "تبديل اللغة إلى الإنجليزية"
+            }
+            onPress={() => {
+              void toggleLanguage();
+            }}
+            style={[
+              s.headerIcon,
+              {
+                flexDirection: "row",
+                gap: 6,
+                paddingHorizontal: 10,
+                minHeight: 44,
+                minWidth: 44,
+              },
+            ]}
+          >
+            <MaterialIcons name="language" size={20} color="white" />
+            <Text style={{ color: "white", fontSize: 13 }}>
+              {language === "en" ? "العربية" : "English"}
+            </Text>
+          </Pressable>
         </Row>
       </View>
       <ScrollView

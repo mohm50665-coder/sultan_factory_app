@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "@/components/localized-text";
 import type { OpRecord } from "@/shared/operations-model";
 import { operationDepartment } from "@/shared/operations-engine";
 import { isMonthlyGoal, monthlyGoalActions } from "@/shared/operations-goals";

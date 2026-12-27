@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "@/components/localized-text";
 import { useAuth } from "../../lib/auth-context";
 import { isRecordVoided } from "../../shared/operations-engine";
 import type {

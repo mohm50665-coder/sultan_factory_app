@@ -1,12 +1,6 @@
 import React from "react";
-import {
-  View,
-  Text,
-  Pressable,
-  StyleSheet,
-  ActivityIndicator,
-  useWindowDimensions,
-} from "react-native";
+import { View, Pressable, StyleSheet, ActivityIndicator, useWindowDimensions } from "react-native";
+import { Text } from "@/components/localized-text";
 import { MaterialIcons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import { useAuth } from "@/lib/auth-context";

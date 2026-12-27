@@ -82,6 +82,7 @@ import { operationsRouter } from "./operations-router";
 import { operationsFilesRouter, operationsInsightRouter } from "./operations-support-router";
 import { hashPassword, verifyPassword, isPasswordHash } from "./password-security";
 import { issueLocalSession, readLocalSessionUser, LOCAL_SESSION_TTL_SECONDS } from "./session-security";
+import { displayTranslationRouter } from "./display-translation-router";
 
 const COOKIE_NAME = "session_id";
 const ARCHIVED_USER_PREFIX = "__deleted_employee__";
@@ -721,6 +722,7 @@ export const appRouter = router({
   operations: operationsRouter,
   operationsFiles: operationsFilesRouter,
   operationsInsight: operationsInsightRouter,
+  displayTranslation: displayTranslationRouter,
   system: systemRouter,
   representative: representativeRouter,
   custodyV2: custodyRouter,

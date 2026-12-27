@@ -107,7 +107,7 @@ async function startServer() {
   });
 
   app.use("/api/trpc", (req, res, next) => {
-    const active = new Set(["auth", "admin", "system", "operations", "operationsFiles", "operationsInsight"]);
+    const active = new Set(["auth", "admin", "system", "operations", "operationsFiles", "operationsInsight", "displayTranslation"]);
     const endpoints = req.path.replace(/^\//, "").split(",");
     if (endpoints.some(endpoint => !active.has(endpoint.split(".")[0]))) {
       res.status(410).json({ error: { message: "العمليات السابقة مؤرشفة. استخدم الوحدات الجديدة للأهداف وإجراءات التنفيذ والمراقبة." } });

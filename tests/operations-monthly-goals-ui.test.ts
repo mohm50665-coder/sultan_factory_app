@@ -271,6 +271,11 @@ function harness(initialActor = preparer) {
             : value,
       },
     },
+    "@/components/localized-text": {
+      Text: "Text",
+      TextInput: "TextInput",
+      useDisplayLanguage: () => "ar",
+    },
     "@/lib/auth-context": {
       useAuth: () => ({ user: actor, isLoading: false }),
     },
