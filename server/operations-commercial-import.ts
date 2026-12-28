@@ -7,6 +7,7 @@ import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { operationDepartment } from "../shared/operations-engine";
 import type { OpActor } from "../shared/operations-model";
+import { operationsPdfHeaderOffset } from "./operations-attachment-content";
 import {
   COMMERCIAL_IMPORT_LIMITS as LIMITS,
   COMMERCIAL_IMPORT_FIELDS,
@@ -172,7 +173,7 @@ export async function parseCommercialImportBuffer(
     !file.bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 3, 4]))
   )
     fail("محتوى الملف ليس Excel صالحًا");
-  if (pdf && file.bytes.subarray(0, 5).toString() !== "%PDF-")
+  if (pdf && operationsPdfHeaderOffset(file.bytes) === null)
     fail("محتوى الملف ليس PDF صالحًا");
   const headerRow = request.headerRow ?? 1;
   const parsed = xlsx

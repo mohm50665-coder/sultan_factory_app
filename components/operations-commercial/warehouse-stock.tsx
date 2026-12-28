@@ -4,7 +4,7 @@ import { View } from "react-native";
 import { Text } from "@/components/localized-text";
 import * as DocumentPicker from "expo-document-picker";
 import { getLocalSessionId } from "@/lib/local-session";
-import { operationsCall, uploadOperationsFile } from "@/lib/operations-client";
+import { operationsCall, uploadOperationsFile, readAttachmentUpload } from "@/lib/operations-client";
 import { ORDER_SIZE_OPTIONS } from "@/shared/operations-order-input";
 import { pairsText, type OpCommand } from "@/shared/operations-model";
 import {
@@ -519,22 +519,9 @@ function ImportFileEditor({
         (file.size !== undefined && file.size > COMMERCIAL_IMPORT_LIMITS.bytes)
       )
         throw new Error("اختر .xlsx أو PDF بحد أقصى 10 ميجابايت");
-      const response = await fetch(file.uri);
-      const blob = await response.blob();
-      if (blob.size > COMMERCIAL_IMPORT_LIMITS.bytes)
-        throw new Error("حجم الملف يتجاوز 10 ميجابايت");
-      const base64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1]);
-        reader.onerror = () => reject(new Error("تعذرت قراءة الملف المحلي"));
-        reader.readAsDataURL(blob);
-      });
+      const prepared = await readAttachmentUpload(file);
       if (!alive.current || token !== (await getLocalSessionId())) return;
-      const uploaded = await uploadOperationsFile({
-        name: file.name,
-        mime: /\.xlsx$/i.test(file.name) ? XLSX : "application/pdf",
-        base64,
-      });
+      const uploaded = await uploadOperationsFile(prepared);
       if (!alive.current || token !== (await getLocalSessionId())) return;
       if (
         !uploaded?.key?.startsWith(`private/operations/${actor.user?.id}/`) ||

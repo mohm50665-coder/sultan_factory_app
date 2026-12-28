@@ -11,6 +11,7 @@ import { buildOperationsReport } from "../shared/operations-reports";
 import type { OpActor } from "../shared/operations-model";
 import { canUseCommercialImport, readAuthorizedCommercialImportFile, validateCommercialImportUpload, COMMERCIAL_XLSX_MIME } from "./operations-commercial-file-source";
 import { previewCommercialImport, CommercialImportError } from "./operations-commercial-import";
+import { decodeOperationsAttachmentBase64, OPERATIONS_ATTACHMENT_MAX_BASE64, OPERATIONS_ATTACHMENT_MIMES, validateOperationsAttachmentContent } from "./operations-attachment-content";
 
 let filesReady: Promise<void> | null = null;
 async function filesDb() {
@@ -44,7 +45,7 @@ export const operationsFilesRouter = router({
       throw error;
     }
   }),
-  upload: protectedProcedure.input(z.object({ name: z.string().min(1).max(255), mime: z.enum(["image/png", "image/jpeg", "image/webp", "application/pdf", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]), base64: z.string().min(1).max(14000000) })).mutation(async ({ input, ctx }) => {
+  upload: protectedProcedure.input(z.object({ name: z.string().min(1).max(255), mime: z.enum(OPERATIONS_ATTACHMENT_MIMES), base64: z.string().min(1).max(OPERATIONS_ATTACHMENT_MAX_BASE64) })).mutation(async ({ input, ctx }) => {
     permitUpload(ctx.user as OpActor);
     const spreadsheet = validateCommercialImportUpload(input);
     if (input.mime === COMMERCIAL_XLSX_MIME) {
@@ -55,14 +56,12 @@ export const operationsFilesRouter = router({
       await db.execute(sql`INSERT INTO op_files (file_key, owner_id, name, mime, byte_count) VALUES (${stored.key}, ${ctx.user.id}, ${input.name}, ${spreadsheet.mime}, ${spreadsheet.bytes.length})`);
       return { key: stored.key, name: input.name, mime: spreadsheet.mime, size: spreadsheet.bytes.length };
     }
-    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(input.base64)) throw new Error("صيغة الملف غير صحيحة");
-    const bytes = Buffer.from(input.base64, "base64"); if (bytes.length > 10 * 1024 * 1024) throw new Error("حجم الملف لا يتجاوز 10 ميجابايت");
-    const valid = input.mime === "application/pdf" ? bytes.subarray(0, 5).toString() === "%PDF-" : input.mime === "image/png" ? bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) : input.mime === "image/jpeg" ? bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 : bytes.subarray(0,4).toString() === "RIFF" && bytes.subarray(8,12).toString() === "WEBP";
-    if (!valid) throw new Error("محتوى الملف لا يطابق نوعه؛ ارفع صورة أو PDF صالحًا");
-    const db = await filesDb(); const extension = ({ "application/pdf": "pdf", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" } as Record<string,string>)[input.mime];
-    const stored = await storagePut(`private/operations/${ctx.user.id}/${randomUUID()}.${extension}`, bytes, input.mime);
-    await db.execute(sql`INSERT INTO op_files (file_key, owner_id, name, mime, byte_count) VALUES (${stored.key}, ${ctx.user.id}, ${input.name}, ${input.mime}, ${bytes.length})`);
-    return { key: stored.key, name: input.name, mime: input.mime, size: bytes.length };
+    const bytes = decodeOperationsAttachmentBase64(input.base64);
+    const { mime, extension } = validateOperationsAttachmentContent(input, bytes);
+    const db = await filesDb();
+    const stored = await storagePut(`private/operations/${ctx.user.id}/${randomUUID()}.${extension}`, bytes, mime);
+    await db.execute(sql`INSERT INTO op_files (file_key, owner_id, name, mime, byte_count) VALUES (${stored.key}, ${ctx.user.id}, ${input.name}, ${mime}, ${bytes.length})`);
+    return { key: stored.key, name: input.name, mime, size: bytes.length };
   }),
   open: protectedProcedure.input(z.object({ key: z.string().startsWith("private/operations/").max(255) })).query(async ({ input, ctx }) => {
     const db = await filesDb(); const [rows] = await db.execute(sql`SELECT owner_id FROM op_files WHERE file_key = ${input.key}`);

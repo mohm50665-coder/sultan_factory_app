@@ -8,6 +8,9 @@ import { validateStageDeliveryResponse } from "@/shared/operations-stage-deliver
 import { isCommercialCommand, validateCommercialResponse, isMonthlyGoalCommand, validateMonthlyGoalResponse } from "@/shared/operations-commercial-response";
 import { collectDisplayTexts, requestDisplayTexts, subscribeDisplay } from "@/lib/i18n/display-store";
 
+export { readAttachmentUpload } from "./attachment-upload";
+export type { PickedAttachment } from "./attachment-upload";
+
 export async function operationsCall<T>(
   endpoint: string,
   input: unknown,

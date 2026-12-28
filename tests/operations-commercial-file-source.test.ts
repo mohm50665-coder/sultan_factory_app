@@ -4,11 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { canUseCommercialImport, COMMERCIAL_XLSX_MIME, readAuthorizedCommercialImportFile, validateCommercialImportUpload } from "../server/operations-commercial-file-source";
 import type { OpActor, OpState } from "../shared/operations-model";
 import type { OperationsDatabase } from "../server/operations-repository";
+import { attachmentPdf } from "./fixtures/operations-attachment-pdf";
 const warehouse: OpActor = { id: 5, name: "مستودع اصطناعي", role: "manager", department: "warehouse", isActive: 1 };
 const seller: OpActor = { id: 6, name: "مندوب اصطناعي", role: "user", department: "sales", isActive: 1 };
 const key = "private/operations/5/source.pdf";
 const empty: OpState = { revision: 0, records: [], events: [], movements: [] };
-const pdf = Buffer.from("%PDF-1.7\nsynthetic-import-source\n%%EOF");
+const pdf = attachmentPdf();
 let server: Server | undefined;
 afterEach(async () => { vi.unstubAllEnvs(); if (server) { server.closeAllConnections(); await new Promise<void>(resolve => server!.close(() => resolve())); server = undefined; } });
 const database = (override: any = {}) => ({ execute: vi.fn(async () => [[{ owner_id: 5, name: "source.pdf", mime: "application/pdf", byte_count: pdf.length, ...override }]]), transaction: vi.fn() }) as unknown as OperationsDatabase;
@@ -60,6 +61,18 @@ describe("private commercial import sources", () => {
     expect(source.bytes).toEqual(pdf);
     expect(source.fingerprint).toBe(createHash("sha256").update(pdf).digest("hex"));
     expect(source.key).toBe(key);
+  });
+  it.each(["\ufeff", " \r\n\t", "\ufeff \n"])("accepts bounded safe PDF prefix %j without changing source bytes", async prefix => {
+    const bytes = attachmentPdf(prefix);
+    await provider(bytes);
+    const source = await readAuthorizedCommercialImportFile(key, warehouse, database({ byte_count: bytes.length }), empty);
+    expect(source.bytes).toEqual(bytes);
+    expect(source.fingerprint).toBe(createHash("sha256").update(bytes).digest("hex"));
+  });
+  it.each(["<html>%PDF-1.7\n</html>", "%PDF-invalid\n", "MZ%PDF-1.7\n"])("rejects invalid PDF content after authorized download %j", async value => {
+    const bytes = Buffer.from(value);
+    await provider(bytes);
+    await expect(readAuthorizedCommercialImportFile(key, warehouse, database({ byte_count: bytes.length }), empty)).rejects.toThrow("تعذرت قراءة ملف الاستيراد");
   });
   it("rejects length mismatch or replaced bytes even if a client submitted valid metadata", async () => {
     await provider(Buffer.from("%PDF-short"));

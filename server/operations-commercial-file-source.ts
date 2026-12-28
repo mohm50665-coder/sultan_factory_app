@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import type { OpActor, OpState } from "../shared/operations-model";
 import { operationDepartment, permissionsFor, visibleState } from "../shared/operations-engine";
 import type { OperationsDatabase } from "./operations-repository";
+import { decodeOperationsAttachmentBase64, operationsPdfHeaderOffset } from "./operations-attachment-content";
 
 export const COMMERCIAL_XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 export const COMMERCIAL_IMPORT_MAX_BYTES = 10 * 1024 * 1024;
@@ -18,9 +19,11 @@ export function canUseCommercialImport(actor: OpActor, mode: CommercialImportMod
 
 export function validateCommercialImportUpload(input: { name: string; mime: string; base64: string }) {
   if (input.mime !== COMMERCIAL_XLSX_MIME) return null;
-  if (!/\.xlsx$/i.test(input.name) || !/^[A-Za-z0-9+/]+={0,2}$/.test(input.base64))
+  if (!/\.xlsx$/i.test(input.name))
     throw new TRPCError({ code: "BAD_REQUEST", message: "ارفع ملف Excel بصيغة XLSX ومحتوى صالح." });
-  const bytes = Buffer.from(input.base64, "base64");
+  let bytes: Buffer;
+  try { bytes = decodeOperationsAttachmentBase64(input.base64); }
+  catch { throw new TRPCError({ code: "BAD_REQUEST", message: "ارفع ملف Excel بصيغة XLSX ومحتوى صالح." }); }
   if (bytes.length < 22 || bytes.length > COMMERCIAL_IMPORT_MAX_BYTES ||
       !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])))
     throw new TRPCError({ code: "BAD_REQUEST", message: "ملف Excel غير صالح أو يتجاوز 10 ميجابايت." });
@@ -97,7 +100,7 @@ export async function readAuthorizedCommercialImportFile(
       }
     } finally { reader.releaseLock(); }
     const bytes = Buffer.concat(chunks);
-    if (bytes.length !== size || (pdf && bytes.subarray(0, 5).toString() !== "%PDF-") ||
+    if (bytes.length !== size || (pdf && operationsPdfHeaderOffset(bytes) === null) ||
         (xlsx && !bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))))
       throw new Error("private-source");
     return { key, ownerId: Number(file.owner_id), name: String(file.name), mime: String(file.mime), size, bytes,

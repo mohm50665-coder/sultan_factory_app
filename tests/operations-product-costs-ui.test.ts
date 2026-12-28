@@ -95,6 +95,10 @@ function harness(initial = snapshot(), initialActor: OpActor | null = warehouse)
     "@/lib/auth-context": { useAuth: () => ({ user: actor, isLoading: false }) },
     "@/lib/local-session": { getLocalSessionId: async () => sessionId },
     "@/lib/operations-client": { openOperationsFile: vi.fn(), uploadOperationsFile: vi.fn() },
+    "@/components/localized-text": { Text: "Text", TextInput: "TextInput", useDisplayLanguage: () => "ar" },
+    "@/lib/i18n/display-store": { displayText: (value: string) => value, requestDisplayTexts: () => undefined },
+    "@/lib/i18n/localized-print": { localizePrintHtml: async (html: string) => html },
+    "@/lib/language-context": { useLanguage: () => ({ language: "ar", isRtl: true, toggleLanguage: vi.fn() }) },
   };
   function load(file: string): any {
     if (cache[file]) return cache[file];

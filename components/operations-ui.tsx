@@ -28,6 +28,8 @@ import { SignaturePad } from "./signature-pad";
 import {
   uploadOperationsFile,
   openOperationsFile,
+  readAttachmentUpload,
+  type PickedAttachment,
 } from "@/lib/operations-client";
 
 export const palette = {
@@ -512,36 +514,24 @@ export function Attachments({
     setBusy(true);
     setError("");
     try {
-      let uri: string, name: string, mime: string;
+      let asset: PickedAttachment;
       if (source === "camera") {
         const permission = await ImagePicker.requestCameraPermissionsAsync();
         if (!permission.granted)
           throw new Error("يرجى السماح باستخدام الكاميرا");
         const image = await ImagePicker.launchCameraAsync({ quality: 0.7 });
         if (image.canceled) return;
-        uri = image.assets[0].uri;
-        name = `photo-${Date.now()}.jpg`;
-        mime = "image/jpeg";
+        asset = { uri: image.assets[0].uri, name: `photo-${Date.now()}.jpg`, mimeType: "image/jpeg", size: image.assets[0].fileSize };
       } else {
         const file = await DocumentPicker.getDocumentAsync({
           type: ["image/jpeg", "image/png", "image/webp", "application/pdf"],
           copyToCacheDirectory: true,
+          multiple: false,
         });
         if (file.canceled) return;
-        uri = file.assets[0].uri;
-        name = file.assets[0].name;
-        mime =
-          file.assets[0].mimeType ||
-          (name.endsWith(".pdf") ? "application/pdf" : "image/jpeg");
+        asset = file.assets[0];
       }
-      const dataUrl = await asDataUrl(uri);
-      if (dataUrl.length > 14000000)
-        throw new Error("حجم المرفق لا يتجاوز 10 ميجابايت");
-      const file = await uploadOperationsFile({
-        name,
-        mime,
-        base64: dataUrl.split(",")[1],
-      });
+      const file = await uploadOperationsFile(await readAttachmentUpload(asset));
       onChange([...value, file]);
     } catch (e: any) {
       setError(e.message || "تعذر رفع المرفق");
